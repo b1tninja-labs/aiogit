@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+from .errors import CorruptDataError
+
 
 @dataclass
 class PackObject:
@@ -35,12 +37,12 @@ class PackIndex:
         """Parse the pack index file."""
         # Check magic number: \377tOc
         if self._data[:4] != b'\377tOc':
-            raise ValueError("Not a valid pack index file")
+            raise CorruptDataError("not a valid pack index file")
 
         # Version (should be 2)
         version = struct.unpack('>I', self._data[4:8])[0]
         if version != 2:
-            raise ValueError(f"Unsupported pack index version: {version}")
+            raise CorruptDataError(f"unsupported pack index version: {version}")
 
         # Fan-out table (256 entries, 4 bytes each)
         self.fanout = []
@@ -70,7 +72,6 @@ class PackIndex:
         # Offset table (4-byte offsets)
         self.offsets = []
         offset_offset = crc_offset + self.num_objects * 4
-        large_offset_idx = None
 
         for i in range(self.num_objects):
             offset = offset_offset + i * 4
@@ -79,7 +80,7 @@ class PackIndex:
             # Check if this is a large offset (MSB set)
             if offset_val & 0x80000000:
                 # Large offset - index into large offset table
-                large_offset_idx = offset_val & 0x7FFFFFFF
+                pass  # Will be read from large_offsets table below
             else:
                 self.offsets.append(offset_val)
 
@@ -141,7 +142,7 @@ class PackFile:
     def _parse_header(self):
         """Parse pack file header."""
         if self._data[:4] != b'PACK':
-            raise ValueError("Not a valid pack file")
+            raise CorruptDataError("not a valid pack file")
 
         self.version = struct.unpack('>I', self._data[4:8])[0]
         self.num_objects = struct.unpack('>I', self._data[8:12])[0]
@@ -187,9 +188,8 @@ class PackFile:
             size = (size << 7) | (byte & 0x7F)
 
         # For delta objects, read base object reference
-        base_oid = None
         if obj_type == self.OBJ_REF_DELTA:
-            base_oid = self._data[pos:pos+20].hex()
+            # Skip the base OID (20 bytes) - we don't use it yet
             pos += 20
         elif obj_type == self.OBJ_OFS_DELTA:
             # Read negative offset

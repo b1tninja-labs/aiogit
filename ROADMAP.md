@@ -1,52 +1,46 @@
 # aiogit Roadmap
 
-## Current Status
+## Current status
 
-- [x] Core async git operations
-- [x] Parallel ls-remote
-- [x] Shallow clones
-- [x] Blobless clones
-- [x] Repo inspection
-- [x] Basic test suite
+Verified, not asserted. `python -m pytest tests/` is the reference, and
+`verify_large.py` checks a large clone against the real `git` binary.
 
-## Next Steps
-
-### Phase 1: Core Library (Current)
-- [x] Async git operations
+- [x] Ref discovery over HTTP smart protocol (`ls_remote`)
+- [x] Clone: full, shallow (`depth`), filtered (`blob:none`)
+- [x] Fetch into an existing repository
+- [x] Checkout a commit, with index written
+- [x] Protocol v2 `git-upload-pack`, incl. thin-pack base chasing
+- [x] Pack parsing, delta resolution (OFS and REF), index building
 - [x] Parallel batch operations
-- [x] Basic tests
-- [ ] Comprehensive test coverage
-- [ ] Documentation and examples
+- [x] Exception hierarchy: `AiogitError` and its leaves, each with a `kind`
+- [x] Test suite: 48 tests, several checked against real `git`
 
-### Phase 2: Advanced Features
-- [ ] Partial clones with custom filters
-- [ ] Commit graph inspection
-- [ ] Pack file analysis
-- [ ] Reference transaction tracking
-- [ ] Git LFS support
+Not implemented, and not close: commit, push, tag, branch creation, merge,
+`git://`, SSH. aiogit reads and materialises; it does not author history.
 
-### Phase 3: Integration
-- [ ] Integration with repoark
-- [ ] CLI interface
-- [ ] Configuration system
-- [ ] Plugin architecture
+## Before the CLI
 
-### Phase 4: Optimization
-- [ ] Connection pooling
-- [ ] Request batching
-- [ ] Caching layer
-- [ ] Performance benchmarks
+See CLI.md for the full reasoning. In order:
 
-## Ideas
+1. [x] Drop the `native_` prefix; rename `native_ops.py` to `ops.py`
+2. [x] Fix the version mismatch — both say 0.2.0
+3. [x] Replace the bare `except Exception` with a real error taxonomy
+       (`aiogit/errors.py`); every failure now has a `kind` and a message
+4. [ ] Progress callbacks for `fetch_pack_set` — a large clone can issue ~128
+       server round trips in silence. This is the last item blocking the CLI.
+5. [ ] `cli.py` with `ls-remote`, `clone`, `info`, `verify`
+6. [ ] `[project.scripts]` entry point
+7. [ ] `clone-many` and `fetch` commands, once 4 lands
 
-- Native git protocol implementation (bypass git CLI entirely)
-- Git daemon support
-- Smart cloning strategies
-- Incremental fetch optimization
-- Repository state machine
-- Conflict resolution helpers
+## Later
+
+- [ ] Commit graph traversal (`rev-list` equivalent)
+- [ ] Incremental fetch against a local repository
+- [ ] Object writing, if authoring history ever becomes a goal
+- [ ] Connection reuse across calls; each function opens its own session
 
 ## Notes
 
-This project extracts the async git implementation from repoark into a standalone library.
-It focuses on using git's native protocols efficiently rather than wrapping subprocess calls.
+This project extracts the async git implementation from repoark into a
+standalone library. It speaks git's wire protocols directly rather than
+wrapping subprocess calls.

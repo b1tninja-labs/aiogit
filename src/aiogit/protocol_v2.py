@@ -1,0 +1,453 @@
+"""Git protocol v2 client for upload-pack (fetch/clone).
+
+Modern git servers -- GitHub included -- advertise protocol v2 in the
+``info/refs`` capability advertisement. They will still *accept* a
+protocol-v1 ``want``/``done`` POST to ``git-upload-pack``, but they answer
+with HTTP 200 and an empty body. That failure mode looks exactly like a
+server-side problem, so it is worth stating plainly: **a v1 request against a
+v2 server returns nothing.** Always send v2.
+
+v2 flow over HTTP:
+
+  request (POST git-upload-pack, ``Git-Protocol: version=2``)::
+
+      command=fetch\\n
+      agent=...\\n
+      object-format=sha1\\n
+      0001                      <- delimiter ends the capability list
+      thin-pack / no-progress / include-tag / ofs-delta
+      deepen <n>\\n              <- optional, for shallow
+      filter <spec>\\n           <- optional, for partial clones
+      want <oid>\\n
+      done\\n
+      0000                      <- flush
+
+    The capability list after the delimiter and the ordering of the arguments
+    are both load-bearing; see ``_encode_request``.
+
+  response (sections separated by delimiters)::
+
+      shallow-info\\n
+      shallow <oid>\\n
+      0001
+      packfile\\n
+      <side-band-64k multiplexed pack bytes>
+      0000
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Optional
+from urllib.parse import urlparse
+
+import aiohttp
+
+from .errors import (
+    EmptyPackError,
+    FetchError,
+    ProtocolError,
+    RepositoryNotFound,
+    ServerError,
+    ServerSideError,
+    translate,
+)
+from .pkt_line import (
+    FLUSH_PKT,
+    PktLineReader,
+    PktLineResult,
+    encode_pkt,
+)
+from .progress import PHASE_FETCH, ProgressTracker
+
+AGENT = "aiogit/0.2"
+
+# Server capabilities this client implements, sent after the 0001 delimiter.
+#
+# ``ofs-delta`` matters most: it lets the server encode deltas as offsets into
+# the pack it is sending, which keeps every base inside that one pack. Without
+# it the server uses REF_DELTA and assumes the client already holds the bases,
+# producing a thin pack we cannot finish indexing.
+_SUPPORTED_SERVER_CAPS = [
+    b"thin-pack\n",
+    b"no-progress\n",
+    b"include-tag\n",
+    b"ofs-delta\n",
+]
+
+
+def _status_error(status: int, url: str, detail: str = "") -> Exception:
+    """Map an HTTP error status onto the aiogit hierarchy.
+
+    GitHub answers a request for a repository that does not exist — or exists
+    but is private — with ``401``, not ``404``. Both mean "not available to us",
+    so they collapse to :class:`RepositoryNotFound`; reporting 401 as a
+    credentials problem would send a caller looking for a token when the
+    repository simply is not there.
+    """
+    if status in (401, 403, 404):
+        return RepositoryNotFound(
+            detail or "repository not available", url=url, status=status
+        )
+    if status >= 500:
+        return ServerError(
+            detail or "server error", url=url, status=status
+        )
+    return ServerError(detail or f"HTTP {status}", url=url, status=status)
+
+
+
+
+
+@dataclass
+class FetchResult:
+    """Result of a protocol-v2 fetch."""
+
+    pack_data: bytes = b""
+    shallow_oids: list[str] = field(default_factory=list)
+    unshallow_oids: list[str] = field(default_factory=list)
+    wanted_refs: dict[str, str] = field(default_factory=dict)
+    server_agent: str = ""
+    acknowledged: bool = False
+
+    @property
+    def ok(self) -> bool:
+        return bool(self.pack_data)
+
+
+class GitProtocolV2Client:
+    """Minimal protocol-v2 upload-pack client."""
+
+    def __init__(
+        self,
+        repo_url: str,
+        timeout: int = 300,
+        progress: Optional[ProgressTracker] = None,
+        *,
+        token: Optional[str] = None,
+    ):
+        self.repo_url = repo_url.rstrip("/")
+        self.timeout = timeout
+        self._parsed = urlparse(self.repo_url)
+        # Optional; None means no reporting, which costs nothing.
+        self.progress = progress
+        # Which phase byte events are labelled with. Set to PHASE_FILL when this
+        # client is reused for the blob-fill step, so its events are not
+        # misreported as the initial fetch.
+        self.phase = PHASE_FETCH
+        # Optional GitHub personal access token for private repositories.
+        self.token = token
+
+    def _base_path(self) -> str:
+        path = self._parsed.path
+        if not path.endswith(".git"):
+            path += ".git"
+        return path
+
+    def _info_refs_url(self) -> str:
+        return f"{self._parsed.scheme}://{self._parsed.netloc}{self._base_path()}/info/refs"
+
+    def _upload_pack_url(self) -> str:
+        return f"{self._parsed.scheme}://{self._parsed.netloc}{self._base_path()}/git-upload-pack"
+
+    def _auth_headers(self) -> dict[str, str]:
+        """Build authorization headers if a token is present."""
+        if self.token:
+            return {"Authorization": f"Bearer {self.token}"}
+        return {}
+
+    async def discover_capabilities(self) -> dict[str, str]:
+        """Read the v2 capability advertisement from ``info/refs``.
+
+        Returns a mapping of capability key to value (``""`` when key-only).
+        """
+        url = self._info_refs_url()
+        try:
+            async with aiohttp.ClientSession() as session:
+                headers = {
+                    "Git-Protocol": "version=2",
+                    "User-Agent": AGENT,
+                    **self._auth_headers(),
+                }
+                async with session.get(
+                    url,
+                    params={"service": "git-upload-pack"},
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=self.timeout),
+                ) as resp:
+                    if resp.status != 200:
+                        raise _status_error(resp.status, url)
+
+                    reader = PktLineReader(resp.content)
+                    caps: dict[str, str] = {}
+                    while True:
+                        result = await reader.read()
+                        if result is PktLineResult.DATA:
+                            text = reader.last_payload.decode(errors="replace").strip()
+                            if not text or text.startswith("#"):
+                                continue
+                            if text.startswith("version "):
+                                continue
+                            if "=" in text:
+                                key, value = text.split("=", 1)
+                                caps[key] = value
+                            else:
+                                caps[text] = ""
+                        elif result is PktLineResult.EOF:
+                            break
+                        # FLUSH and DELIMITER carry no capability text; keep
+                        # going until the stream ends.
+
+                    return caps
+        except FetchError:
+            raise
+        except Exception as exc:
+            # aiohttp and asyncio raise their own error types; translate them so
+            # callers can catch AiogitError and get a message. A bare
+            # asyncio.TimeoutError str()s to the empty string, which is how a
+            # timed-out clone once reported a completely blank failure.
+            raise translate(exc, url=url) from exc
+
+    def _encode_request(
+        self,
+        want_oids: list[str],
+        have_oids: Optional[list[str]] = None,
+        deepen: Optional[int] = None,
+        deepen_since: Optional[int] = None,
+        filter_spec: Optional[str] = None,
+        want_refs: Optional[list[str]] = None,
+        server_caps: Optional[dict[str, str]] = None,
+    ) -> bytes:
+        """Build a v2 ``fetch`` command request body."""
+        server_caps = server_caps or {}
+        fetch_features = server_caps.get("fetch", "")
+
+        body = bytearray()
+
+        # --- command + client capabilities ---
+        body += encode_pkt(b"command=fetch\n")
+        body += encode_pkt(f"agent={AGENT}\n".encode())
+        if server_caps.get("object-format") == "sha1":
+            body += encode_pkt(b"object-format=sha1\n")
+
+        # Delimiter terminates the *client* capability list.
+        body += b"0001"
+
+        # --- server capabilities we support ---
+        #
+        # This list is not optional. GitHub reads it to decide how to pack:
+        # without ``ofs-delta`` it will not emit OFS_DELTA entries, and falls
+        # back to REF_DELTA against objects it then withholds -- which arrives
+        # as a thin pack whose bases cannot be reconstructed. Verified by
+        # tracing ``git clone --depth 1`` against git/git: git sends exactly
+        # these four and gets a single self-contained pack.
+        for cap in _SUPPORTED_SERVER_CAPS:
+            body += encode_pkt(cap)
+
+        # --- command-specific arguments ---
+        #
+        # Order matters. The server parses these as a stream, and a
+        # ``deepen`` that arrives after the ``want`` lines is applied too late
+        # to shape the pack it decides to send. Tracing ``git clone --depth 1``
+        # shows deepen and filter emitted first, then the wants.
+        if deepen:
+            body += encode_pkt(f"deepen {deepen}\n".encode())
+        if deepen_since:
+            body += encode_pkt(f"deepen-since {deepen_since}\n".encode())
+        if filter_spec and "filter" in fetch_features:
+            body += encode_pkt(f"filter {filter_spec}\n".encode())
+
+        for ref in want_refs or []:
+            body += encode_pkt(f"want-ref {ref}\n".encode())
+
+        for oid in want_oids:
+            body += encode_pkt(f"want {oid}\n".encode())
+
+        for oid in have_oids or []:
+            body += encode_pkt(f"have {oid}\n".encode())
+
+        body += encode_pkt(b"done\n")
+        body += FLUSH_PKT
+
+        return bytes(body)
+
+    async def fetch(
+        self,
+        want_oids: list[str],
+        have_oids: Optional[list[str]] = None,
+        deepen: Optional[int] = None,
+        deepen_since: Optional[int] = None,
+        filter_spec: Optional[str] = None,
+        want_refs: Optional[list[str]] = None,
+    ) -> FetchResult:
+        """Run a v2 fetch and return the pack plus shallow info."""
+        server_caps = await self.discover_capabilities()
+
+        body = self._encode_request(
+            want_oids=want_oids,
+            have_oids=have_oids,
+            deepen=deepen,
+            deepen_since=deepen_since,
+            filter_spec=filter_spec,
+            want_refs=want_refs,
+            server_caps=server_caps,
+        )
+
+        result = FetchResult(server_agent=server_caps.get("agent", ""))
+        url = self._upload_pack_url()
+
+        try:
+            async with aiohttp.ClientSession() as session:
+                headers = {
+                    "Content-Type": "application/x-git-upload-pack-request",
+                    "Accept": "application/x-git-upload-pack-result",
+                    "Git-Protocol": "version=2",
+                    "User-Agent": AGENT,
+                    **self._auth_headers(),
+                }
+                async with session.post(
+                    url,
+                    data=body,
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=self.timeout),
+                ) as resp:
+                    if resp.status != 200:
+                        text = await resp.text()
+                        raise _status_error(resp.status, url, text[:200])
+
+                    if self.progress is not None:
+                        self.progress.fetch_started(len(want_oids))
+
+                    reader = PktLineReader(resp.content)
+                    await self._read_response(reader, result)
+        except FetchError:
+            raise
+        except Exception as exc:
+            raise translate(exc, url=url) from exc
+
+        if not result.pack_data:
+            raise EmptyPackError(
+                "server returned no pack data; the repository may be empty",
+                url=url,
+            )
+
+        return result
+
+    async def _read_response(self, reader: PktLineReader, result: FetchResult) -> None:
+        """Parse the v2 response, which is a sequence of sections."""
+        while True:
+            res = await reader.read()
+
+            if res is PktLineResult.EOF:
+                return
+
+            if res is not PktLineResult.DATA:
+                # FLUSH / DELIMITER are section plumbing; skip and continue.
+                continue
+
+            header = reader.last_payload.decode(errors="replace").strip()
+
+            if header == "shallow-info":
+                await self._read_shallow_info(reader, result)
+            elif header == "wanted-refs":
+                await self._read_wanted_refs(reader, result)
+            elif header == "acknowledgments":
+                await self._read_acknowledgments(reader, result)
+            elif header.startswith("packfile"):
+                await self._read_packfile(reader, result)
+            elif header.startswith("ERR "):
+                raise ServerSideError(header[4:], url=self.repo_url)
+
+    async def _read_shallow_info(self, reader: PktLineReader, result: FetchResult) -> None:
+        """Read shallow/unshallow lines until the section ends.
+
+        The section is terminated by a delimiter (0001) or a flush (0000);
+        stop on either, otherwise we would swallow the next section.
+        """
+        while True:
+            res = await reader.read()
+            if res is PktLineResult.DATA:
+                text = reader.last_payload.decode(errors="replace").strip()
+                if text.startswith("shallow "):
+                    result.shallow_oids.append(text[8:].strip())
+                elif text.startswith("unshallow "):
+                    result.unshallow_oids.append(text[11:].strip())
+            elif res in (PktLineResult.DELIMITER, PktLineResult.FLUSH, PktLineResult.EOF):
+                return
+
+    async def _read_wanted_refs(self, reader: PktLineReader, result: FetchResult) -> None:
+        while True:
+            res = await reader.read()
+            if res is PktLineResult.DATA:
+                text = reader.last_payload.decode(errors="replace").strip()
+                parts = text.split(" ", 1)
+                if len(parts) == 2:
+                    result.wanted_refs[parts[1]] = parts[0]
+            elif res in (PktLineResult.DELIMITER, PktLineResult.FLUSH, PktLineResult.EOF):
+                return
+
+    async def _read_acknowledgments(self, reader: PktLineReader, result: FetchResult) -> None:
+        while True:
+            res = await reader.read()
+            if res is PktLineResult.DATA:
+                text = reader.last_payload.decode(errors="replace").strip()
+                if text == "ready":
+                    result.acknowledged = True
+                    return
+                if text.startswith("ACK "):
+                    result.acknowledged = True
+                elif text.startswith("NAK"):
+                    return
+            elif res in (PktLineResult.DELIMITER, PktLineResult.FLUSH, PktLineResult.EOF):
+                return
+
+    async def _read_packfile(self, reader: PktLineReader, result: FetchResult) -> None:
+        """Read the side-band-64k multiplexed packfile stream.
+
+        The pack section ends at the next flush packet. Progress messages
+        (channel 2) can be interleaved with pack data (channel 1) at any
+        point, including after the pack bytes, so keep reading until flush/EOF.
+        """
+        pack = bytearray()
+        while True:
+            res = await reader.read()
+
+            if res is PktLineResult.EOF:
+                break
+
+            if res is PktLineResult.FLUSH:
+                # End of the packfile section.
+                break
+
+            if res is PktLineResult.DELIMITER:
+                # Not expected inside the pack section; keep going.
+                continue
+
+            payload = reader.last_payload
+            if not payload:
+                continue
+
+            channel = payload[0]
+            data = payload[1:]
+
+            if channel == 1:
+                pack.extend(data)
+                if self.progress is not None:
+                    # Chunks arrive at about 8 KiB, which is the resolution the
+                    # wire actually offers; reporting finer would be theatre.
+                    self.progress.pack_received(len(data), phase=self.phase)
+            elif channel == 2:
+                # The server's own progress channel. Nothing arrives while we
+                # advertise ``no-progress``, which we do; if a server sends
+                # anyway, surface it rather than discarding it silently.
+                if self.progress is not None:
+                    self.progress.emit(
+                        self.phase,
+                        data.decode(errors="replace").strip(),
+                    )
+            elif channel == 3:
+                raise ServerSideError(
+                    data.decode(errors="replace"), url=self.repo_url
+                )
+
+        result.pack_data = bytes(pack)

@@ -1,260 +1,820 @@
-"""Native git fetch implementation.
+"""Native fetch: download pack files over git protocol v2.
 
-Implements the git fetch protocol to download pack files without subprocess.
+This module turns a :class:`~aiogit.protocol_v2.GitProtocolV2Client` fetch
+into something a git repository can actually use: a ``.pack`` file plus a
+matching ``.idx`` index in ``objects/pack``.
+
+Earlier versions of this module spoke protocol v1 (``want``/``done``). That
+is why they appeared to get nothing back: GitHub answers a v1 upload-pack
+request with HTTP 200 and an empty body. Protocol v2 is required.
 """
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import struct
 import zlib
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
-from urllib.parse import urlparse
 
-import aiohttp
+from .errors import (
+    CorruptDataError,
+    EmptyPackError,
+    FetchError,
+    ThinPackError,
+)
+from .progress import PHASE_FETCH, PHASE_FILL, ProgressTracker
+from .protocol_v2 import FetchResult, GitProtocolV2Client
 
-from .pkt_line import PktLineReader
+# How many missing delta bases to request per follow-up round. Small on
+# purpose: see fetch_pack_set.
+_FOLLOW_UP_BATCH = 16
+
+# Pack object types.
+OBJ_COMMIT = 1
+OBJ_TREE = 2
+OBJ_BLOB = 3
+OBJ_TAG = 4
+OBJ_OFS_DELTA = 6
+OBJ_REF_DELTA = 7
+
+__all__ = [
+    "FetchError",
+    "NativePackStore",
+    "ObjectSet",
+    "build_pack_index",
+    "fetch_pack",
+    "fetch_pack_set",
+    "missing_delta_bases",
+    "pack_checksum",
+    "store_loose_objects",
+]
 
 
-class NativeFetchClient:
-    """Client for native git fetch operations."""
+def _sha1(data: bytes) -> bytes:
+    return hashlib.sha1(data).digest()
 
-    def __init__(self, repo_url: str, timeout: int = 300):
-        self.repo_url = repo_url.rstrip("/")
-        self.timeout = timeout
-        self._parsed = urlparse(self.repo_url)
 
-    def _service_url(self, service: str) -> str:
-        """Build service URL."""
-        path = self._parsed.path
-        if not path.endswith(".git"):
-            path += ".git"
-        return f"{self._parsed.scheme}://{self._parsed.netloc}{path}/{service}"
+@dataclass
+class _PackEntry:
+    """One entry of a pack file, with its base reference resolved."""
 
-    async def fetch_pack(
+    offset: int
+    obj_type: int
+    data: bytes  # decompressed payload (for a delta: the delta itself)
+    base_offset: Optional[int]  # set for OBJ_OFS_DELTA
+    base_oid: Optional[bytes]  # set for OBJ_REF_DELTA
+    end: int  # exclusive end of this entry's compressed data
+
+
+@dataclass
+class ObjectSet:
+    """Objects reconstructable from one or more packs.
+
+    A thin fetch arrives as several packs whose deltas interleave: a delta in
+    pack 0 may have its base as a delta in pack 1, whose base is in pack 0.
+    Resolving each pack against only its siblings therefore stalls badly. The
+    fix is one shared table plus repeated passes until nothing new resolves,
+    which is what this holds.
+    """
+
+    # (pack_index, entry_offset) -> (obj_type, body)
+    resolved: dict[tuple[int, int], tuple[int, bytes]]
+    # oid -> (obj_type, body), for every object reachable here
+    objects: dict[bytes, tuple[int, bytes]]
+
+    @classmethod
+    def from_packs(cls, packs: list[bytes]) -> "ObjectSet":
+        set_ = cls(resolved={}, objects={})
+
+        # Walk each pack once and keep the entries, so repeated passes do not
+        # re-decompress the whole pack each time.
+        all_entries: list[list[_PackEntry]] = [
+            _walk_pack_entries(pack) for pack in packs
+        ]
+
+        # Seed with complete objects: entries that are not deltas.
+        for pi, entries in enumerate(all_entries):
+            for entry in entries:
+                if entry.obj_type in (OBJ_OFS_DELTA, OBJ_REF_DELTA):
+                    continue
+                set_.add(pi, entry.offset, entry.obj_type, entry.data)
+
+        # Then resolve deltas, repeating passes until nothing new resolves.
+        #
+        # One pass in offset order is not enough. An OFS_DELTA's base is at a
+        # lower offset, so a chain resolves in one pass -- but a REF_DELTA's
+        # base can sit anywhere, including at a higher offset or in another
+        # pack, so a single sweep leaves those entries unresolved and they are
+        # simply skipped. That is how 58 objects ended up with a body that
+        # hashed to something git did not expect.
+        progress = True
+        while progress:
+            progress = False
+            for pi, entries in enumerate(all_entries):
+                for entry in _resolve_order(entries):
+                    if (pi, entry.offset) in set_.resolved:
+                        continue
+                    if entry.obj_type not in (OBJ_OFS_DELTA, OBJ_REF_DELTA):
+                        continue
+
+                    base = set_.base_for(pi, entry)
+                    if base is None:
+                        continue
+
+                    base_type, base_body = base
+                    raw = _apply_delta(base_body, entry.data)
+                    set_.add(pi, entry.offset, base_type, raw)
+                    progress = True
+
+        return set_
+
+    def add(self, pi: int, offset: int, obj_type: int, body: bytes) -> None:
+        self.resolved[(pi, offset)] = (obj_type, body)
+        # An OID names exactly one object, so whichever reconstruction produced
+        # it is authoritative. setdefault keeps the first, which is fine because
+        # resolution now happens in dependency order.
+        self.objects.setdefault(_hash_object(_git_type(obj_type), body),
+                                (obj_type, body))
+
+    def base_for(self, pi: int, entry: _PackEntry) -> Optional[tuple[int, bytes]]:
+        """Look up the base object an entry deltas against."""
+        if entry.obj_type == OBJ_OFS_DELTA:
+            # OFS_DELTA is always relative within its own pack.
+            return self.resolved.get((pi, entry.base_offset))
+        if entry.base_oid is None:
+            return None
+        return self.objects.get(entry.base_oid)
+
+    def blocked(self, pi: int, pack: bytes) -> list[_PackEntry]:
+        """Entries whose base could not be reconstructed."""
+        return [
+            entry
+            for entry in _walk_pack_entries(pack)
+            if (pi, entry.offset) not in self.resolved
+        ]
+
+
+def build_pack_index(
+    pack_data: bytes,
+    object_set: Optional[ObjectSet] = None,
+    pack_index: int = 0,
+) -> bytes:
+    """Build a pack index (``.idx`` v2) for ``pack_data``.
+
+    The index must list every object in the pack. A delta entry is not a
+    complete object, so its base must be reconstructed first.
+
+    Pass an ``object_set`` built by :meth:`ObjectSet.from_packs` when the pack
+    is one of several that arrived together; a thin fetch spreads deltas across
+    packs, and resolving a pack in isolation leaves most of its entries
+    unresolvable. Without the set, only this pack's own entries are used.
+    """
+    entries = _walk_pack_entries(pack_data)
+
+    if not entries:
+        raise CorruptDataError("pack contains no entries")
+
+    if object_set is None:
+        object_set = ObjectSet.from_packs([pack_data])
+
+    blocked = object_set.blocked(pack_index, pack_data)
+    if blocked:
+        entry = blocked[0]
+        raise ThinPackError(
+            "pack is thin: entry at offset "
+            f"{entry.offset} has a base that could not be reconstructed"
+        )
+
+    indexed: list[tuple[bytes, int, int]] = []  # (oid20, crc32, offset)
+    for entry in entries:
+        obj_type, body = object_set.resolved[(pack_index, entry.offset)]
+        oid = _hash_object(_git_type(obj_type), body)
+
+        # Git's per-entry CRC covers the entry header through the end of its
+        # compressed data -- exactly pack[offset:end].
+        crc = zlib.crc32(pack_data[entry.offset:entry.end]) & 0xFFFFFFFF
+        indexed.append((oid, crc, entry.offset))
+
+    if not indexed:
+        raise CorruptDataError("could not resolve any pack entries")
+
+    indexed.sort(key=lambda row: row[0])
+
+    return _encode_idx(indexed, pack_data)
+
+
+def _resolve_order(entries: list[_PackEntry]) -> list[_PackEntry]:
+    """Order entries so that a base is reconstructed before anything that needs it.
+
+    Pack entries are stored with their base at a *lower* offset, so sorting by
+    offset already puts every base before its dependants -- for OFS_DELTA at
+    least. REF_DELTA bases are found by OID and may live anywhere, so they are
+    handled by falling back to the shared object table at lookup time.
+
+    Returns the entries sorted by offset, which is the order git itself writes
+    them in.
+    """
+    return sorted(entries, key=lambda e: e.offset)
+
+
+def _git_type(obj_type: int) -> bytes:
+    try:
+        return {
+            OBJ_COMMIT: b"commit",
+            OBJ_TREE: b"tree",
+            OBJ_BLOB: b"blob",
+            OBJ_TAG: b"tag",
+        }[obj_type]
+    except KeyError:
+        raise CorruptDataError(f"unknown pack object type {obj_type}") from None
+
+
+def _hash_object(kind: bytes, body: bytes) -> bytes:
+    header = kind + b" " + str(len(body)).encode() + b"\x00"
+    return _sha1(header + body)
+
+
+
+
+
+def _walk_pack_entries(
+    pack_data: bytes,
+) -> list[tuple[int, int, bytes, Optional[int], int]]:
+    """Walk pack entries.
+
+    Returns a list of ``(offset, obj_type, data, base_offset, end)`` where
+    ``end`` is the exclusive end of this entry's compressed data. Git's pack
+    CRC covers exactly ``pack[offset:end]``, so recording the bound while we
+    walk is what makes a correct index possible -- guessing it from the next
+    entry is not equivalent, because deltas and large varints shift the
+    boundary.
+    """
+    if pack_data[:4] != b"PACK":
+        raise CorruptDataError("not a pack file")
+
+    version, num_objects = struct.unpack(">II", pack_data[4:12])
+    if version not in (2, 3):
+        raise CorruptDataError(f"unsupported pack version {version}")
+
+    entries: list[tuple[int, int, bytes, Optional[int], int]] = []
+    pos = 12
+
+    for _ in range(num_objects):
+        start = pos
+        header = pack_data[pos]
+        pos += 1
+
+        obj_type = (header >> 4) & 0x07
+        size = header & 0x0F
+        shift = 4
+        while header & 0x80:
+            header = pack_data[pos]
+            pos += 1
+            size |= (header & 0x7F) << shift
+            shift += 7
+
+        base_offset: Optional[int] = None
+        base_oid: Optional[bytes] = None
+        if obj_type == OBJ_OFS_DELTA:
+            # The negative offset is a variable-length integer. Read it and
+            # advance past it in one step: reading the value and then skipping
+            # the same bytes again leaves the stream misaligned, which corrupts
+            # every following entry.
+            neg, pos = _read_ofs_delta_offset(pack_data, pos)
+            base_offset = start - neg
+        elif obj_type == OBJ_REF_DELTA:
+            base_oid = pack_data[pos:pos + 20]
+            pos += 20
+
+        body, pos = _read_deflated(pack_data, pos)
+        entries.append(
+            _PackEntry(
+                offset=start,
+                obj_type=obj_type,
+                data=body,
+                base_offset=base_offset,
+                base_oid=base_oid,
+                end=pos,
+            )
+        )
+
+    return entries
+
+
+def _read_ofs_delta_offset(data: bytes, pos: int) -> tuple[int, int]:
+    """Read an OFS_DELTA's negative offset, returning it and the new position.
+
+    Git encodes this as a base-128 varint where every byte but the last has
+    its high bit set, and the value is accumulated as
+    ``value = (value + 1) << 7 | (byte & 0x7F)``.
+    """
+    byte = data[pos]
+    pos += 1
+    value = byte & 0x7F
+    while byte & 0x80:
+        byte = data[pos]
+        pos += 1
+        value = ((value + 1) << 7) | (byte & 0x7F)
+    return value, pos
+
+
+def _read_deflated(data: bytes, pos: int) -> tuple[bytes, int]:
+    """Inflate one entry's payload, returning it and the new position.
+
+    Pack entries are zlib-wrapped DEFLATE, not raw DEFLATE: a git-written pack
+    starts an entry's payload with ``78 9c``, a zlib header. So the decompressor
+    keeps the default ``wbits=15``.
+
+    ``unused_data`` is what tells us where this entry's compressed bytes stop.
+    It is only populated after the stream is complete, so the caller must not
+    assume a fixed size -- the boundary has to come from here rather than from
+    the next entry's offset, because delta headers and large size varints shift
+    that boundary.
+    """
+    decompressor = zlib.decompressobj()
+    body = decompressor.decompress(data[pos:])
+    consumed = len(data[pos:]) - len(decompressor.unused_data)
+    return body, pos + consumed
+
+
+def _apply_delta(base: bytes, delta: bytes) -> bytes:
+    """Apply a git delta to ``base`` and return the reconstructed object."""
+    pos = 0
+
+    # Source size, then target size (both variable-length).
+    _src_size, pos = _read_varint(delta, pos)
+    target_size, pos = _read_varint(delta, pos)
+
+    out = bytearray()
+    while pos < len(delta):
+        cmd = delta[pos]
+        pos += 1
+
+        if cmd & 0x80:
+            # Copy from base. The operand bytes are little-endian, and each
+            # byte's weight is fixed by the *bit* index that selected it, not by
+            # how many bytes were consumed before it. That distinction matters
+            # whenever the opcode's bits are not contiguous: 0x95 selects bits
+            # 0 and 2, so the second byte is worth 1<<16, not 1<<8.
+            #
+            # Shifting per byte consumed instead gives a smaller offset and a
+            # silently wrong reconstruction -- the output length still matches
+            # the delta's target size, so nothing looks obviously broken.
+            # Confirmed against the server: for opcode 0x95 the per-bit reading
+            # yields an object the repository contains, and the per-byte reading
+            # yields one it does not.
+            offset = 0
+            for i in range(4):
+                if cmd & (1 << i):
+                    offset |= delta[pos] << (8 * i)
+                    pos += 1
+            size = 0
+            for i in range(3):
+                if cmd & (1 << (4 + i)):
+                    size |= delta[pos] << (8 * i)
+                    pos += 1
+            if size == 0:
+                size = 0x10000
+            out.extend(base[offset:offset + size])
+        elif cmd:
+            # Insert literal.
+            out.extend(delta[pos:pos + cmd])
+            pos += cmd
+        # cmd == 0 is reserved.
+
+    return bytes(out[:target_size])
+
+
+def _read_varint(data: bytes, pos: int) -> tuple[int, int]:
+    value = 0
+    shift = 0
+    while True:
+        byte = data[pos]
+        pos += 1
+        value |= (byte & 0x7F) << shift
+        if not byte & 0x80:
+            return value, pos
+        shift += 7
+
+
+def _encode_idx(indexed: list[tuple[bytes, int, int]], pack_data: bytes) -> bytes:
+    """Encode a v2 pack index from sorted ``(oid, crc, offset)`` rows."""
+    idx = bytearray()
+
+    idx.extend(b"\377tOc")           # magic
+    idx.extend(struct.pack(">I", 2))  # version
+
+    # Fan-out table: cumulative count per leading byte.
+    fanout = [0] * 256
+    for oid, _crc, _off in indexed:
+        fanout[oid[0]] += 1
+    for i in range(1, 256):
+        fanout[i] += fanout[i - 1]
+    for count in fanout:
+        idx.extend(struct.pack(">I", count))
+
+    # Object names (sorted).
+    for oid, _crc, _off in indexed:
+        idx.extend(oid)
+
+    # CRC32 values.
+    for _oid, crc, _off in indexed:
+        idx.extend(struct.pack(">I", crc & 0xFFFFFFFF))
+
+    # Offsets. 31-bit inline; larger offsets go in the 64-bit table.
+    large: list[int] = []
+    for _oid, _crc, off in indexed:
+        if off & 0x80000000:
+            idx.extend(struct.pack(">I", 0x80000000 | len(large)))
+            large.append(off)
+        else:
+            idx.extend(struct.pack(">I", off))
+
+    for off in large:
+        idx.extend(struct.pack(">Q", off))
+
+    # Trailer: the pack's SHA-1, then the index's own SHA-1 over everything
+    # above. Note that a pack's checksum covers everything *except* its own
+    # trailing 20 bytes -- those bytes are the checksum, so hashing the whole
+    # file yields a different value and git rejects the index outright.
+    idx.extend(pack_checksum(pack_data))
+    idx.extend(_sha1(bytes(idx)))
+
+    return bytes(idx)
+
+
+def pack_checksum(pack_data: bytes) -> bytes:
+    """Return the checksum git associates with ``pack_data``.
+
+    This is the SHA-1 of the pack with its trailing 20 bytes excluded, which
+    is also the digest that appears in the ``pack-<digest>.pack`` filename.
+    """
+    return _sha1(pack_data[:-20])
+
+
+class NativePackStore:
+    """Writes fetched packs and their indexes into a repository."""
+
+    def __init__(self, pack_dir: Path):
+        self.pack_dir = pack_dir
+        pack_dir.mkdir(parents=True, exist_ok=True)
+
+    def save(
         self,
-        dest: Path,
-        want_refs: list[str],
-        have_refs: Optional[list[str]] = None,
-        depth: Optional[int] = None,
-        filter_spec: Optional[str] = None,
-    ) -> tuple[bytes, list[str]]:
-        """Fetch a pack file from the remote repository.
+        pack_data: bytes,
+        extra_packs: Optional[list[bytes]] = None,
+    ) -> tuple[Path, Path]:
+        """Persist a pack and index, returning their paths.
 
-        Args:
-            dest: Destination directory for the git repository
-            want_refs: List of OIDs to fetch (want lines)
-            have_refs: List of OIDs we have locally (have lines)
-            depth: If set, request shallow clone with this depth
-            filter_spec: Filter spec like 'blob:none'
+        ``extra_packs`` are sibling packs the server sent alongside this one.
+        A shallow fetch of a large repository arrives thin: deltas spread across
+        several packs, some resolvable only against another. So all packs are
+        written first, then a single shared object set is built over all of
+        them and each index is drawn from it. Indexing a pack in isolation
+        would leave most of its entries unresolvable.
 
-        Returns:
-            Tuple of (pack_data, shallow_oids)
+        Returns the primary pack's (pack, idx) pair.
         """
-        async with aiohttp.ClientSession() as session:
-            upload_pack_url = self._service_url("git-upload-pack")
+        if not pack_data:
+            raise CorruptDataError("refusing to save an empty pack")
+        if pack_data[:4] != b"PACK":
+            raise CorruptDataError("refusing to save data that is not a pack file")
 
-            # Build fetch request using pkt-line format
-            request_data = bytearray()
+        all_packs = [pack_data] + [p for p in (extra_packs or ()) if p]
 
-            # Send want lines
-            for i, oid in enumerate(want_refs):
-                if i == 0:
-                    # First want includes capabilities
-                    caps = "multi_ack_detailed side-band-64k no-progress"
-                    if depth:
-                        caps += " shallow"
-                    if filter_spec:
-                        caps += f" filter {filter_spec}"
-                    line = f"want {oid} {caps}\n"
-                else:
-                    line = f"want {oid}\n"
+        # Write every pack before indexing any of them.
+        for pack in all_packs:
+            digest = pack_checksum(pack).hex()
+            (self.pack_dir / f"pack-{digest}.pack").write_bytes(pack)
 
-                length = len(line) + 4
-                request_data.extend(f"{length:04x}".encode())
-                request_data.extend(line.encode())
+        # Resolve deltas across the whole set at once.
+        object_set = ObjectSet.from_packs(all_packs)
 
-            # Send have lines (if any)
-            if have_refs:
-                for oid in have_refs:
-                    line = f"have {oid}\n"
-                    length = len(line) + 4
-                    request_data.extend(f"{length:04x}".encode())
-                    request_data.extend(line.encode())
+        results: list[tuple[Path, Path]] = []
+        for pi, pack in enumerate(all_packs):
+            digest = pack_checksum(pack).hex()
+            idx_data = build_pack_index(pack, object_set=object_set, pack_index=pi)
+            idx_path = self.pack_dir / f"pack-{digest}.idx"
+            idx_path.write_bytes(idx_data)
+            results.append(
+                (self.pack_dir / f"pack-{digest}.pack", idx_path)
+            )
 
-            # Send deepen if shallow
-            if depth:
-                line = f"deepen {depth}\n"
-                length = len(line) + 4
-                request_data.extend(f"{length:04x}".encode())
-                request_data.extend(line.encode())
+        return results[0]
 
-            # Send done
-            request_data.extend(b"0004done\n")
 
-            # Flush
-            request_data.extend(b"0000")
+async def fetch_pack(
+    repo_url: str,
+    want_oids: list[str],
+    timeout: int = 300,
+    depth: Optional[int] = None,
+    filter_spec: Optional[str] = None,
+    want_refs: Optional[list[str]] = None,
+    *,
+    token: Optional[str] = None,
+) -> FetchResult:
+    """Fetch a pack over protocol v2.
 
-            # Send request
-            async with session.post(
-                upload_pack_url,
-                data=request_data,
-                headers={
-                    "Content-Type": "application/x-git-upload-pack-request",
-                    "Accept": "application/x-git-upload-pack-result",
-                    "User-Agent": "git/2.30.0",
-                },
-                timeout=aiohttp.ClientTimeout(total=self.timeout),
-            ) as resp:
-                if resp.status != 200:
-                    error_text = await resp.text()
-                    raise RuntimeError(f"HTTP {resp.status}: {error_text}")
+    Args:
+        repo_url: Repository URL (https/http).
+        want_oids: Object IDs to request.
+        timeout: Total timeout in seconds.
+        depth: Request a shallow history of this depth.
+        filter_spec: Partial-clone filter, e.g. ``"blob:none"``.
+        want_refs: Ref names to request (uses ``want-ref``).
+        token: Optional GitHub personal access token for private repositories.
 
-                # Read response
-                reader = PktLineReader(resp.content)
-                pack_data = bytearray()
-                shallow_oids = []
+    Returns:
+        The :class:`FetchResult`, whose ``pack_data`` is a valid pack file.
 
-                # Read sections
-                while True:
-                    pkt = await reader.read_pkt_line()
-                    if pkt is None:
-                        break
+    Raises:
+        EmptyPackError: If the response contains no pack data.
+        AiogitError: If the transport or server failed.
+    """
+    client = GitProtocolV2Client(repo_url, timeout=timeout, token=token)
+    result = await client.fetch(
+        want_oids=want_oids,
+        deepen=depth,
+        filter_spec=filter_spec,
+        want_refs=want_refs,
+    )
 
-                    # Check for section headers
-                    if pkt.startswith(b"acknowledgments"):
-                        # Read acknowledgments section
-                        while True:
-                            ack_pkt = await reader.read_pkt_line()
-                            if ack_pkt is None:
-                                break
-                            if ack_pkt.startswith(b"NAK"):
-                                break
-                            elif ack_pkt.startswith(b"ACK "):
-                                # Server acknowledged - ready to send pack
-                                break
-                            elif ack_pkt.startswith(b"ready"):
-                                break
+    if not result.pack_data:
+        raise EmptyPackError(
+            "server returned no pack data; the repository may be empty",
+            url=repo_url,
+        )
 
-                    elif pkt.startswith(b"shallow-info"):
-                        # Read shallow info section
-                        while True:
-                            shallow_pkt = await reader.read_pkt_line()
-                            if shallow_pkt is None:
-                                break
-                            if shallow_pkt.startswith(b"shallow "):
-                                oid = shallow_pkt[8:].decode().strip()
-                                shallow_oids.append(oid)
-                            elif shallow_pkt.startswith(b"unshallow "):
-                                # Unshallow - remove from list
-                                oid = shallow_pkt[10:].decode().strip()
-                                if oid in shallow_oids:
-                                    shallow_oids.remove(oid)
+    return result
 
-                    elif pkt.startswith(b"packfile"):
-                        # Packfile section - read side-band multiplexed data
-                        while True:
-                            band_pkt = await reader.read_pkt_line()
-                            if band_pkt is None:
-                                break
 
-                            # First byte is side-band channel
-                            if len(band_pkt) > 0:
-                                channel = band_pkt[0]
-                                data = band_pkt[1:]
+def missing_delta_bases(pack_data: bytes) -> list[bytes]:
+    """Return OIDs of REF_DELTA bases that this pack does not contain.
 
-                                if channel == 1:
-                                    # Pack data
-                                    pack_data.extend(data)
-                                elif channel == 2:
-                                    # Progress messages (skip)
-                                    pass
-                                elif channel == 3:
-                                    # Error message
-                                    error_msg = data.decode(errors="replace")
-                                    raise RuntimeError(f"Git error: {error_msg}")
+    A server answering a shallow request may send a *thin* pack: deltas whose
+    base objects it assumes the client already has. Those entries cannot be
+    turned into index rows without their bases, so the caller needs to know
+    which OIDs to ask for.
+    """
+    entries = _walk_pack_entries(pack_data)
+    present: set[bytes] = set()
 
-                    elif pkt.startswith(b"ERR "):
-                        # Error
-                        error_msg = pkt[4:].decode(errors="replace")
-                        raise RuntimeError(f"Git error: {error_msg}")
+    for entry in entries:
+        if entry.obj_type in (OBJ_OFS_DELTA, OBJ_REF_DELTA):
+            continue
+        kind = _git_type(entry.obj_type)
+        present.add(_hash_object(kind, entry.data))
 
-                return bytes(pack_data), shallow_oids
+    return [
+        entry.base_oid
+        for entry in entries
+        if entry.obj_type == OBJ_REF_DELTA and entry.base_oid not in present
+    ]
 
-    async def save_pack(self, dest: Path, pack_data: bytes) -> tuple[Path, Path]:
-        """Save pack file and create index.
 
-        Args:
-            dest: Destination directory (git objects/pack)
-            pack_data: Raw pack file data
+def store_loose_objects(
+    objects_dir: Path,
+    packs: list[bytes],
+    only: Optional[set[str]] = None,
+    alongside: Optional[list[bytes]] = None,
+) -> int:
+    """Write objects from ``packs`` as loose objects.
 
-        Returns:
-            Tuple of (pack_file_path, idx_file_path)
-        """
-        dest.mkdir(parents=True, exist_ok=True)
+    This is how the objects a shallow pack omits are added back. They go in
+    loose rather than as another pack on purpose: a second pack would need its
+    own index, and two index files whose entries overlap make git report the
+    affected objects as corrupt, because one index resolves a delta the other
+    does not. Loose objects need no index at all.
 
-        # Compute pack hash
-        pack_hash = hashlib.sha1(pack_data).hexdigest()
+    Args:
+        objects_dir: The repository's ``objects`` directory.
+        packs: Packs to read objects from.
+        only: If given, hex OIDs to write and nothing else. A follow-up fetch
+            often returns more than was asked for, and anything unreferenced
+            shows up in ``git fsck`` as dangling.
+        alongside: Packs already on disk. A follow-up pack may delta against
+            them, so they must be in scope when it is resolved.
 
-        # Save pack file
-        pack_file = dest / f"pack-{pack_hash}.pack"
-        pack_file.write_bytes(pack_data)
+    Returns:
+        The number of objects written.
+    """
+    wanted = {oid.lower() for oid in only} if only is not None else None
 
-        # Create index file
-        idx_file = dest / f"pack-{pack_hash}.idx"
-        idx_data = self._create_idx(pack_data)
-        idx_file.write_bytes(idx_data)
+    written = 0
+    # Resolve the follow-up packs together with everything already held. A
+    # follow-up pack can delta against an object in the original pack, and
+    # resolving it in isolation produces a body that hashes to something else
+    # entirely -- which git then reports as a corrupt object.
+    try:
+        combined = ObjectSet.from_packs([*(alongside or []), *packs])
+    except FetchError:
+        return 0
 
-        return pack_file, idx_file
+    # Objects the existing packs already provide must not be rewritten as loose:
+    # a loose copy can differ from the packed one if the delta resolved against
+    # the wrong base, and git would then see two objects with one name.
+    existing = ObjectSet.from_packs(list(alongside)) if alongside else None
 
-    def _create_idx(self, pack_data: bytes) -> bytes:
-        """Create a pack index file from pack data.
+    for oid, (obj_type, body) in combined.objects.items():
+        hexoid = oid.hex()
+        if wanted is not None and hexoid not in wanted:
+            continue
+        if existing is not None and oid in existing.objects:
+            continue
 
-        This is a simplified implementation that creates a valid idx file
-        with the pack hash as the only object.
-        """
-        import struct
+        # Loose objects live at <first two hex chars>/<remaining 38>. Slicing
+        # the raw bytes and hexing each half would give 4 characters for the
+        # directory, which git never looks in.
+        path = objects_dir / hexoid[:2] / hexoid[2:]
+        if path.exists():
+            continue
+        kind = _git_type(obj_type)
+        header = kind + b" " + str(len(body)).encode() + b"\x00"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(zlib.compress(header + body))
+        written += 1
 
-        # IDX v2 format
-        idx = bytearray()
+    return written
 
-        # Magic: \377tOc
-        idx.extend(b'\377tOc')
 
-        # Version: 2
-        idx.extend(struct.pack('>I', 2))
+async def fetch_missing_blobs(
+    repo_url: str,
+    needed: set[str],
+    have: ObjectSet,
+    timeout: int = 300,
+    filter_spec: Optional[str] = None,
+    batch: int = 32,
+    progress: Optional[ProgressTracker] = None,
+    *,
+    token: Optional[str] = None,
+) -> list[bytes]:
+    """Fetch objects that a shallow pack references but does not contain.
 
-        # Fan-out table (256 entries)
-        # For now, just put all objects in the last bucket
-        for i in range(256):
-            if i == 255:
-                idx.extend(struct.pack('>I', 1))  # 1 object
-            else:
-                idx.extend(struct.pack('>I', 0))
+    GitHub's answer to ``deepen 1`` omits some blobs that the fetched trees
+    still point at -- verified against git/git, where 58 such blobs were absent
+    from the pack while a direct fetch by OID returned each one. Rather than
+    leave those files missing from the working tree, ask for exactly what we
+    could not resolve.
 
-        # Object names (SHA-1 hashes)
-        # For a real implementation, we'd parse the pack and extract all OIDs
-        # For now, use a placeholder
-        placeholder_oid = b'\x00' * 20
-        idx.extend(placeholder_oid)
+    Args:
+        repo_url: Repository URL.
+        needed: Hex OIDs the caller needs but cannot resolve.
+        have: Objects already reconstructable, used to skip work.
+        timeout: Per-request timeout.
+        filter_spec: Partial-clone filter, if any.
+        batch: How many OIDs to request per round trip.
+        progress: Optional :class:`ProgressTracker`; bytes received are reported
+            against the ``fill`` phase.
+        token: Optional GitHub personal access token for private repositories.
 
-        # CRC32 table
-        import zlib
-        crc = zlib.crc32(pack_data) & 0xffffffff
-        idx.extend(struct.pack('>I', crc))
+    Returns:
+        Any packs the server sent in response, possibly empty. The caller
+        normally stores these as loose objects rather than indexing them.
+    """
+    from .protocol_v2 import GitProtocolV2Client
 
-        # Offset table
-        idx.extend(struct.pack('>I', 12))  # Offset to first object
+    client = GitProtocolV2Client(repo_url, timeout=timeout, progress=progress, token=token)
+    missing = [oid for oid in needed if bytes.fromhex(oid) not in have.objects]
+    if not missing:
+        return []
 
-        # Large offset table (empty for now)
+    if progress is not None:
+        # Label this client's byte events as the fill phase rather than the
+        # initial fetch, since it is only fetching what the first pack omitted.
+        client.phase = PHASE_FILL
+        progress.fill_started(len(missing))
 
-        # Trailer: pack checksum + idx checksum
-        pack_checksum = hashlib.sha1(pack_data).digest()
-        idx.extend(pack_checksum)
+    packs: list[bytes] = []
+    seen: set[bytes] = set()
 
-        idx_checksum = hashlib.sha1(bytes(idx)).digest()
-        idx.extend(idx_checksum)
+    for start in range(0, len(missing), batch):
+        chunk = missing[start:start + batch]
+        try:
+            result = await client.fetch(
+                want_oids=chunk,
+                filter_spec=filter_spec,
+            )
+        except FetchError:
+            # A chunk we cannot fetch is reported by the caller through fsck;
+            # do not abandon the ones we can still get.
+            continue
 
-        return bytes(idx)
+        if not result.pack_data:
+            continue
+
+        digest = pack_checksum(result.pack_data)
+        if digest in seen:
+            continue
+        seen.add(digest)
+        packs.append(result.pack_data)
+
+    return packs
+
+
+async def fetch_pack_set(
+    repo_url: str,
+    want_oids: list[str],
+    timeout: int = 300,
+    depth: Optional[int] = None,
+    filter_spec: Optional[str] = None,
+    max_rounds: int = 8,
+    progress: Optional[ProgressTracker] = None,
+    *,
+    token: Optional[str] = None,
+) -> tuple[list[bytes], FetchResult]:
+    """Fetch a pack plus any follow-up packs needed to resolve thin deltas.
+
+    Returns ``(packs, first_result)``. ``packs[0]`` is the primary pack; the
+    rest are the bases it needed. ``first_result`` carries the shallow OIDs and
+    ref information from the original request.
+
+    This is the loop that most needs reporting: up to ``max_rounds`` iterations,
+    each batching ``_FOLLOW_UP_BATCH`` wants, each a full round trip. A caller
+    that passes ``progress`` sees a round number on every follow-up so it can
+    show something during what is otherwise a long silence.
+
+    Args:
+        repo_url: Repository URL.
+        want_oids: Object IDs to request.
+        timeout: Total timeout in seconds.
+        depth: Request a shallow history of this depth.
+        filter_spec: Partial-clone filter, e.g. ``"blob:none"``.
+        max_rounds: Maximum follow-up rounds for thin-pack resolution.
+        progress: Optional progress tracker.
+        token: Optional GitHub personal access token for private repositories.
+    """
+    client = GitProtocolV2Client(repo_url, timeout=timeout, progress=progress, token=token)
+
+    result = await client.fetch(
+        want_oids=want_oids,
+        deepen=depth,
+        filter_spec=filter_spec,
+    )
+    if not result.pack_data:
+        raise EmptyPackError(
+            "server returned no pack data; the repository may be empty",
+            url=repo_url,
+        )
+
+    packs = [result.pack_data]
+    asked = {oid.lower() for oid in want_oids}
+    seen = {pack_checksum(result.pack_data)}
+
+    for round_no in range(1, max_rounds + 1):
+        # Collect bases missing from any pack we hold, deduplicated and minus
+        # everything we have already asked for.
+        pending: list[str] = []
+        queued: set[str] = set()
+        for pack in packs:
+            for oid in missing_delta_bases(pack):
+                hexoid = oid.hex()
+                if hexoid in asked or hexoid in queued:
+                    continue
+                queued.add(hexoid)
+                pending.append(hexoid)
+
+        if not pending:
+            return packs, result
+
+        if progress is not None:
+            progress.emit(
+                PHASE_FETCH,
+                f"resolving {len(pending)} missing delta bases "
+                f"(pack {len(packs)})",
+                rounds=round_no,
+            )
+
+        # Declare what we already hold as ``have`` lines alongside the wants.
+        # Without them the server replies with another thin pack: it has no way
+        # to know we are missing the bases, so it keeps withholding them. With
+        # them the negotiation can answer "ready" and send a thick pack.
+        #
+        # Wants are batched, because a large want list makes the server cover
+        # only part of it -- verified against GitHub, where a bulk request
+        # delivered 43 of 91 objects but a single-object request delivered it.
+        owned = sorted(
+            oid.hex() for oid, (_t, _b) in ObjectSet.from_packs(packs).objects.items()
+        )
+
+        for start in range(0, len(pending), _FOLLOW_UP_BATCH):
+            batch = pending[start:start + _FOLLOW_UP_BATCH]
+            asked.update(batch)
+
+            follow_up = await client.fetch(
+                want_oids=batch,
+                have_oids=owned,
+                deepen=None,  # deliberately not shallow: we want these objects
+                filter_spec=filter_spec,
+            )
+            if not follow_up.pack_data:
+                continue
+
+            digest = pack_checksum(follow_up.pack_data)
+            if digest in seen:
+                continue
+            seen.add(digest)
+            packs.append(follow_up.pack_data)
+
+    return packs, result

@@ -5,21 +5,50 @@ Implements the HTTP-based git smart protocol (for https:// and http:// URLs).
 
 from __future__ import annotations
 
-import asyncio
-from typing import Optional
 from urllib.parse import urlparse
 
 import aiohttp
+
+from .errors import (
+    ProtocolError,
+    RepositoryNotFound,
+    ServerError,
+    translate,
+)
 from .pkt_line import PktLineReader
+
+
+def _status_error(status: int, url: str, detail: str = "") -> Exception:
+    """Map an HTTP error status onto the aiogit hierarchy.
+
+    Mirrors ``protocol_v2._status_error``. GitHub answers a request for a
+    repository that does not exist, or exists but is private, with ``401``
+    rather than ``404``; both mean "not available to us", so mapping 401 to a
+    credentials problem would send a caller looking for a token when the
+    repository simply is not there.
+    """
+    if status in (401, 403, 404):
+        return RepositoryNotFound(
+            detail or "repository not available", url=url, status=status
+        )
+    return ServerError(detail or f"HTTP {status}", url=url, status=status)
 
 
 class GitHTTPClient:
     """Async HTTP client for git smart protocol."""
 
-    def __init__(self, repo_url: str, timeout: int = 60):
+    def __init__(self, repo_url: str, timeout: int = 60, *, token: Optional[str] = None):
         self.repo_url = repo_url.rstrip("/")
         self.timeout = timeout
-        self._parsed = urlparse(self.repo_url)
+        self._parsed = urlparse(repo_url)
+        # Optional GitHub personal access token for private repositories.
+        self.token = token
+
+    def _auth_headers(self) -> dict[str, str]:
+        """Build authorization headers if a token is present."""
+        if self.token:
+            return {"Authorization": f"Bearer {self.token}"}
+        return {}
 
     def _info_refs_url(self) -> str:
         """Build info/refs URL."""
@@ -32,55 +61,72 @@ class GitHTTPClient:
         """List remote refs using HTTP smart protocol v1.
 
         Protocol v1 is simpler: GET info/refs returns ref advertisement directly.
+
+        Raises:
+            RepositoryNotFound: The server refused, or the repo is unavailable.
+            ProtocolError: The advertisement did not parse.
+            AiogitError: The transport failed, or timed out.
         """
         url = self._info_refs_url()
 
-        async with aiohttp.ClientSession() as session:
-            async with session.get(
-                url,
-                params={"service": "git-upload-pack"},
-                headers={
-                    "User-Agent": "aiogit/0.1",
-                },
-                timeout=aiohttp.ClientTimeout(total=self.timeout),
-            ) as resp:
-                if resp.status != 200:
-                    raise RuntimeError(f"HTTP {resp.status}: {await resp.text()}")
+        try:
+            async with aiohttp.ClientSession() as session:
+                headers = {
+                    "User-Agent": "aiogit/0.2",
+                    **self._auth_headers(),
+                }
+                async with session.get(
+                    url,
+                    params={"service": "git-upload-pack"},
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=self.timeout),
+                ) as resp:
+                    if resp.status != 200:
+                        text = await resp.text()
+                        raise _status_error(resp.status, url, text[:200])
 
-                # Read response as pkt-line (protocol v1 format)
-                reader = PktLineReader(resp.content)
-                refs = {}
+                    # Read response as pkt-line (protocol v1 format)
+                    reader = PktLineReader(resp.content)
+                    refs: dict[str, str] = {}
 
-                # First line is a comment: # service=git-upload-pack
-                first_pkt = await reader.read_pkt_line()
-                if first_pkt and not first_pkt.startswith(b"#"):
-                    raise RuntimeError(f"Unexpected first packet: {first_pkt}")
+                    # First line is a comment: # service=git-upload-pack
+                    first_pkt = await reader.read_pkt_line()
+                    if first_pkt and not first_pkt.startswith(b"#"):
+                        raise ProtocolError(
+                            f"unexpected first packet: {first_pkt!r}", url=url
+                        )
 
-                # Flush packet
-                await reader.read_pkt_line()
+                    # Flush packet
+                    await reader.read_pkt_line()
 
-                # Now read refs
-                # Format: <sha> <refname>\0<capabilities>
-                while True:
-                    pkt = await reader.read_pkt_line()
-                    if pkt is None:
-                        break
+                    # Now read refs
+                    # Format: <sha> <refname>\0<capabilities>
+                    while True:
+                        pkt = await reader.read_pkt_line()
+                        if pkt is None:
+                            break
 
-                    # Parse ref line
-                    # Split on NUL to get ref name and capabilities
-                    if b"\0" in pkt:
-                        ref_part, caps = pkt.split(b"\0", 1)
-                    else:
-                        ref_part = pkt
+                        # Split on NUL to separate ref name from capabilities.
+                        if b"\0" in pkt:
+                            ref_part = pkt.split(b"\0", 1)[0]
+                        else:
+                            ref_part = pkt
 
-                    # Split sha and ref name
-                    if b" " in ref_part:
-                        sha, ref = ref_part.split(b" ", 1)
-                        sha = sha.decode()
-                        ref = ref.decode().strip()  # Remove trailing newline
+                        if b" " in ref_part:
+                            sha, ref = ref_part.split(b" ", 1)
+                            sha = sha.decode()
+                            ref = ref.decode().strip()
 
-                        # Skip capabilities like multi_ack, side-band-64k, etc.
-                        if not ref.startswith("capability[]="):
-                            refs[ref] = sha
+                            # Skip capability[] entries, which are not refs.
+                            if not ref.startswith("capability[]="):
+                                refs[ref] = sha
 
-                return refs
+                    return refs
+        except (ProtocolError, RepositoryNotFound, ServerError):
+            raise
+        except Exception as exc:
+            # aiohttp and asyncio raise their own types; translate so callers
+            # can catch AiogitError and get a message. A bare asyncio.TimeoutError
+            # str()s to the empty string, which is how a timed-out ls-remote
+            # once reported nothing at all.
+            raise translate(exc, url=url) from exc

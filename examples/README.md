@@ -1,187 +1,169 @@
 # Examples for aiogit
 
-This directory contains example scripts demonstrating aiogit usage.
+Every snippet here uses an API that exists and is covered by the test suite.
+`python -m pytest tests/` is the reference for what actually works.
 
-## Basic Operations
+No `git` subprocess is involved in any of these.
 
-### List Remote Refs
+## Ref discovery
 
 ```python
 import asyncio
 from aiogit import ls_remote
 
 async def main():
-    refs = await ls_remote("https://github.com/user/repo.git")
+    refs = await ls_remote("https://github.com/git/git.git")
     print(f"Found {len(refs)} refs")
-    for ref, sha in list(refs.items())[:5]:
-        print(f"  {ref}: {sha[:8]}")
+    for ref, oid in list(refs.items())[:5]:
+        print(f"  {ref}: {oid[:8]}")
 
 asyncio.run(main())
 ```
 
-### Shallow Clone
+`ls_remote` returns `{}` when the URL is not HTTP(S), the host is unreachable,
+or the request times out — it does not distinguish those cases. A genuinely
+empty repository also yields `{}`.
+
+## Clone
 
 ```python
 import asyncio
+from pathlib import Path
+from aiogit import clone
+
+async def main():
+    result = await clone(
+        "https://github.com/git/git.git",
+        Path("./clone"),
+        depth=1,           # shallow
+        timeout=900,
+    )
+    if result.success:
+        print(f"cloned {result.commit_oid[:8]}")
+        print(f"  pack: {result.pack_size:,} bytes")
+        print(f"  objects: {result.object_count:,}")
+    else:
+        print(f"failed: {result.error}")
+
+asyncio.run(main())
+```
+
+A full clone of git/git is ~200 MB; prefer `depth` unless you need history.
+
+### Blobless clone
+
+Commits and trees without file contents. The server must advertise the
+`filter` capability; GitHub does.
+
+```python
+from aiogit import blobless_clone
+
+result = await blobless_clone(
+    "https://github.com/git/git.git",
+    Path("./metadata"),
+)
+```
+
+This does not check out a working tree — `blobless_clone` passes
+`checkout=False`.
+
+## Batch operations
+
+```python
+import asyncio
+from pathlib import Path
+from aiogit import parallel_clone, parallel_ls_remote
+
+async def main():
+    repos = [
+        "https://github.com/octocat/Hello-World.git",
+        "https://github.com/octocat/Spoon-Knife.git",
+    ]
+
+    for url, refs in (await parallel_ls_remote(repos, concurrency=10)).items():
+        print(f"{url.rsplit('/', 1)[-1]}: {len(refs)} refs")
+
+    results = await parallel_clone(
+        repos,
+        dest_dir=Path("./clones"),
+        concurrency=2,
+        depth=1,
+    )
+    for url, result in results.items():
+        mark = "ok" if result.success else "FAILED"
+        print(f"{mark}: {url.rsplit('/', 1)[-1]}")
+
+asyncio.run(main())
+```
+
+`parallel_clone` names each destination after the repo, stripping `.git`.
+It does not create `dest_dir` for you.
+
+## Inspecting a clone
+
+There is no `inspect_repo`. Read the repository directly instead:
+
+```python
+import asyncio
+from pathlib import Path
+from aiogit import ObjectExtractor, WorkingDirectoryChecker, clone
+
+async def main():
+    repo = Path("./clone")
+    await clone("https://github.com/git/git.git", repo, depth=1)
+
+    git_dir = repo / ".git"
+
+    head = await WorkingDirectoryChecker(git_dir).get_current_commit()
+    extractor = ObjectExtractor(git_dir)
+
+    # Every object the packs hold, with deltas applied.
+    objects = await extractor.list_objects()
+    print(f"{len(objects):,} objects")
+
+    # Walk the tree at HEAD.
+    commit = await extractor.extract_object(head)
+    tree_oid = extractor.parse_commit(commit)
+    entries = await extractor.extract_tree(tree_oid)
+    for entry in entries[:10]:
+        kind = "dir" if entry.is_tree else "file"
+        print(f"  {kind}  {entry.name}")
+
+asyncio.run(main())
+```
+
+`list_objects` returns the whole object table, so it is expensive on a large
+repo; use `extract_object(oid)` for a single object.
+
+## Timeouts
+
+`timeout` is per call, in seconds, and defaults to 300 for clone/fetch and 60
+for `ls_remote`.
+
+```python
+refs = await ls_remote("https://github.com/git/git.git", timeout=10)
+```
+
+Note that `ls_remote` swallows exceptions and returns `{}`; `clone` returns a
+failed result rather than raising. Neither propagates transport errors today —
+see CLI.md, "What the CLI forces the library to decide".
+
+## Cleanup
+
+`shallow_clone` into a temp directory, then let the context manager remove it:
+
+```python
+import tempfile
 from pathlib import Path
 from aiogit import shallow_clone
 
-async def main():
-    result = await shallow_clone(
-        "https://github.com/user/repo.git",
-        Path("./clone"),
-        depth=1
-    )
-    if result.success:
-        print("Clone successful!")
-    else:
-        print(f"Clone failed: {result.error}")
-
-asyncio.run(main())
+with tempfile.TemporaryDirectory() as tmp:
+    await shallow_clone("https://github.com/git/git.git", Path(tmp) / "repo", depth=1)
 ```
 
-### Blobless Clone
+There is no `cleanup_temp_dirs` helper.
 
-```python
-import asyncio
-from pathlib import Path
-from aiogit import blobless_clone
+## What is not here
 
-async def main():
-    # Clone without file contents (metadata only)
-    result = await blobless_clone(
-        "https://github.com/user/repo.git",
-        Path("./metadata-only")
-    )
-    if result.success:
-        print("Blobless clone successful!")
-
-asyncio.run(main())
-```
-
-## Batch Operations
-
-### Parallel ls-remote
-
-```python
-import asyncio
-from aiogit import parallel_ls_remote
-
-async def main():
-    repos = [
-        "https://github.com/user/repo1.git",
-        "https://github.com/user/repo2.git",
-        "https://github.com/user/repo3.git",
-    ]
-    
-    results = await parallel_ls_remote(repos, concurrency=10)
-    
-    for url, refs in results.items():
-        name = url.split("/")[-1].replace(".git", "")
-        print(f"{name}: {len(refs)} refs")
-
-asyncio.run(main())
-```
-
-### Parallel Shallow Clones
-
-```python
-import asyncio
-from pathlib import Path
-from aiogit import parallel_shallow_clone
-
-async def main():
-    repos = [
-        "https://github.com/user/repo1.git",
-        "https://github.com/user/repo2.git",
-    ]
-    
-    results = await parallel_shallow_clone(
-        repos,
-        Path("./clones"),
-        concurrency=5,
-        depth=1
-    )
-    
-    for repo, op in results.items():
-        name = repo.split("/")[-1].replace(".git", "")
-        status = "✓" if op.success else "✗"
-        print(f"{status} {name}")
-
-asyncio.run(main())
-```
-
-## Repository Inspection
-
-### Inspect Local Repo
-
-```python
-import asyncio
-from pathlib import Path
-from aiogit import inspect_repo, shallow_clone
-
-async def main():
-    # Clone first
-    await shallow_clone(
-        "https://github.com/user/repo.git",
-        Path("./repo"),
-        depth=1
-    )
-    
-    # Inspect
-    info = await inspect_repo(Path("./repo"))
-    
-    print(f"Commit count: {info.get('commit_count')}")
-    print(f"Branches: {info.get('branches')}")
-    print(f"Tags: {info.get('tags')}")
-    print(f"Size: {info.get('size_kb', 0) / 1024:.1f} MB")
-
-asyncio.run(main())
-```
-
-## Advanced Usage
-
-### Custom Timeout Handling
-
-```python
-import asyncio
-from aiogit import ls_remote
-
-async def main():
-    try:
-        refs = await ls_remote(
-            "https://github.com/user/repo.git",
-            timeout=10
-        )
-        print(f"Success: {len(refs)} refs")
-    except Exception as e:
-        print(f"Failed: {e}")
-
-asyncio.run(main())
-```
-
-### Cleanup Temporary Directories
-
-```python
-import asyncio
-import tempfile
-from pathlib import Path
-from aiogit import shallow_clone, cleanup_temp_dirs
-
-async def main():
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmpdir = Path(tmpdir)
-        
-        await shallow_clone(
-            "https://github.com/user/repo.git",
-            tmpdir / "repo",
-            depth=1
-        )
-        
-        # ... do work ...
-        
-        # Cleanup
-        await cleanup_temp_dirs(tmpdir / "repo")
-
-asyncio.run(main())
-```
+aiogit reads and materialises; it does not author history. There is no commit,
+push, tag, or branch-creation API, and no `git://` or SSH transport.

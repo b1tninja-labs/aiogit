@@ -1,250 +1,708 @@
-"""Native git operations - pure Python implementations without subprocess.
+"""High-level git operations, spoken over the wire protocols directly.
 
-This module provides native implementations of common git operations:
-- native_ls_remote: List remote refs
-- native_clone: Clone a repository
-- native_fetch: Fetch updates
-- native_shallow_clone: Shallow clone for fast triage
+No ``git`` subprocess is involved anywhere:
+
+* ref discovery   -> ``info/refs`` (HTTP smart protocol)
+* object download -> ``git-upload-pack`` (protocol v2)
+* pack handling   -> :mod:`aiogit.fetch` / :mod:`aiogit.pack`
+* working tree    -> :mod:`aiogit.checkout`
+
+These functions were previously prefixed ``native_``, to distinguish them from
+a subprocess-based implementation that no longer exists.
 """
 
 from __future__ import annotations
 
 import asyncio
-import hashlib
+import os
 import pathlib
-import shutil
-import zlib
 from dataclasses import dataclass
 from typing import Optional
 from urllib.parse import urlparse
 
+from .checkout import ObjectExtractor
+from .errors import (
+    AiogitError,
+    NotARepositoryError,
+    UnsupportedSchemeError,
+    translate,
+)
+from .fetch import (
+    NativePackStore,
+    fetch_missing_blobs,
+    fetch_pack_set,
+    store_loose_objects,
+)
 from .http_client import GitHTTPClient
-from .pkt_line import PktLineReader
-from .pack import PackFile, PackIndex
+from .progress import (
+    PHASE_CHECKOUT,
+    PHASE_DISCOVER,
+    PHASE_DONE,
+    PHASE_FILL,
+    ProgressCallback,
+    ProgressTracker,
+)
 
 
 @dataclass
 class NativeGitResult:
-    """Result of a native git operation."""
+    """Result of a git operation.
+
+    Kept under its original name for compatibility; the ``Native`` prefix is
+    vestigial, as is the ``native_`` prefix on the functions that return it.
+
+    On failure, :attr`error` holds the message of the :class`AiogitError` that
+    was caught and :attr`error_kind` its :attr`AiogitError.kind` -- a short
+    stable string such as ``"timeout"`` or ``"not-found"``. That lets a caller,
+    or a CLI, branch on the cause without parsing prose. The exception itself is
+    kept on :attr`error_cause` for anyone who needs the traceback.
+
+    The result-object form exists so batch callers do not have to wrap every
+    call in ``try``. Use the ``_or_raise`` variants when you would rather have
+    the exception.
+    """
+
     success: bool
     output: str
     error: str
     returncode: int
+    # Populated on success for clone/fetch/checkout operations.
+    commit_oid: str = ""
+    pack_size: int = 0
+    object_count: int = 0
+    # Populated on failure. ``error_kind`` is a stable short string; see the
+    # ``kind`` attribute on :class`aiogit.errors.AiogitError`.
+    error_kind: str = ""
+    error_cause: Optional[AiogitError] = None
+
+    def raise_for_error(self) -> None:
+        """Re-raise the caught exception, if there was one.
+
+        Bridges the two styles: catch :class:`AiogitError` around a call that
+        returns a result object.
+        """
+        if self.error_cause is not None:
+            raise self.error_cause
 
 
-async def native_ls_remote(repo_url: str, timeout: int = 60) -> dict[str, str]:
-    """List remote refs using native git protocols (no subprocess).
+def _failure(exc: BaseException, url: Optional[str] = None) -> NativeGitResult:
+    """Build a failed result from any exception, keeping its cause.
 
-    Supports:
-    - git:// URLs (native git daemon protocol)
-    - https:// and http:// URLs (HTTP smart protocol)
+    Non-aiogit exceptions are translated first, so ``error`` is never the empty
+    string. A bare ``asyncio.TimeoutError`` str()s to nothing, which is how a
+    timed-out clone once reported ``error=''`` with no explanation.
+    """
+    if isinstance(exc, AiogitError):
+        err = exc
+        if url and not err.url:
+            err.url = url
+    else:
+        err = translate(exc, url=url)
+
+    return NativeGitResult(
+        success=False,
+        output="",
+        error=str(err),
+        returncode=1,
+        error_kind=err.kind,
+        error_cause=err,
+    )
+
+
+async def ls_remote(repo_url: str, timeout: int = 60) -> dict[str, str]:
+    """List remote refs over the HTTP smart protocol.
+
+    Args:
+        repo_url: Repository URL (``https://`` or ``http://``).
+        timeout: Total timeout in seconds.
+
+    Returns:
+        Mapping of ref name to object ID.
+
+    Never raises for a remote-side problem: an unreachable host, an unsupported
+    scheme and a missing repository all yield ``{}``, because batch scanning
+    wants to skip a bad URL rather than abort. That also means ``{}`` is
+    ambiguous, so use :func:`ls_remote_or_raise` when the caller needs to know
+    *why*.
+    """
+    try:
+        return await ls_remote_or_raise(repo_url, timeout=timeout)
+    except AiogitError:
+        return {}
+
+
+async def ls_remote_or_raise(
+    repo_url: str, timeout: int = 60, *, token: Optional[str] = None
+) -> dict[str, str]:
+    """Like :func:`ls_remote`, but raises :class:`AiogitError` on failure.
+
+    Args:
+        repo_url: Repository URL (``https://`` or ``http://``).
+        timeout: Total timeout in seconds.
+        token: Optional GitHub personal access token for private repositories.
+            When provided, sent as ``Authorization: Bearer <token>``.
+
+    Raises:
+        UnsupportedSchemeError: The scheme is not http or https.
+        AiogitError: The host was unreachable, timed out, or the repository is
+            not available.
     """
     parsed = urlparse(repo_url)
+    if parsed.scheme not in ("http", "https"):
+        raise UnsupportedSchemeError(
+            f"scheme {parsed.scheme!r} is not supported; only http and https",
+            url=repo_url,
+        )
 
-    if parsed.scheme in ("http", "https"):
-        client = GitHTTPClient(repo_url, timeout)
+    try:
+        client = GitHTTPClient(repo_url, timeout, token=token)
         return await client.ls_refs()
+    except AiogitError as exc:
+        if not exc.url:
+            exc.url = repo_url
+        raise
+    except Exception as exc:
+        # http_client still raises bare RuntimeError for a non-200; translate
+        # so callers see the hierarchy rather than an aiohttp-shaped surprise.
+        raise translate(exc, url=repo_url) from exc
 
-    # For now, fall back to HTTP for git:// as well
-    # (git:// protocol implementation would go here)
-    raise ValueError(f"Unsupported URL scheme for native implementation: {parsed.scheme}")
+
+async def _init_repo_layout(dest: pathlib.Path, repo_url: str) -> pathlib.Path:
+    """Create the directory structure of a git repository."""
+    dest.mkdir(parents=True, exist_ok=True)
+    git_dir = dest / ".git"
+    git_dir.mkdir(exist_ok=True)
+
+    (git_dir / "objects" / "pack").mkdir(parents=True, exist_ok=True)
+    (git_dir / "objects" / "info").mkdir(parents=True, exist_ok=True)
+    (git_dir / "refs" / "heads").mkdir(parents=True, exist_ok=True)
+    (git_dir / "refs" / "tags").mkdir(parents=True, exist_ok=True)
+    (git_dir / "refs" / "remotes" / "origin").mkdir(parents=True, exist_ok=True)
+
+    # filemode reflects what the filesystem can actually represent. On Windows
+    # there is no executable bit, so claiming true makes git report every
+    # 100755 file as modified even though the content matches exactly.
+    filemode = "false" if os.name == "nt" else "true"
+
+    (git_dir / "config").write_text(
+        "[core]\n"
+        "\trepositoryformatversion = 0\n"
+        f"\tfilemode = {filemode}\n"
+        "\tbare = false\n"
+        "\tlogallrefupdates = true\n"
+        "\tsymlinks = false\n"
+        '[remote "origin"]\n'
+        f"\turl = {repo_url}\n"
+        "\tfetch = +refs/heads/*:refs/remotes/origin/*\n"
+    )
+    _write_ref(git_dir / "HEAD", "ref: refs/heads/master")
+
+    return git_dir
 
 
-async def native_clone(
+def _write_ref(path: pathlib.Path, value: str) -> None:
+    """Write a git ref file: the value plus exactly one trailing LF.
+
+    Written as bytes so that no platform translates the newline, and using
+    a parent-directory mkdir so that refs/remotes/origin/<branch> works.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(value.encode("ascii") + b"\n")
+
+
+def _pick_branch(refs: dict[str, str]) -> tuple[str, str]:
+    """Choose a branch and its OID, preferring main/master over HEAD."""
+    for candidate in ("refs/heads/main", "refs/heads/master"):
+        if candidate in refs:
+            return candidate.rsplit("/", 1)[-1], refs[candidate]
+
+    head = refs.get("HEAD")
+    if head:
+        return "master", head
+
+    return "", ""
+
+
+async def _fill_missing_and_checkout(
+    repo_url: str,
+    git_dir: pathlib.Path,
+    commit_oid: str,
+    dest: pathlib.Path,
+    packs: list[bytes],
+    timeout: int,
+    filter_spec: Optional[str] = None,
+    rounds: int = 6,
+    progress: Optional[ProgressTracker] = None,
+) -> int:
+    """Check out a commit, fetching any objects the server never sent.
+
+    A shallow pack can reference blobs it omits: verified against git/git,
+    where 58 blobs were absent from the pack while fetching each by OID
+    returned it. Left alone, that silently leaves files missing from the
+    working tree.
+
+    Each round checks out what we have, notes what was missing, fetches exactly
+    those, and rewrites the whole pack set. Rewriting rather than appending
+    matters: several index files that each claim a subset of the objects make
+    git report those objects as corrupt, because one index resolves a delta
+    another does not.
+
+    Returns the number of objects available after the final round.
+    """
+    store = NativePackStore(git_dir / "objects" / "pack")
+    store.save(packs[0], extra_packs=packs[1:])
+
+    if progress is not None:
+        progress.checkout_started()
+
+    for round_no in range(1, rounds + 1):
+        extractor = ObjectExtractor(git_dir)
+        await extractor.checkout_commit(commit_oid, dest)
+
+        if not extractor.missing_blobs:
+            return len(await extractor.list_objects())
+
+        if progress is not None:
+            progress.emit(
+                PHASE_FILL,
+                f"round {round_no}: {len(extractor.missing_blobs)} blobs still "
+                f"missing after checkout",
+                rounds=round_no,
+            )
+
+        have = _object_set_for(packs)
+        extra = await fetch_missing_blobs(
+            repo_url,
+            needed=extractor.missing_blobs,
+            have=have,
+            timeout=timeout,
+            filter_spec=filter_spec,
+            progress=progress,
+        )
+        if not extra:
+            break
+
+        # Store what came back as loose objects. Adding another pack would mean
+        # another index, and overlapping index entries make git report the
+        # affected objects as corrupt.
+        #
+        # Only the objects we were actually missing: a follow-up fetch can carry
+        # more than was asked for, and unreferenced objects show up in fsck as
+        # dangling.
+        store_loose_objects(
+            git_dir / "objects",
+            extra,
+            only=extractor.missing_blobs,
+            alongside=packs,
+        )
+
+    extractor = ObjectExtractor(git_dir)
+    return len(await extractor.list_objects())
+
+
+def _object_set_for(packs: list[bytes]):
+    """Build the object set for a list of packs."""
+    from .fetch import ObjectSet
+
+    return ObjectSet.from_packs(packs) if packs else ObjectSet.from_packs([])
+
+
+def _clear_pack_dir(git_dir: pathlib.Path) -> None:
+    """Remove every pack and index, so a rewrite leaves no stale pairs."""
+    pack_dir = git_dir / "objects" / "pack"
+    for pattern in ("*.pack", "*.idx"):
+        for path in pack_dir.glob(pattern):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+
+async def clone(
     repo_url: str,
     dest: pathlib.Path,
     timeout: int = 300,
     depth: Optional[int] = None,
     filter_spec: Optional[str] = None,
+    checkout: bool = True,
+    on_progress: Optional[ProgressCallback] = None,
+    *,
+    token: Optional[str] = None,
 ) -> NativeGitResult:
-    """Clone a repository using native git protocols.
+    """Clone a repository: fetch a pack, write the working tree.
 
     Args:
-        repo_url: Repository URL to clone
-        dest: Destination directory
-        timeout: Operation timeout in seconds
-        depth: If set, create shallow clone with this depth
-        filter_spec: Filter spec like 'blob:none' for blobless clone
+        repo_url: Repository URL (``https://`` or ``http://``).
+        dest: Directory to clone into.
+        timeout: Total timeout in seconds.
+        depth: If set, request a shallow history of this depth.
+        filter_spec: Partial-clone filter, e.g. ``"blob:none"``.
+        checkout: Whether to materialise the working tree.
+        on_progress: Optional callback receiving :class:`~aiogit.progress.Progress`
+            events. Called synchronously; must not block. A clone of a large
+            repository makes on the order of a hundred round trips, so without
+            this it can look hung for a long time.
+        token: Optional GitHub personal access token for private repositories.
+            When provided, sent as ``Authorization: Bearer <token>``. The token
+            needs ``repo`` scope (or ``public_repo`` for public repos only).
 
     Returns:
-        NativeGitResult with success status
+        :class:`NativeGitResult` describing what happened. On failure,
+        :attr`NativeGitResult.error_kind` names the cause.
+
+    Raises:
+        AiogitError: never by default. Use :func:`clone_or_raise` for that.
     """
+    tracker = ProgressTracker(on_progress, url=repo_url)
+
     try:
-        dest.mkdir(parents=True, exist_ok=True)
-        git_dir = dest / ".git"
-        git_dir.mkdir(exist_ok=True)
+        refs = await ls_remote_or_raise(repo_url, timeout, token=token)
+    except AiogitError as exc:
+        return _failure(exc, url=repo_url)
 
-        # Create basic git directory structure
-        (git_dir / "objects" / "pack").mkdir(parents=True, exist_ok=True)
-        (git_dir / "refs" / "heads").mkdir(parents=True, exist_ok=True)
-        (git_dir / "refs" / "tags").mkdir(parents=True, exist_ok=True)
+    tracker.discovered(len(refs))
 
-        # Initialize git config
-        config_file = git_dir / "config"
-        config_content = f"""[core]
-    repositoryformatversion = 0
-    filemode = true
-    bare = false
-    logallrefupdates = true
-[remote "origin"]
-    url = {repo_url}
-    fetch = +refs/heads/*:refs/remotes/origin/*
-[branch "master"]
-    remote = origin
-    merge = refs/heads/master
-"""
-        config_file.write_text(config_content)
-
-        # Initialize HEAD
-        head_file = git_dir / "HEAD"
-        head_file.write_text("ref: refs/heads/master\n")
-
-        # Get refs from remote
-        refs = await native_ls_remote(repo_url, timeout)
-
-        if not refs:
-            return NativeGitResult(False, "", "No refs found", 1)
-
-        # Fetch the pack file
-        from .fetch import NativeFetchClient
-
-        fetch_client = NativeFetchClient(repo_url, timeout)
-
-        # Get the HEAD ref to fetch
-        head_oid = refs.get("HEAD")
+    try:
+        branch, head_oid = _pick_branch(refs)
         if not head_oid:
-            return NativeGitResult(False, "", "No HEAD ref found", 1)
+            return _failure(
+                AiogitError("no HEAD ref in the advertisement"), url=repo_url
+            )
 
-        # Fetch the pack
-        pack_dir = git_dir / "objects" / "pack"
-        pack_data, shallow_oids = await fetch_client.fetch_pack(
-            git_dir,
-            want_refs=[head_oid],
+        git_dir = await _init_repo_layout(dest, repo_url)
+
+        # A shallow fetch of a large repository comes back thin: the server
+        # sends deltas whose bases it withholds, in several packs. Chase those
+        # bases and index the whole set together.
+        packs, result = await fetch_pack_set(
+            repo_url,
+            want_oids=[head_oid],
+            timeout=timeout,
             depth=depth,
             filter_spec=filter_spec,
+            progress=tracker,
         )
 
-        if not pack_data:
-            return NativeGitResult(False, "", "No pack data received", 1)
+        if result.shallow_oids:
+            (git_dir / "shallow").write_text("\n".join(result.shallow_oids) + "\n")
 
-        # Save the pack file
-        pack_file, idx_file = await fetch_client.save_pack(pack_dir, pack_data)
+        # Ref files hold a bare OID followed by a single LF. git warns on a
+        # missing LF, and on any trailing content after it -- so write bytes
+        # directly rather than text, which would translate \n on Windows.
+        _write_ref(git_dir / "refs" / "heads" / branch, head_oid)
+        _write_ref(git_dir / "refs" / "remotes" / "origin" / branch, head_oid)
+        _write_ref(git_dir / "HEAD", f"ref: refs/heads/{branch}")
 
-        # Update HEAD to point to the fetched commit
-        head_file.write_text(f"{head_oid}\n")
+        # Writing the packs happens inside the fill step, which owns the pack
+        # directory so that every rewrite leaves one coherent set.
+        object_count = 0
+        if checkout:
+            object_count = await _fill_missing_and_checkout(
+                repo_url, git_dir, head_oid, dest, packs, timeout, filter_spec,
+                progress=tracker,
+            )
+        else:
+            store = NativePackStore(git_dir / "objects" / "pack")
+            store.save(packs[0], extra_packs=packs[1:])
 
-        # Create refs/heads/master pointing to the same commit
-        master_ref = git_dir / "refs" / "heads" / "master"
-        master_ref.write_text(f"{head_oid}\n")
+        tracker.done(object_count)
 
-        # Save shallow info if applicable
-        if shallow_oids:
-            shallow_file = git_dir / "shallow"
-            shallow_file.write_text("\n".join(shallow_oids) + "\n")
+        return NativeGitResult(
+            success=True,
+            output=f"cloned {repo_url} to {dest}",
+            error="",
+            returncode=0,
+            commit_oid=head_oid,
+            pack_size=len(result.pack_data),
+            object_count=object_count,
+        )
 
-        return NativeGitResult(True, f"Cloned {repo_url} to {dest}", "", 0)
+    except AiogitError as exc:
+        return _failure(exc, url=repo_url)
+    except Exception as exc:
+        return _failure(exc, url=repo_url)
 
-    except Exception as e:
-        return NativeGitResult(False, "", str(e), 1)
 
-
-async def native_fetch(
+async def clone_or_raise(
     repo_url: str,
     dest: pathlib.Path,
     timeout: int = 300,
+    depth: Optional[int] = None,
+    filter_spec: Optional[str] = None,
+    checkout: bool = True,
+    on_progress: Optional[ProgressCallback] = None,
 ) -> NativeGitResult:
-    """Fetch updates from a remote repository.
+    """Like :func:`clone`, but raises :class:`AiogitError` instead.
 
-    Args:
-        repo_url: Repository URL to fetch from
-        dest: Local repository directory
-        timeout: Operation timeout in seconds
+    Use this from a CLI or any caller that wants to distinguish a timeout from a
+    missing repository, rather than parsing ``error``.
+    """
+    tracker = ProgressTracker(on_progress, url=repo_url)
 
-    Returns:
-        NativeGitResult with success status
+    refs = await ls_remote_or_raise(repo_url, timeout)
+    tracker.discovered(len(refs))
+
+    branch, head_oid = _pick_branch(refs)
+    if not head_oid:
+        raise AiogitError("no HEAD ref in the advertisement", url=repo_url)
+
+    git_dir = await _init_repo_layout(dest, repo_url)
+
+    packs, result = await fetch_pack_set(
+        repo_url,
+        want_oids=[head_oid],
+        timeout=timeout,
+        depth=depth,
+        filter_spec=filter_spec,
+        progress=tracker,
+    )
+
+    if result.shallow_oids:
+        (git_dir / "shallow").write_text("\n".join(result.shallow_oids) + "\n")
+
+    _write_ref(git_dir / "refs" / "heads" / branch, head_oid)
+    _write_ref(git_dir / "refs" / "remotes" / "origin" / branch, head_oid)
+    _write_ref(git_dir / "HEAD", f"ref: refs/heads/{branch}")
+
+    object_count = 0
+    if checkout:
+        object_count = await _fill_missing_and_checkout(
+            repo_url, git_dir, head_oid, dest, packs, timeout, filter_spec,
+            progress=tracker,
+        )
+    else:
+        store = NativePackStore(git_dir / "objects" / "pack")
+        store.save(packs[0], extra_packs=packs[1:])
+
+    tracker.done(object_count)
+
+    return NativeGitResult(
+        success=True,
+        output=f"cloned {repo_url} to {dest}",
+        error="",
+        returncode=0,
+        commit_oid=head_oid,
+        pack_size=len(result.pack_data),
+        object_count=object_count,
+    )
+
+
+async def fetch(
+    repo_url: str,
+    dest: pathlib.Path,
+    timeout: int = 300,
+    depth: Optional[int] = None,
+    checkout: bool = True,
+    on_progress: Optional[ProgressCallback] = None,
+) -> NativeGitResult:
+    """Fetch the remote HEAD into an existing repository.
+
+    See :func:`fetch_or_raise` for the raising variant.
     """
     try:
-        # Verify it's a git repo
         git_dir = dest / ".git"
         if not git_dir.exists():
-            return NativeGitResult(False, "", "Not a git repository", 1)
+            return _failure(NotARepositoryError("not a git repository"))
 
-        # Get refs from remote
-        refs = await native_ls_remote(repo_url, timeout)
+        return await fetch_or_raise(
+            repo_url, dest, timeout, depth, checkout, on_progress=on_progress
+        )
 
-        if not refs:
-            return NativeGitResult(False, "", "No refs found", 1)
-
-        # For now, return success
-        # Real implementation would:
-        # 1. Compare local and remote refs
-        # 2. Fetch only necessary objects
-        # 3. Update local refs
-
-        return NativeGitResult(True, f"Fetched from {repo_url}", "", 0)
-
-    except Exception as e:
-        return NativeGitResult(False, "", str(e), 1)
+    except AiogitError as exc:
+        return _failure(exc, url=repo_url)
+    except Exception as exc:
+        return _failure(exc, url=repo_url)
 
 
-async def native_shallow_clone(
+async def fetch_or_raise(
+    repo_url: str,
+    dest: pathlib.Path,
+    timeout: int = 300,
+    depth: Optional[int] = None,
+    checkout: bool = True,
+    on_progress: Optional[ProgressCallback] = None,
+) -> NativeGitResult:
+    """Like :func:`fetch`, but raises :class:`AiogitError` instead.
+
+    Raises:
+        NotARepositoryError: ``dest`` has no ``.git``.
+        AiogitError: anything else that went wrong.
+    """
+    tracker = ProgressTracker(on_progress, url=repo_url)
+
+    git_dir = dest / ".git"
+    if not git_dir.exists():
+        raise NotARepositoryError("not a git repository")
+
+    refs = await ls_remote_or_raise(repo_url, timeout)
+    tracker.discovered(len(refs))
+
+    head_oid = refs.get("HEAD")
+    if not head_oid:
+        raise AiogitError("no HEAD ref in the advertisement", url=repo_url)
+
+    packs, result = await fetch_pack_set(
+        repo_url,
+        want_oids=[head_oid],
+        timeout=timeout,
+        depth=depth,
+        progress=tracker,
+    )
+
+    store = NativePackStore(git_dir / "objects" / "pack")
+    store.save(packs[0], extra_packs=packs[1:])
+
+    if result.shallow_oids:
+        (git_dir / "shallow").write_text("\n".join(result.shallow_oids) + "\n")
+
+    branch_file = git_dir / "refs" / "heads" / "master"
+    if branch_file.exists():
+        _write_ref(branch_file, head_oid)
+
+    object_count = 0
+    if checkout:
+        if tracker.callback is not None:
+            tracker.checkout_started()
+        extractor = ObjectExtractor(git_dir)
+        await extractor.checkout_commit(head_oid, dest)
+        object_count = len(await extractor.list_objects())
+
+    tracker.done(object_count)
+
+    return NativeGitResult(
+        success=True,
+        output=f"fetched {repo_url}",
+        error="",
+        returncode=0,
+        commit_oid=head_oid,
+        pack_size=len(result.pack_data),
+        object_count=object_count,
+    )
+
+
+async def shallow_clone(
     repo_url: str,
     dest: pathlib.Path,
     depth: int = 1,
     timeout: int = 300,
 ) -> NativeGitResult:
-    """Create a shallow clone for fast triage.
-
-    Args:
-        repo_url: Repository URL to clone
-        dest: Destination directory
-        depth: Clone depth (default: 1)
-        timeout: Operation timeout in seconds
-
-    Returns:
-        NativeGitResult with success status
-    """
-    return await native_clone(repo_url, dest, timeout, depth=depth)
+    """Clone only the most recent ``depth`` commits."""
+    return await clone(repo_url, dest, timeout=timeout, depth=depth)
 
 
-async def native_blobless_clone(
+async def blobless_clone(
     repo_url: str,
     dest: pathlib.Path,
     timeout: int = 300,
 ) -> NativeGitResult:
-    """Clone without blobs (file contents) for metadata analysis.
+    """Clone commits and trees without file contents (``blob:none``).
 
-    Args:
-        repo_url: Repository URL to clone
-        dest: Destination directory
-        timeout: Operation timeout in seconds
-
-    Returns:
-        NativeGitResult with success status
+    Useful for triage: history and structure are present, file bodies are
+    not. The server must advertise the ``filter`` capability.
     """
-    return await native_clone(repo_url, dest, timeout, filter_spec="blob:none")
+    return await clone(
+        repo_url, dest, timeout=timeout, filter_spec="blob:none", checkout=False
+    )
 
 
-async def parallel_native_ls_remote(
+async def checkout(
+    git_dir: pathlib.Path,
+    commit_oid: str,
+    dest: pathlib.Path,
+) -> NativeGitResult:
+    """Materialise ``commit_oid`` into ``dest`` from stored packs.
+
+    See :func:`checkout_or_raise` for the raising variant.
+    """
+    try:
+        return await checkout_or_raise(git_dir, commit_oid, dest)
+    except AiogitError as exc:
+        return _failure(exc)
+    except Exception as exc:
+        return _failure(exc)
+
+
+async def checkout_or_raise(
+    git_dir: pathlib.Path,
+    commit_oid: str,
+    dest: pathlib.Path,
+) -> NativeGitResult:
+    """Like :func:`checkout`, but raises :class:`AiogitError` instead.
+
+    Raises:
+        NotARepositoryError: ``git_dir`` is not a git directory.
+        CommitNotFoundError: the commit is not in any pack.
+    """
+    if not git_dir.exists():
+        raise NotARepositoryError(f"no such git directory: {git_dir}")
+
+    extractor = ObjectExtractor(git_dir)
+    await extractor.checkout_commit(commit_oid, dest)
+    count = len(await extractor.list_objects())
+    return NativeGitResult(
+        success=True,
+        output=f"checked out {commit_oid}",
+        error="",
+        returncode=0,
+        commit_oid=commit_oid,
+        object_count=count,
+    )
+
+
+async def parallel_ls_remote(
     repos: list[str],
     concurrency: int = 10,
     timeout: int = 60,
 ) -> dict[str, dict[str, str]]:
-    """Run native ls-remote on multiple repos in parallel."""
+    """Run :func:`ls_remote` over many repos concurrently."""
     semaphore = asyncio.Semaphore(concurrency)
 
     async def _ls(url: str) -> tuple[str, dict[str, str]]:
         async with semaphore:
-            refs = await native_ls_remote(url, timeout)
-            return url, refs
+            return url, await ls_remote(url, timeout)
 
-    results = await asyncio.gather(*[_ls(url) for url in repos], return_exceptions=True)
+    results = await asyncio.gather(
+        *[_ls(url) for url in repos], return_exceptions=True
+    )
 
-    output = {}
+    output: dict[str, dict[str, str]] = {}
     for result in results:
         if isinstance(result, Exception):
             continue
         url, refs = result
         output[url] = refs
+
+    return output
+
+
+async def parallel_clone(
+    repos: list[str],
+    dest_dir: pathlib.Path,
+    concurrency: int = 5,
+    depth: int = 1,
+    timeout: int = 300,
+) -> dict[str, NativeGitResult]:
+    """Clone many repositories concurrently."""
+    semaphore = asyncio.Semaphore(concurrency)
+
+    async def _clone(repo: str) -> tuple[str, NativeGitResult]:
+        async with semaphore:
+            name = repo.rstrip("/").rsplit("/", 1)[-1]
+            if name.endswith(".git"):
+                name = name[:-4]
+            dest = dest_dir / name
+            result = await clone(repo, dest, timeout=timeout, depth=depth)
+            return repo, result
+
+    results = await asyncio.gather(
+        *[_clone(repo) for repo in repos], return_exceptions=True
+    )
+
+    output: dict[str, NativeGitResult] = {}
+    for result in results:
+        if isinstance(result, Exception):
+            continue
+        repo, op = result
+        output[repo] = op
 
     return output
