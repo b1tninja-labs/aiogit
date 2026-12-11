@@ -18,14 +18,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-from .errors import (
+from ...errors import (
     CorruptDataError,
     EmptyPackError,
     FetchError,
     ThinPackError,
 )
-from .progress import PHASE_FETCH, PHASE_FILL, ProgressTracker
-from .protocol_v2 import FetchResult, GitProtocolV2Client
+from ...progress import PHASE_FETCH, PHASE_FILL, ProgressTracker
+from ..protocol.upload_pack import FetchResult, GitProtocolV2Client
 
 # How many missing delta bases to request per follow-up round. Small on
 # purpose: see fetch_pack_set.
@@ -673,7 +673,7 @@ async def fetch_missing_blobs(
         Any packs the server sent in response, possibly empty. The caller
         normally stores these as loose objects rather than indexing them.
     """
-    from .protocol_v2 import GitProtocolV2Client
+    from ..protocol.upload_pack import GitProtocolV2Client
 
     client = GitProtocolV2Client(repo_url, timeout=timeout, progress=progress, token=token)
     missing = [oid for oid in needed if bytes.fromhex(oid) not in have.objects]

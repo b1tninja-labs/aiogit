@@ -9,13 +9,13 @@ from urllib.parse import urlparse
 
 import aiohttp
 
-from .errors import (
+from ...errors import (
     ProtocolError,
     RepositoryNotFound,
     ServerError,
     translate,
 )
-from .pkt_line import PktLineReader
+from ..protocol.pkt_line import PktLineReader
 
 
 def _status_error(status: int, url: str, detail: str = "") -> Exception:

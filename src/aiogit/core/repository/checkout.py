@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Optional
 
-from .errors import CommitNotFoundError, CorruptDataError
+from ...errors import CommitNotFoundError, CorruptDataError
 from .fetch import ObjectSet
 
 # Git tree modes.

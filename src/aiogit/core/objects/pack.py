@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-from .errors import CorruptDataError
+from ...errors import CorruptDataError
 
 
 @dataclass

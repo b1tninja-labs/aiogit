@@ -2,7 +2,7 @@
 
 import os
 import pytest
-from aiogit.auth import (
+from aiogit.auth.credentials import (
     resolve_github_token,
     get_token_for_url,
     check_gh_available,

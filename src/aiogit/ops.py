@@ -20,20 +20,20 @@ from dataclasses import dataclass
 from typing import Optional
 from urllib.parse import urlparse
 
-from .checkout import ObjectExtractor
+from .core.repository.checkout import ObjectExtractor
 from .errors import (
     AiogitError,
     NotARepositoryError,
     UnsupportedSchemeError,
     translate,
 )
-from .fetch import (
+from .core.repository.fetch import (
     NativePackStore,
     fetch_missing_blobs,
     fetch_pack_set,
     store_loose_objects,
 )
-from .http_client import GitHTTPClient
+from .core.transport.http import GitHTTPClient
 from .progress import (
     PHASE_CHECKOUT,
     PHASE_DISCOVER,
@@ -42,7 +42,7 @@ from .progress import (
     ProgressCallback,
     ProgressTracker,
 )
-from .credentials import CredentialManager
+from .auth.credentials import CredentialManager
 
 
 @dataclass
@@ -314,7 +314,7 @@ async def _fill_missing_and_checkout(
 
 def _object_set_for(packs: list[bytes]):
     """Build the object set for a list of packs."""
-    from .fetch import ObjectSet
+    from .core.repository.fetch import ObjectSet
 
     return ObjectSet.from_packs(packs) if packs else ObjectSet.from_packs([])
 

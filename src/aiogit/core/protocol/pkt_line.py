@@ -21,7 +21,7 @@ import asyncio
 from enum import Enum
 from typing import Optional
 
-from .errors import CorruptDataError
+from ...errors import CorruptDataError
 
 FLUSH_PKT = b"0000"
 DELIM_PKT = b"0001"

@@ -43,7 +43,7 @@ from urllib.parse import urlparse
 
 import aiohttp
 
-from .errors import (
+from ...errors import (
     EmptyPackError,
     FetchError,
     ProtocolError,
@@ -58,7 +58,7 @@ from .pkt_line import (
     PktLineResult,
     encode_pkt,
 )
-from .progress import PHASE_FETCH, ProgressTracker
+from ...progress import PHASE_FETCH, ProgressTracker
 
 AGENT = "aiogit/0.2"
 

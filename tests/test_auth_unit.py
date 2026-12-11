@@ -5,8 +5,8 @@ API and injected into HTTP Authorization headers, without requiring network acce
 """
 
 import pytest
-from aiogit.http_client import GitHTTPClient
-from aiogit.protocol_v2 import GitProtocolV2Client
+from aiogit.core.transport.http import GitHTTPClient
+from aiogit.core.protocol.upload_pack import GitProtocolV2Client
 
 
 def test_git_http_client_accepts_token():

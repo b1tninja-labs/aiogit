@@ -2,13 +2,15 @@
 
 import os
 import pytest
-from aiogit.credentials import (
+from aiogit.auth.credentials import (
     CredentialManager,
     CredentialConfig,
-    CredentialSource,
-    EnvVarSource,
-    GhCliSource,
-    KeyringSource,
+)
+from aiogit.auth.base import CredentialSource
+from aiogit.auth.sources.env import EnvVarSource
+from aiogit.auth.sources.gh_cli import GhCliSource
+from aiogit.auth.sources.keyring import KeyringSource
+from aiogit.auth.credentials import (
     resolve_token,
     resolve_token_for_url,
 )
@@ -312,8 +314,8 @@ class TestConvenienceFunctions:
         monkeypatch.setenv("GH_TOKEN", "ghp_test")
         
         # Reset default manager
-        import aiogit.credentials
-        aiogit.credentials._default_manager = None
+        import aiogit.auth.credentials as creds
+        creds._default_manager = None
         
         token = resolve_token()
         # Token could be None or from env
@@ -323,16 +325,16 @@ class TestConvenienceFunctions:
         """resolve_token_for_url works."""
         monkeypatch.setenv("GH_TOKEN", "ghp_test")
         
-        import aiogit.credentials
-        aiogit.credentials._default_manager = None
+        import aiogit.auth.credentials as creds
+        creds._default_manager = None
         
         token = resolve_token_for_url("https://github.com/org/repo.git")
         assert token is None or isinstance(token, str)
     
     def test_get_default_manager(self):
         """get_default_manager returns same instance."""
-        import aiogit.credentials
-        aiogit.credentials._default_manager = None
+        import aiogit.auth.credentials as creds
+        creds._default_manager = None
         
         manager1 = resolve_token.__globals__['get_default_manager']()
         manager2 = resolve_token.__globals__['get_default_manager']()
@@ -345,38 +347,38 @@ class TestBackwardCompatibility:
     
     def test_resolve_github_token(self, monkeypatch):
         """Deprecated resolve_github_token still works."""
-        from aiogit.credentials import resolve_github_token
+        from aiogit.auth.credentials import resolve_github_token
         
         monkeypatch.setenv("GH_TOKEN", "ghp_test")
         
-        import aiogit.credentials
-        aiogit.credentials._default_manager = None
+        import aiogit.auth.credentials as creds
+        creds._default_manager = None
         
         token = resolve_github_token()
         assert token is None or isinstance(token, str)
     
     def test_get_token_for_url_deprecated(self, monkeypatch):
         """Deprecated get_token_for_url still works."""
-        from aiogit.credentials import get_token_for_url
+        from aiogit.auth.credentials import get_token_for_url
         
         monkeypatch.setenv("GH_TOKEN", "ghp_test")
         
-        import aiogit.credentials
-        aiogit.credentials._default_manager = None
+        import aiogit.auth.credentials as creds
+        creds._default_manager = None
         
         token = get_token_for_url("https://github.com/org/repo.git")
         assert token is None or isinstance(token, str)
     
     def test_check_gh_available(self):
         """Deprecated check_gh_available still works."""
-        from aiogit.credentials import check_gh_available
+        from aiogit.auth.credentials import check_gh_available
         
         result = check_gh_available()
         assert isinstance(result, bool)
     
     def test_get_auth_info(self):
         """Deprecated get_auth_info still works."""
-        from aiogit.credentials import get_auth_info
+        from aiogit.auth.credentials import get_auth_info
         
         info = get_auth_info()
         assert isinstance(info, dict)

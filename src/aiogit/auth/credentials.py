@@ -52,162 +52,17 @@ class VaultSource(CredentialSource):
 
 from __future__ import annotations
 
-import os
-import subprocess
-from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Optional, Sequence
 from urllib.parse import urlparse
 
+# Import CredentialSource from base to break circular imports
+from .base import CredentialSource
 
-# ============================================================================
-# Credential Source Interface
-# ============================================================================
-
-
-class CredentialSource(ABC):
-    """Abstract base class for credential sources.
-    
-    Implement this interface to add custom credential sources.
-    """
-    
-    @property
-    def name(self) -> str:
-        """Human-readable name for this source."""
-        return self.__class__.__name__
-    
-    @abstractmethod
-    def get_token(self, hostname: str = "github.com") -> Optional[str]:
-        """
-        Attempt to retrieve a token for the given hostname.
-        
-        Args:
-            hostname: The GitHub hostname (github.com or GHES hostname)
-        
-        Returns:
-            Token string if found, None otherwise
-        """
-        pass
-    
-    def is_available(self) -> bool:
-        """
-        Check if this source is available.
-        
-        Override to provide availability checks (e.g., is gh installed?).
-        Default implementation returns True.
-        """
-        return True
-
-
-class EnvVarSource(CredentialSource):
-    """Resolve tokens from environment variables.
-    
-    Checks environment variables in order of priority.
-    """
-    
-    def __init__(self, env_vars: Sequence[str] = ("GH_TOKEN", "GITHUB_TOKEN")):
-        self.env_vars = env_vars
-    
-    @property
-    def name(self) -> str:
-        return "environment variables"
-    
-    def get_token(self, hostname: str = "github.com") -> Optional[str]:
-        for env_var in self.env_vars:
-            token = os.environ.get(env_var)
-            if token:
-                return token
-        return None
-    
-    def is_available(self) -> bool:
-        return True
-
-
-class GhCliSource(CredentialSource):
-    """Resolve tokens from GitHub CLI (gh auth token).
-    
-    Calls the gh CLI to retrieve tokens. Handles token refresh automatically.
-    """
-    
-    def __init__(self, timeout: int = 5):
-        self.timeout = timeout
-        self._gh_available: Optional[bool] = None
-    
-    @property
-    def name(self) -> str:
-        return "GitHub CLI"
-    
-    def get_token(self, hostname: str = "github.com") -> Optional[str]:
-        try:
-            result = subprocess.run(
-                ["gh", "auth", "token"],
-                capture_output=True,
-                text=True,
-                timeout=self.timeout,
-                env={**os.environ, "GH_HOST": hostname}
-            )
-            if result.returncode == 0:
-                token = result.stdout.strip()
-                if token:
-                    return token
-        except (subprocess.SubprocessError, FileNotFoundError, subprocess.TimeoutExpired):
-            pass
-        return None
-    
-    def is_available(self) -> bool:
-        """Check if gh is installed."""
-        if self._gh_available is None:
-            try:
-                subprocess.run(
-                    ["gh", "--version"],
-                    capture_output=True,
-                    timeout=2
-                )
-                self._gh_available = True
-            except (subprocess.SubprocessError, FileNotFoundError, subprocess.TimeoutExpired):
-                self._gh_available = False
-        return self._gh_available
-
-
-class KeyringSource(CredentialSource):
-    """Resolve tokens from system keyring.
-    
-    Uses the keyring package to access platform-native credential storage.
-    Requires the 'keyring' package to be installed.
-    """
-    
-    def __init__(self, service_prefix: str = "git:https://"):
-        self.service_prefix = service_prefix
-        self._keyring_available: Optional[bool] = None
-    
-    @property
-    def name(self) -> str:
-        return "system keyring"
-    
-    def get_token(self, hostname: str = "github.com") -> Optional[str]:
-        if not self.is_available():
-            return None
-        
-        try:
-            import keyring
-            service = f"{self.service_prefix}{hostname}"
-            token = keyring.get_password(service, hostname)
-            if token:
-                return token
-        except Exception:
-            # keyring failed or not available
-            pass
-        return None
-    
-    def is_available(self) -> bool:
-        """Check if keyring package is installed."""
-        if self._keyring_available is None:
-            try:
-                import keyring  # noqa: F401
-                self._keyring_available = True
-            except ImportError:
-                self._keyring_available = False
-        return self._keyring_available
+# Import sources from separate modules
+from .sources.env import EnvVarSource
+from .sources.gh_cli import GhCliSource
+from .sources.keyring import KeyringSource
 
 
 # ============================================================================
