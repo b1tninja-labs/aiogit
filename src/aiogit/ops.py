@@ -42,6 +42,7 @@ from .progress import (
     ProgressCallback,
     ProgressTracker,
 )
+from .credentials import CredentialManager
 
 
 @dataclass
@@ -132,7 +133,11 @@ async def ls_remote(repo_url: str, timeout: int = 60) -> dict[str, str]:
 
 
 async def ls_remote_or_raise(
-    repo_url: str, timeout: int = 60, *, token: Optional[str] = None
+    repo_url: str, 
+    timeout: int = 60, 
+    *, 
+    token: Optional[str] = None,
+    auto_resolve_token: bool = True,
 ) -> dict[str, str]:
     """Like :func:`ls_remote`, but raises :class:`AiogitError` on failure.
 
@@ -141,6 +146,8 @@ async def ls_remote_or_raise(
         timeout: Total timeout in seconds.
         token: Optional GitHub personal access token for private repositories.
             When provided, sent as ``Authorization: Bearer <token>``.
+        auto_resolve_token: If True (default), automatically resolve a token
+            from available sources (env vars, gh CLI, keyring) when token is None.
 
     Raises:
         UnsupportedSchemeError: The scheme is not http or https.
@@ -153,6 +160,11 @@ async def ls_remote_or_raise(
             f"scheme {parsed.scheme!r} is not supported; only http and https",
             url=repo_url,
         )
+
+    # Auto-resolve token if not provided and auto-resolution is enabled
+    if token is None and auto_resolve_token:
+        manager = CredentialManager()
+        token = manager.get_token_for_url(repo_url)
 
     try:
         client = GitHTTPClient(repo_url, timeout, token=token)
@@ -328,6 +340,7 @@ async def clone(
     on_progress: Optional[ProgressCallback] = None,
     *,
     token: Optional[str] = None,
+    auto_resolve_token: bool = True,
 ) -> NativeGitResult:
     """Clone a repository: fetch a pack, write the working tree.
 
@@ -345,6 +358,8 @@ async def clone(
         token: Optional GitHub personal access token for private repositories.
             When provided, sent as ``Authorization: Bearer <token>``. The token
             needs ``repo`` scope (or ``public_repo`` for public repos only).
+        auto_resolve_token: If True (default), automatically resolve a token
+            from available sources (env vars, gh CLI, keyring) when token is None.
 
     Returns:
         :class:`NativeGitResult` describing what happened. On failure,
@@ -356,7 +371,7 @@ async def clone(
     tracker = ProgressTracker(on_progress, url=repo_url)
 
     try:
-        refs = await ls_remote_or_raise(repo_url, timeout, token=token)
+        refs = await ls_remote_or_raise(repo_url, timeout, token=token, auto_resolve_token=auto_resolve_token)
     except AiogitError as exc:
         return _failure(exc, url=repo_url)
 
@@ -431,15 +446,33 @@ async def clone_or_raise(
     filter_spec: Optional[str] = None,
     checkout: bool = True,
     on_progress: Optional[ProgressCallback] = None,
+    *,
+    token: Optional[str] = None,
+    auto_resolve_token: bool = True,
 ) -> NativeGitResult:
     """Like :func:`clone`, but raises :class:`AiogitError` instead.
 
     Use this from a CLI or any caller that wants to distinguish a timeout from a
     missing repository, rather than parsing ``error``.
+
+    Args:
+        repo_url: Repository URL (``https://`` or ``http://``).
+        dest: Directory to clone into.
+        timeout: Total timeout in seconds.
+        depth: If set, request a shallow history of this depth.
+        filter_spec: Partial-clone filter, e.g. ``"blob:none"``.
+        checkout: Whether to materialise the working tree.
+        on_progress: Optional callback receiving progress events.
+        token: Optional GitHub personal access token for private repositories.
+        auto_resolve_token: If True (default), automatically resolve a token
+            from available sources when token is None.
+
+    Raises:
+        AiogitError: On any failure.
     """
     tracker = ProgressTracker(on_progress, url=repo_url)
 
-    refs = await ls_remote_or_raise(repo_url, timeout)
+    refs = await ls_remote_or_raise(repo_url, timeout, token=token, auto_resolve_token=auto_resolve_token)
     tracker.discovered(len(refs))
 
     branch, head_oid = _pick_branch(refs)
@@ -494,10 +527,24 @@ async def fetch(
     depth: Optional[int] = None,
     checkout: bool = True,
     on_progress: Optional[ProgressCallback] = None,
+    *,
+    token: Optional[str] = None,
+    auto_resolve_token: bool = True,
 ) -> NativeGitResult:
     """Fetch the remote HEAD into an existing repository.
 
     See :func:`fetch_or_raise` for the raising variant.
+
+    Args:
+        repo_url: Repository URL (``https://`` or ``http://``).
+        dest: Directory containing the repository.
+        timeout: Total timeout in seconds.
+        depth: If set, request a shallow history of this depth.
+        checkout: Whether to materialise the working tree.
+        on_progress: Optional callback receiving progress events.
+        token: Optional GitHub personal access token for private repositories.
+        auto_resolve_token: If True (default), automatically resolve a token
+            from available sources when token is None.
     """
     try:
         git_dir = dest / ".git"
@@ -505,7 +552,10 @@ async def fetch(
             return _failure(NotARepositoryError("not a git repository"))
 
         return await fetch_or_raise(
-            repo_url, dest, timeout, depth, checkout, on_progress=on_progress
+            repo_url, dest, timeout, depth, checkout, 
+            on_progress=on_progress,
+            token=token,
+            auto_resolve_token=auto_resolve_token,
         )
 
     except AiogitError as exc:
@@ -521,8 +571,22 @@ async def fetch_or_raise(
     depth: Optional[int] = None,
     checkout: bool = True,
     on_progress: Optional[ProgressCallback] = None,
+    *,
+    token: Optional[str] = None,
+    auto_resolve_token: bool = True,
 ) -> NativeGitResult:
     """Like :func:`fetch`, but raises :class:`AiogitError` instead.
+
+    Args:
+        repo_url: Repository URL (``https://`` or ``http://``).
+        dest: Directory containing the repository.
+        timeout: Total timeout in seconds.
+        depth: If set, request a shallow history of this depth.
+        checkout: Whether to materialise the working tree.
+        on_progress: Optional callback receiving progress events.
+        token: Optional GitHub personal access token for private repositories.
+        auto_resolve_token: If True (default), automatically resolve a token
+            from available sources when token is None.
 
     Raises:
         NotARepositoryError: ``dest`` has no ``.git``.
@@ -534,7 +598,7 @@ async def fetch_or_raise(
     if not git_dir.exists():
         raise NotARepositoryError("not a git repository")
 
-    refs = await ls_remote_or_raise(repo_url, timeout)
+    refs = await ls_remote_or_raise(repo_url, timeout, token=token, auto_resolve_token=auto_resolve_token)
     tracker.discovered(len(refs))
 
     head_oid = refs.get("HEAD")
