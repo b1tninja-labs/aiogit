@@ -10,19 +10,25 @@ readme = "README.md"
 requires-python = ">=3.9"
 license = {text = "MIT"}
 authors = [
-    {name = "repoark contributors"}
+    {name = "aiogit contributors"}
 ]
-keywords = ["git", "async", "asyncio", "vcs", "version-control"]
+maintainers = [
+    {name = "aiogit contributors"}
+]
+keywords = ["git", "async", "asyncio", "vcs", "version-control", "protocol"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Software Development :: Version Control :: Git",
+    "Typing :: Typed",
 ]
 dependencies = [
     "aiohttp>=3.9.0",
@@ -32,13 +38,19 @@ dependencies = [
 dev = [
     "pytest>=7.0",
     "pytest-asyncio>=0.21",
+    "pytest-cov>=4.0",
     "ruff>=0.1.0",
+    "mypy>=1.0",
+]
+keyring = [
+    "keyring>=24.0.0",
 ]
 
 [project.urls]
-Homepage = "https://github.com/yourusername/aiogit"
-Repository = "https://github.com/yourusername/aiogit"
-Issues = "https://github.com/yourusername/aiogit/issues"
+Homepage = "https://github.com/b1tninja-labs/aiogit"
+Repository = "https://github.com/b1tninja-labs/aiogit"
+Issues = "https://github.com/b1tninja-labs/aiogit/issues"
+Documentation = "https://github.com/b1tninja-labs/aiogit#readme"
 
 [tool.setuptools.packages.find]
 where = ["src"]

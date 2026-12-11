@@ -1,0 +1,14 @@
+include LICENSE
+include README.md
+include ROADMAP.md
+include CHANGELOG.md
+
+recursive-include src/aiogit *.py
+recursive-include tests *.py
+
+global-exclude *.pyc
+global-exclude __pycache__
+global-exclude *.pyo
+global-exclude .git*
+global-exclude .tox
+global-exclude *.egg-info
