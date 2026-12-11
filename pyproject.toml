@@ -24,6 +24,9 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Topic :: Software Development :: Version Control :: Git",
 ]
+dependencies = [
+    "aiohttp>=3.9.0",
+]
 
 [project.optional-dependencies]
 dev = [
