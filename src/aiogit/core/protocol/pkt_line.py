@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import asyncio
 from enum import Enum
-from typing import Optional
 
 from ...errors import CorruptDataError
 
@@ -97,7 +96,7 @@ class PktLineReader:
         self.last_payload = await self.reader.readexactly(length - 4)
         return PktLineResult.DATA
 
-    async def read_pkt_line(self) -> Optional[bytes]:
+    async def read_pkt_line(self) -> bytes | None:
         """Read one payload, or None when a packet has no payload.
 
         Convenience wrapper for callers that do not care about the

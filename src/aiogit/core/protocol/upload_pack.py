@@ -38,7 +38,6 @@ v2 flow over HTTP:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Optional
 from urllib.parse import urlparse
 
 import aiohttp
@@ -51,13 +50,13 @@ from ...errors import (
     ServerSideError,
     translate,
 )
+from ...progress import PHASE_FETCH, ProgressTracker
 from .pkt_line import (
     FLUSH_PKT,
     PktLineReader,
     PktLineResult,
     encode_pkt,
 )
-from ...progress import PHASE_FETCH, ProgressTracker
 
 AGENT = "aiogit/0.2"
 
@@ -114,9 +113,9 @@ class GitProtocolV2Client:
         self,
         repo_url: str,
         timeout: int = 300,
-        progress: Optional[ProgressTracker] = None,
+        progress: ProgressTracker | None = None,
         *,
-        token: Optional[str] = None,
+        token: str | None = None,
     ):
         self.repo_url = repo_url.rstrip("/")
         self.timeout = timeout
@@ -203,12 +202,12 @@ class GitProtocolV2Client:
     def _encode_request(
         self,
         want_oids: list[str],
-        have_oids: Optional[list[str]] = None,
-        deepen: Optional[int] = None,
-        deepen_since: Optional[int] = None,
-        filter_spec: Optional[str] = None,
-        want_refs: Optional[list[str]] = None,
-        server_caps: Optional[dict[str, str]] = None,
+        have_oids: list[str] | None = None,
+        deepen: int | None = None,
+        deepen_since: int | None = None,
+        filter_spec: str | None = None,
+        want_refs: list[str] | None = None,
+        server_caps: dict[str, str] | None = None,
     ) -> bytes:
         """Build a v2 ``fetch`` command request body."""
         server_caps = server_caps or {}
@@ -266,11 +265,11 @@ class GitProtocolV2Client:
     async def fetch(
         self,
         want_oids: list[str],
-        have_oids: Optional[list[str]] = None,
-        deepen: Optional[int] = None,
-        deepen_since: Optional[int] = None,
-        filter_spec: Optional[str] = None,
-        want_refs: Optional[list[str]] = None,
+        have_oids: list[str] | None = None,
+        deepen: int | None = None,
+        deepen_since: int | None = None,
+        filter_spec: str | None = None,
+        want_refs: list[str] | None = None,
     ) -> FetchResult:
         """Run a v2 fetch and return the pack plus shallow info."""
         server_caps = await self.discover_capabilities()

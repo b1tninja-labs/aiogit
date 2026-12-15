@@ -5,8 +5,6 @@ Resolves tokens from the system keyring (Keychain, Credential Manager, Secret Se
 
 from __future__ import annotations
 
-from typing import Optional
-
 from ..base import CredentialSource
 
 
@@ -19,13 +17,13 @@ class KeyringSource(CredentialSource):
 
     def __init__(self, service_prefix: str = "git:https://"):
         self.service_prefix = service_prefix
-        self._keyring_available: Optional[bool] = None
+        self._keyring_available: bool | None = None
 
     @property
     def name(self) -> str:
         return "system keyring"
 
-    def get_token(self, hostname: str = "github.com") -> Optional[str]:
+    def get_token(self, hostname: str = "github.com") -> str | None:
         if not self.is_available():
             return None
 

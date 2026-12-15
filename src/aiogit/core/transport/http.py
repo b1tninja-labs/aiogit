@@ -5,7 +5,6 @@ Implements the HTTP-based git smart protocol (for https:// and http:// URLs).
 
 from __future__ import annotations
 
-from typing import Optional
 from urllib.parse import urlparse
 
 import aiohttp
@@ -36,7 +35,7 @@ def _status_error(status: int, url: str, detail: str = "") -> Exception:
 class GitHTTPClient:
     """Async HTTP client for git smart protocol."""
 
-    def __init__(self, repo_url: str, timeout: int = 60, *, token: Optional[str] = None):
+    def __init__(self, repo_url: str, timeout: int = 60, *, token: str | None = None):
         self.repo_url = repo_url.rstrip("/")
         self.timeout = timeout
         self._parsed = urlparse(repo_url)
@@ -81,43 +80,17 @@ class GitHTTPClient:
                     timeout=aiohttp.ClientTimeout(total=self.timeout),
                 ) as resp:
                     if resp.status != 200:
+                        # A rejected token should not lock out a public
+                        # repository: retry unauthenticated before declaring
+                        # the repository unavailable. GitHub answers a request
+                        # carrying an invalid or insufficient token with 401,
+                        # even for repositories that are world-readable.
+                        if resp.status in (401, 403) and self.token:
+                            return await self._ls_refs_anonymous(url)
                         text = await resp.text()
                         raise _status_error(resp.status, url, text[:200])
 
-                    # Read response as pkt-line (protocol v1 format)
-                    reader = PktLineReader(resp.content)
-                    refs: dict[str, str] = {}
-
-                    # First line is a comment: # service=git-upload-pack
-                    first_pkt = await reader.read_pkt_line()
-                    if first_pkt and not first_pkt.startswith(b"#"):
-                        raise ProtocolError(f"unexpected first packet: {first_pkt!r}", url=url)
-
-                    # Flush packet
-                    await reader.read_pkt_line()
-
-                    # Now read refs
-                    # Format: <sha> <refname>\0<capabilities>
-                    while True:
-                        pkt = await reader.read_pkt_line()
-                        if pkt is None:
-                            break
-
-                        # Split on NUL to separate ref name from capabilities.
-                        if b"\0" in pkt:
-                            ref_part = pkt.split(b"\0", 1)[0]
-                        else:
-                            ref_part = pkt
-
-                        if b" " in ref_part:
-                            sha, ref = ref_part.split(b" ", 1)
-                            sha = sha.decode()
-                            ref = ref.decode().strip()
-
-                            # Skip capability[] entries, which are not refs.
-                            if not ref.startswith("capability[]="):
-                                refs[ref] = sha
-
+                    refs = await self._read_refs(resp, url)
                     return refs
         except (ProtocolError, RepositoryNotFound, ServerError):
             raise
@@ -127,3 +100,62 @@ class GitHTTPClient:
             # str()s to the empty string, which is how a timed-out ls-remote
             # once reported nothing at all.
             raise translate(exc, url=url) from exc
+
+    async def _ls_refs_anonymous(self, url: str) -> dict[str, str]:
+        """Retry info/refs without the Authorization header.
+
+        Used when a token was rejected (401/403): a stale or insufficient
+        token must not lock out a repository that is world-readable.
+        """
+        async with (
+            aiohttp.ClientSession() as session,
+            session.get(
+                url,
+                params={"service": "git-upload-pack"},
+                headers={"User-Agent": "aiogit/0.2"},
+                timeout=aiohttp.ClientTimeout(total=self.timeout),
+            ) as resp,
+        ):
+            if resp.status != 200:
+                text = await resp.text()
+                raise _status_error(resp.status, url, text[:200])
+            return await self._read_refs(resp, url, with_token=False)
+
+    async def _read_refs(
+        self, resp: aiohttp.ClientResponse, url: str, with_token: bool = True
+    ) -> dict[str, str]:
+        """Parse a pkt-line ref advertisement (protocol v1 format)."""
+        reader = PktLineReader(resp.content)
+        refs: dict[str, str] = {}
+
+        # First line is a comment: # service=git-upload-pack
+        first_pkt = await reader.read_pkt_line()
+        if first_pkt and not first_pkt.startswith(b"#"):
+            raise ProtocolError(f"unexpected first packet: {first_pkt!r}", url=url)
+
+        # Flush packet
+        await reader.read_pkt_line()
+
+        # Now read refs
+        # Format: <sha> <refname>\0<capabilities>
+        while True:
+            pkt = await reader.read_pkt_line()
+            if pkt is None:
+                break
+
+            # Split on NUL to separate ref name from capabilities.
+            if b"\0" in pkt:
+                ref_part = pkt.split(b"\0", 1)[0]
+            else:
+                ref_part = pkt
+
+            if b" " in ref_part:
+                sha, ref = ref_part.split(b" ", 1)
+                sha = sha.decode()
+                ref = ref.decode().strip()
+
+                # Skip capability[] entries, which are not refs.
+                if not ref.startswith("capability[]="):
+                    refs[ref] = sha
+
+        return refs

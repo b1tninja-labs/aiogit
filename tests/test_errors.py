@@ -49,7 +49,7 @@ def test_everything_derives_from_aiogit_error():
     names = [
         n for n in sys.modules["aiogit.errors"].__all__ if n not in ("translate", "AiogitError")
     ]
-    import aiogit.errors as errors
+    from aiogit import errors
 
     for name in names:
         cls = getattr(errors, name)
@@ -59,13 +59,13 @@ def test_everything_derives_from_aiogit_error():
 
 def test_kind_is_set_and_unique_per_leaf():
     """``kind`` is what a CLI maps to an exit code, so it must be present."""
-    import aiogit.errors as errors
+    from aiogit import errors
 
     for name in errors.__all__:
         cls = getattr(errors, name)
         if not isinstance(cls, type) or not issubclass(cls, AiogitError):
             continue
-        assert getattr(cls, "kind"), f"{name} has no kind"
+        assert cls.kind, f"{name} has no kind"
 
 
 def test_fetch_error_is_the_old_name():

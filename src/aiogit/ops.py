@@ -17,16 +17,10 @@ import asyncio
 import os
 import pathlib
 from dataclasses import dataclass
-from typing import Optional
 from urllib.parse import urlparse
 
+from .auth.credentials import CredentialManager
 from .core.repository.checkout import ObjectExtractor
-from .errors import (
-    AiogitError,
-    NotARepositoryError,
-    UnsupportedSchemeError,
-    translate,
-)
 from .core.repository.fetch import (
     NativePackStore,
     fetch_missing_blobs,
@@ -34,12 +28,17 @@ from .core.repository.fetch import (
     store_loose_objects,
 )
 from .core.transport.http import GitHTTPClient
+from .errors import (
+    AiogitError,
+    NotARepositoryError,
+    UnsupportedSchemeError,
+    translate,
+)
 from .progress import (
     PHASE_FILL,
     ProgressCallback,
     ProgressTracker,
 )
-from .auth.credentials import CredentialManager
 
 
 @dataclass
@@ -71,7 +70,7 @@ class NativeGitResult:
     # Populated on failure. ``error_kind`` is a stable short string; see the
     # ``kind`` attribute on :class`aiogit.errors.AiogitError`.
     error_kind: str = ""
-    error_cause: Optional[AiogitError] = None
+    error_cause: AiogitError | None = None
 
     def raise_for_error(self) -> None:
         """Re-raise the caught exception, if there was one.
@@ -83,7 +82,7 @@ class NativeGitResult:
             raise self.error_cause
 
 
-def _failure(exc: BaseException, url: Optional[str] = None) -> NativeGitResult:
+def _failure(exc: BaseException, url: str | None = None) -> NativeGitResult:
     """Build a failed result from any exception, keeping its cause.
 
     Non-aiogit exceptions are translated first, so ``error`` is never the empty
@@ -133,7 +132,7 @@ async def ls_remote_or_raise(
     repo_url: str,
     timeout: int = 60,
     *,
-    token: Optional[str] = None,
+    token: str | None = None,
     auto_resolve_token: bool = True,
 ) -> dict[str, str]:
     """Like :func:`ls_remote`, but raises :class:`AiogitError` on failure.
@@ -239,9 +238,9 @@ async def _fill_missing_and_checkout(
     dest: pathlib.Path,
     packs: list[bytes],
     timeout: int,
-    filter_spec: Optional[str] = None,
+    filter_spec: str | None = None,
     rounds: int = 6,
-    progress: Optional[ProgressTracker] = None,
+    progress: ProgressTracker | None = None,
 ) -> int:
     """Check out a commit, fetching any objects the server never sent.
 
@@ -331,12 +330,12 @@ async def clone(
     repo_url: str,
     dest: pathlib.Path,
     timeout: int = 300,
-    depth: Optional[int] = None,
-    filter_spec: Optional[str] = None,
+    depth: int | None = None,
+    filter_spec: str | None = None,
     checkout: bool = True,
-    on_progress: Optional[ProgressCallback] = None,
+    on_progress: ProgressCallback | None = None,
     *,
-    token: Optional[str] = None,
+    token: str | None = None,
     auto_resolve_token: bool = True,
 ) -> NativeGitResult:
     """Clone a repository: fetch a pack, write the working tree.
@@ -445,12 +444,12 @@ async def clone_or_raise(
     repo_url: str,
     dest: pathlib.Path,
     timeout: int = 300,
-    depth: Optional[int] = None,
-    filter_spec: Optional[str] = None,
+    depth: int | None = None,
+    filter_spec: str | None = None,
     checkout: bool = True,
-    on_progress: Optional[ProgressCallback] = None,
+    on_progress: ProgressCallback | None = None,
     *,
-    token: Optional[str] = None,
+    token: str | None = None,
     auto_resolve_token: bool = True,
 ) -> NativeGitResult:
     """Like :func:`clone`, but raises :class:`AiogitError` instead.
@@ -535,11 +534,11 @@ async def fetch(
     repo_url: str,
     dest: pathlib.Path,
     timeout: int = 300,
-    depth: Optional[int] = None,
+    depth: int | None = None,
     checkout: bool = True,
-    on_progress: Optional[ProgressCallback] = None,
+    on_progress: ProgressCallback | None = None,
     *,
-    token: Optional[str] = None,
+    token: str | None = None,
     auto_resolve_token: bool = True,
 ) -> NativeGitResult:
     """Fetch the remote HEAD into an existing repository.
@@ -583,11 +582,11 @@ async def fetch_or_raise(
     repo_url: str,
     dest: pathlib.Path,
     timeout: int = 300,
-    depth: Optional[int] = None,
+    depth: int | None = None,
     checkout: bool = True,
-    on_progress: Optional[ProgressCallback] = None,
+    on_progress: ProgressCallback | None = None,
     *,
-    token: Optional[str] = None,
+    token: str | None = None,
     auto_resolve_token: bool = True,
 ) -> NativeGitResult:
     """Like :func:`fetch`, but raises :class:`AiogitError` instead.
@@ -765,8 +764,7 @@ async def parallel_clone(
     async def _clone(repo: str) -> tuple[str, NativeGitResult]:
         async with semaphore:
             name = repo.rstrip("/").rsplit("/", 1)[-1]
-            if name.endswith(".git"):
-                name = name[:-4]
+            name = name.removesuffix(".git")
             dest = dest_dir / name
             result = await clone(repo, dest, timeout=timeout, depth=depth)
             return repo, result

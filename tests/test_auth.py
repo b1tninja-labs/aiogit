@@ -5,12 +5,12 @@ API and injected into HTTP Authorization headers.
 """
 
 import pytest
+
 from aiogit import (
     clone,
     ls_remote,
     ls_remote_or_raise,
 )
-
 
 # Test with a public repository (no token needed)
 PUBLIC_REPO = "https://github.com/octocat/Hello-World.git"

@@ -40,7 +40,7 @@ dev = [
     "pytest>=7.0",
     "pytest-asyncio>=0.21",
     "pytest-cov>=4.0",
-    "ruff>=0.1.0",
+    "ruff==0.17.7",
     "mypy>=1.0",
 ]
 keyring = [
@@ -63,3 +63,14 @@ testpaths = ["tests"]
 [tool.ruff]
 line-length = 100
 target-version = "py39"
+
+[tool.ruff.lint]
+ignore = [
+    "BLE001",  # Blind `except Exception` is intentional: transports and callbacks
+               # translate or swallow by design (errors.translate, progress callback).
+    "S110",    # try-except-pass: deliberate, commented (e.g. progress callbacks).
+    "S112",    # try-except-continue: deliberate, commented.
+    "PLW1510", # subprocess.run without check: callers inspect return codes.
+    "ASYNC221",# Subprocess in async functions is the point: we shell out to git.
+    "TRY004",  # isinstance checks over type() are fine here.
+]

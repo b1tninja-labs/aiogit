@@ -10,7 +10,6 @@ import struct
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
 
 from ...errors import CorruptDataError
 
@@ -23,7 +22,7 @@ class PackObject:
     type: int  # Object type (1=commit, 2=tree, 3=blob, 4=tag, 6=ofs-delta, 7=ref-delta)
     size: int  # Uncompressed size
     offset: int  # Offset in pack file
-    data: Optional[bytes] = None  # Raw data (if parsed)
+    data: bytes | None = None  # Raw data (if parsed)
 
 
 class PackIndex:
@@ -92,7 +91,7 @@ class PackIndex:
         ):
             large_offset_start = offset_offset + self.num_objects * 4
             # Read until we run out or hit the trailer
-            for i in range((self.num_objects - len(self.offsets))):
+            for i in range(self.num_objects - len(self.offsets)):
                 offset = large_offset_start + i * 8
                 if offset + 8 > len(self._data) - 40:  # Leave room for trailer
                     break
@@ -103,7 +102,7 @@ class PackIndex:
         """Get object ID by index."""
         return self.oids[index]
 
-    def get_offset(self, oid: str) -> Optional[int]:
+    def get_offset(self, oid: str) -> int | None:
         """Get pack file offset for an object ID."""
         try:
             idx = self.oids.index(oid)
@@ -130,7 +129,7 @@ class PackFile:
     OBJ_OFS_DELTA = 6
     OBJ_REF_DELTA = 7
 
-    def __init__(self, pack_path: Path, idx_path: Optional[Path] = None):
+    def __init__(self, pack_path: Path, idx_path: Path | None = None):
         self.pack_path = pack_path
         self.idx_path = idx_path or pack_path.with_suffix(".idx")
         self._data = pack_path.read_bytes()
@@ -169,7 +168,7 @@ class PackFile:
         """Decompress deflated data."""
         return zlib.decompress(data)
 
-    def read_object(self, offset: int) -> Optional[PackObject]:
+    def read_object(self, offset: int) -> PackObject | None:
         """Read a single object at the given offset."""
         if offset >= len(self._data):
             return None
@@ -235,7 +234,7 @@ class PackFile:
             data=data,
         )
 
-    def get_object(self, oid: str) -> Optional[PackObject]:
+    def get_object(self, oid: str) -> PackObject | None:
         """Get object by OID using index."""
         if not self.index:
             return None

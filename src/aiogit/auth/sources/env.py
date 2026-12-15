@@ -6,7 +6,7 @@ Resolves tokens from environment variables like GH_TOKEN and GITHUB_TOKEN.
 from __future__ import annotations
 
 import os
-from typing import Optional, Sequence
+from collections.abc import Sequence
 
 from ..base import CredentialSource
 
@@ -24,7 +24,7 @@ class EnvVarSource(CredentialSource):
     def name(self) -> str:
         return "environment variables"
 
-    def get_token(self, hostname: str = "github.com") -> Optional[str]:
+    def get_token(self, hostname: str = "github.com") -> str | None:
         for env_var in self.env_vars:
             token = os.environ.get(env_var)
             if token:

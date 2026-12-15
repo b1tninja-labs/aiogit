@@ -19,14 +19,14 @@ from aiogit import (
     FetchError,
     GitProtocolV2Client,
     ObjectExtractor,
-    build_pack_index,
-    fetch_pack,
     blobless_clone,
+    build_pack_index,
     clone,
+    fetch_pack,
     ls_remote,
-    shallow_clone,
     parallel_clone,
     parallel_ls_remote,
+    shallow_clone,
 )
 
 HELLO = "https://github.com/octocat/Hello-World.git"
@@ -352,7 +352,7 @@ def test_delta_copy_operands_are_little_endian_by_bit():
     producing the right output *length*, so nothing about the result looks
     obviously broken.
     """
-    from aiogit.fetch import _apply_delta
+    from aiogit.core.repository.fetch import _apply_delta
 
     # Base long enough that both readings stay in range.
     base = bytes(range(256)) * 40  # 10,240 bytes

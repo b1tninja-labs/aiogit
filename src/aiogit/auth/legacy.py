@@ -13,11 +13,10 @@ from __future__ import annotations
 
 import os
 import subprocess
-from typing import Optional
 from urllib.parse import urlparse
 
 
-def resolve_github_token(hostname: str = "github.com") -> Optional[str]:
+def resolve_github_token(hostname: str = "github.com") -> str | None:
     """
     Resolve a GitHub token using available sources.
 
@@ -74,7 +73,7 @@ def resolve_github_token(hostname: str = "github.com") -> Optional[str]:
     return None
 
 
-def get_token_for_url(repo_url: str) -> Optional[str]:
+def get_token_for_url(repo_url: str) -> str | None:
     """
     Extract hostname from repository URL and resolve token.
 
@@ -139,8 +138,8 @@ def get_auth_info() -> dict[str, any]:
 
 
 __all__ = [
-    "resolve_github_token",
-    "get_token_for_url",
     "check_gh_available",
     "get_auth_info",
+    "get_token_for_url",
+    "resolve_github_token",
 ]

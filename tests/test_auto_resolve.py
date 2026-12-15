@@ -1,9 +1,10 @@
 """Tests for automatic token resolution in the public API."""
 
-import pytest
 from pathlib import Path
-from aiogit import clone, ls_remote_or_raise
 
+import pytest
+
+from aiogit import clone, ls_remote_or_raise
 
 PUBLIC_REPO = "https://github.com/octocat/Hello-World.git"
 

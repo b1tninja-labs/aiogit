@@ -52,8 +52,8 @@ class VaultSource(CredentialSource):
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Optional, Sequence
 from urllib.parse import urlparse
 
 # Import CredentialSource from base to break circular imports
@@ -63,7 +63,6 @@ from .base import CredentialSource
 from .sources.env import EnvVarSource
 from .sources.gh_cli import GhCliSource
 from .sources.keyring import KeyringSource
-
 
 # ============================================================================
 # Configuration
@@ -117,11 +116,11 @@ class CredentialManager:
         >>> manager = CredentialManager(config)
     """
 
-    def __init__(self, config: Optional[CredentialConfig] = None):
+    def __init__(self, config: CredentialConfig | None = None):
         self.config = config or CredentialConfig()
         self._sources = self._initialize_sources()
         self._token_cache: dict[str, str] = {}
-        self.last_source: Optional[str] = None
+        self.last_source: str | None = None
 
     def _initialize_sources(self) -> list[CredentialSource]:
         """Initialize credential sources from configuration."""
@@ -137,7 +136,7 @@ class CredentialManager:
                 raise ValueError(f"Invalid source specification: {source_spec}")
         return sources
 
-    def _create_source_from_name(self, name: str) -> Optional[CredentialSource]:
+    def _create_source_from_name(self, name: str) -> CredentialSource | None:
         """Create a credential source from a name."""
         if name == "env":
             return EnvVarSource(self.config.env_vars)
@@ -149,7 +148,7 @@ class CredentialManager:
             # Unknown source name
             return None
 
-    def get_token(self, hostname: str = "github.com") -> Optional[str]:
+    def get_token(self, hostname: str = "github.com") -> str | None:
         """
         Resolve a token for the given hostname.
 
@@ -188,7 +187,7 @@ class CredentialManager:
         self.last_source = None
         return None
 
-    def get_token_for_url(self, repo_url: str) -> Optional[str]:
+    def get_token_for_url(self, repo_url: str) -> str | None:
         """
         Resolve a token for a repository URL.
 
@@ -233,7 +232,7 @@ class CredentialManager:
 
 
 # Default global manager (lazily initialized)
-_default_manager: Optional[CredentialManager] = None
+_default_manager: CredentialManager | None = None
 
 
 def get_default_manager() -> CredentialManager:
@@ -244,7 +243,7 @@ def get_default_manager() -> CredentialManager:
     return _default_manager
 
 
-def resolve_token(hostname: str = "github.com") -> Optional[str]:
+def resolve_token(hostname: str = "github.com") -> str | None:
     """
     Resolve a token using the default manager.
 
@@ -253,7 +252,7 @@ def resolve_token(hostname: str = "github.com") -> Optional[str]:
     return get_default_manager().get_token(hostname)
 
 
-def resolve_token_for_url(repo_url: str) -> Optional[str]:
+def resolve_token_for_url(repo_url: str) -> str | None:
     """
     Resolve a token for a repository URL using the default manager.
 
@@ -267,7 +266,7 @@ def resolve_token_for_url(repo_url: str) -> Optional[str]:
 # ============================================================================
 
 
-def resolve_github_token(hostname: str = "github.com") -> Optional[str]:
+def resolve_github_token(hostname: str = "github.com") -> str | None:
     """
     Resolve a GitHub token using available sources.
 
@@ -284,7 +283,7 @@ def resolve_github_token(hostname: str = "github.com") -> Optional[str]:
     return resolve_token(hostname)
 
 
-def get_token_for_url(repo_url: str) -> Optional[str]:
+def get_token_for_url(repo_url: str) -> str | None:
     """
     Extract hostname from repository URL and resolve token.
 
@@ -330,22 +329,22 @@ def get_auth_info() -> dict[str, any]:
 
 
 __all__ = [
+    # Configuration
+    "CredentialConfig",
+    # Manager
+    "CredentialManager",
     # Interface
     "CredentialSource",
     "EnvVarSource",
     "GhCliSource",
     "KeyringSource",
-    # Configuration
-    "CredentialConfig",
-    # Manager
-    "CredentialManager",
+    "check_gh_available",
+    "get_auth_info",
+    "get_default_manager",
+    "get_token_for_url",
+    # Backward compatibility (deprecated)
+    "resolve_github_token",
     # Convenience functions
     "resolve_token",
     "resolve_token_for_url",
-    "get_default_manager",
-    # Backward compatibility (deprecated)
-    "resolve_github_token",
-    "get_token_for_url",
-    "check_gh_available",
-    "get_auth_info",
 ]

@@ -30,8 +30,6 @@ know *why* it failed.
 
 from __future__ import annotations
 
-from typing import Optional
-
 
 class AiogitError(Exception):
     """Base class for every error aiogit raises.
@@ -49,8 +47,8 @@ class AiogitError(Exception):
         self,
         message: str = "",
         *,
-        url: Optional[str] = None,
-        status: Optional[int] = None,
+        url: str | None = None,
+        status: int | None = None,
     ) -> None:
         # Keep the message non-empty even when the underlying exception had
         # none. asyncio.TimeoutError str()s to the empty string, which is how a
@@ -110,9 +108,9 @@ class TransportError(AiogitError):
         self,
         message: str = "",
         *,
-        url: Optional[str] = None,
-        status: Optional[int] = None,
-        cause: Optional[BaseException] = None,
+        url: str | None = None,
+        status: int | None = None,
+        cause: BaseException | None = None,
     ) -> None:
         super().__init__(message, url=url, status=status)
         self.cause = cause
@@ -256,7 +254,7 @@ def _safe_str(exc: BaseException) -> str:
         return type(exc).__name__
 
 
-def translate(exc: BaseException, *, url: Optional[str] = None) -> AiogitError:
+def translate(exc: BaseException, *, url: str | None = None) -> AiogitError:
     """Wrap an arbitrary exception in the aiogit hierarchy.
 
     Used at the boundaries where a library exception escapes into aiogit's API:
@@ -308,21 +306,21 @@ def translate(exc: BaseException, *, url: Optional[str] = None) -> AiogitError:
 
 __all__ = [
     "AiogitError",
-    "ConfigurationError",
-    "UnsupportedSchemeError",
-    "TransportError",
-    "ConnectionError_",
-    "TimeoutError_",
-    "ProtocolError",
-    "ServerError",
-    "RepositoryNotFound",
-    "FetchError",
-    "EmptyPackError",
-    "ThinPackError",
-    "ServerSideError",
-    "ObjectNotFoundError",
     "CommitNotFoundError",
-    "NotARepositoryError",
+    "ConfigurationError",
+    "ConnectionError_",
     "CorruptDataError",
+    "EmptyPackError",
+    "FetchError",
+    "NotARepositoryError",
+    "ObjectNotFoundError",
+    "ProtocolError",
+    "RepositoryNotFound",
+    "ServerError",
+    "ServerSideError",
+    "ThinPackError",
+    "TimeoutError_",
+    "TransportError",
+    "UnsupportedSchemeError",
     "translate",
 ]

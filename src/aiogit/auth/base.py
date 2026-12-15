@@ -7,7 +7,6 @@ and the source modules.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Optional
 
 
 class CredentialSource(ABC):
@@ -22,7 +21,7 @@ class CredentialSource(ABC):
         return self.__class__.__name__
 
     @abstractmethod
-    def get_token(self, hostname: str = "github.com") -> Optional[str]:
+    def get_token(self, hostname: str = "github.com") -> str | None:
         """
         Attempt to retrieve a token for the given hostname.
 
@@ -32,7 +31,6 @@ class CredentialSource(ABC):
         Returns:
             Token string if found, None otherwise
         """
-        pass
 
     def is_available(self) -> bool:
         """

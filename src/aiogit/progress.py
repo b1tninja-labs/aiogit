@@ -38,7 +38,7 @@ printing or counter updates.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Callable, Optional
+from typing import Callable
 
 # Phases a clone passes through, in order. They are strings rather than an enum
 # so that a callback written against an older aiogit does not break when a phase
@@ -65,7 +65,7 @@ class Progress:
     rounds: int = 0
     #: Set when a value is genuinely known; never a guess. For a pack stream the
     #: total is unknown until the stream ends, so this stays None.
-    total: Optional[int] = None
+    total: int | None = None
     extras: dict[str, int] = field(default_factory=dict)
 
 
@@ -82,8 +82,8 @@ class ProgressTracker:
 
     def __init__(
         self,
-        callback: Optional[ProgressCallback] = None,
-        url: Optional[str] = None,
+        callback: ProgressCallback | None = None,
+        url: str | None = None,
     ) -> None:
         self.callback = callback
         self.url = url

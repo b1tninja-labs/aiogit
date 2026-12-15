@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import os
 import subprocess
-from typing import Optional
 
 from ..base import CredentialSource
 
@@ -20,13 +19,13 @@ class GhCliSource(CredentialSource):
 
     def __init__(self, timeout: int = 5):
         self.timeout = timeout
-        self._gh_available: Optional[bool] = None
+        self._gh_available: bool | None = None
 
     @property
     def name(self) -> str:
         return "GitHub CLI"
 
-    def get_token(self, hostname: str = "github.com") -> Optional[str]:
+    def get_token(self, hostname: str = "github.com") -> str | None:
         try:
             result = subprocess.run(
                 ["gh", "auth", "token"],

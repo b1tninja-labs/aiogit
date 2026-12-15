@@ -1,10 +1,11 @@
 """Tests for git object extraction and checkout."""
 
-import pytest
 import tempfile
 from pathlib import Path
 
-from aiogit.checkout import ObjectExtractor, WorkingDirectoryChecker
+import pytest
+
+from aiogit.core.repository.checkout import ObjectExtractor, WorkingDirectoryChecker
 
 
 @pytest.mark.asyncio

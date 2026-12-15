@@ -1,6 +1,25 @@
 """aiogit: async git over the wire protocols - no git subprocess."""
 
 # Core - Git Protocol (Universal)
+# Authentication
+from .auth.credentials import (
+    CredentialConfig,
+    CredentialManager,
+    CredentialSource,
+    EnvVarSource,
+    GhCliSource,
+    KeyringSource,
+    check_gh_available,
+    get_auth_info,
+    get_default_manager,
+    get_token_for_url,
+    resolve_github_token,
+    resolve_token,
+    resolve_token_for_url,
+)
+from .core.objects.pack import PackFile, PackIndex, PackObject
+from .core.protocol.pkt_line import PktLineReader, PktLineResult, PktLineWriter
+from .core.protocol.upload_pack import FetchResult, GitProtocolV2Client
 from .core.repository.checkout import (
     ObjectExtractor,
     TreeEntry,
@@ -15,9 +34,6 @@ from .core.repository.fetch import (
     missing_delta_bases,
     pack_checksum,
 )
-from .core.objects.pack import PackFile, PackIndex, PackObject
-from .core.protocol.pkt_line import PktLineReader, PktLineResult, PktLineWriter
-from .core.protocol.upload_pack import FetchResult, GitProtocolV2Client
 from .core.transport.http import GitHTTPClient
 
 # Errors
@@ -69,103 +85,86 @@ from .progress import (
     ProgressTracker,
 )
 
-# Authentication
-from .auth.credentials import (
-    CredentialConfig,
-    CredentialManager,
-    CredentialSource,
-    EnvVarSource,
-    GhCliSource,
-    KeyringSource,
-    get_auth_info,
-    check_gh_available,
-    get_default_manager,
-    get_token_for_url,
-    resolve_github_token,
-    resolve_token,
-    resolve_token_for_url,
-)
-
 __version__ = "0.2.0"
 
 __all__ = [
-    # Ref discovery
-    "ls_remote",
-    "ls_remote_or_raise",
-    "parallel_ls_remote",
+    "PHASE_CHECKOUT",
+    "PHASE_DISCOVER",
+    "PHASE_DONE",
+    "PHASE_FETCH",
+    "PHASE_FILL",
+    # Errors
+    "AiogitError",
+    "CommitNotFoundError",
+    "ConfigurationError",
+    "ConnectionError_",
+    "CorruptDataError",
+    "CredentialConfig",
+    # Authentication
+    "CredentialManager",
+    "CredentialSource",
+    "EmptyPackError",
+    "EnvVarSource",
+    "FetchError",
+    "FetchResult",
+    "GhCliSource",
+    "GitHTTPClient",
+    # Protocol plumbing
+    "GitProtocolV2Client",
+    "KeyringSource",
+    "NativeGitResult",
+    "NativePackStore",
+    "NotARepositoryError",
+    # Objects
+    "ObjectExtractor",
+    "ObjectNotFoundError",
+    "PackFile",
+    "PackIndex",
+    "PackObject",
+    "PktLineReader",
+    "PktLineResult",
+    "PktLineWriter",
+    # Progress
+    "Progress",
+    "ProgressCallback",
+    "ProgressTracker",
+    "ProtocolError",
+    "RepositoryNotFound",
+    "ServerError",
+    "ServerSideError",
+    "ThinPackError",
+    "TimeoutError_",
+    "TransportError",
+    "TreeEntry",
+    "UnsupportedSchemeError",
+    "WorkingDirectoryChecker",
+    "blobless_clone",
+    "build_pack_index",
+    "check_gh_available",
+    "checkout",
+    "checkout_or_raise",
     # Clone / fetch
     "clone",
     "clone_or_raise",
     "fetch",
     "fetch_or_raise",
-    "shallow_clone",
-    "blobless_clone",
-    "checkout",
-    "checkout_or_raise",
-    "parallel_clone",
     "fetch_pack",
     "fetch_pack_set",
-    "missing_delta_bases",
-    "NativeGitResult",
-    # Errors
-    "AiogitError",
-    "ConfigurationError",
-    "UnsupportedSchemeError",
-    "TransportError",
-    "ConnectionError_",
-    "TimeoutError_",
-    "ProtocolError",
-    "ServerError",
-    "RepositoryNotFound",
-    "FetchError",
-    "EmptyPackError",
-    "ThinPackError",
-    "ServerSideError",
-    "ObjectNotFoundError",
-    "CommitNotFoundError",
-    "NotARepositoryError",
-    "CorruptDataError",
-    "translate",
-    # Progress
-    "Progress",
-    "ProgressCallback",
-    "ProgressTracker",
-    "PHASE_DISCOVER",
-    "PHASE_FETCH",
-    "PHASE_FILL",
-    "PHASE_CHECKOUT",
-    "PHASE_DONE",
-    # Protocol plumbing
-    "GitProtocolV2Client",
-    "GitHTTPClient",
-    "FetchResult",
-    "NativePackStore",
-    "build_pack_index",
-    "PktLineReader",
-    "PktLineResult",
-    "PktLineWriter",
-    # Objects
-    "ObjectExtractor",
-    "TreeEntry",
-    "WorkingDirectoryChecker",
-    "write_index",
-    "pack_checksum",
-    "PackFile",
-    "PackIndex",
-    "PackObject",
-    # Authentication
-    "CredentialManager",
-    "CredentialConfig",
-    "CredentialSource",
-    "EnvVarSource",
-    "GhCliSource",
-    "KeyringSource",
-    "resolve_token",
-    "resolve_token_for_url",
+    "get_auth_info",
     "get_default_manager",
+    "get_token_for_url",
+    # Ref discovery
+    "ls_remote",
+    "ls_remote_or_raise",
+    "missing_delta_bases",
+    "pack_checksum",
+    "parallel_clone",
+    "parallel_ls_remote",
     # Backward compatibility (deprecated)
     "resolve_github_token",
-    "get_token_for_url",
-    "check_gh_available",
-    "get_auth_info",
+    "resolve_token",
+    "resolve_token_for_url",
+    "shallow_clone",
+    "translate",
+    "write_index",
 ]

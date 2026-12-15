@@ -13,9 +13,9 @@ import hashlib
 import stat
 import struct
 import zlib
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Optional
 
 from ...errors import CommitNotFoundError, CorruptDataError
 from .fetch import ObjectSet
@@ -85,7 +85,7 @@ class ObjectExtractor:
         # Resolved object tables, built on first use and reused: resolving a
         # pack's delta chains is expensive, and a checkout asks for thousands
         # of objects.
-        self._pack_cache: Optional[list[ObjectSet]] = None
+        self._pack_cache: list[ObjectSet] | None = None
 
         # Hex OIDs the working tree needed but no pack could supply. Populated
         # during checkout so a caller can fetch them and check out again.
@@ -95,7 +95,7 @@ class ObjectExtractor:
     # Object access
     # ------------------------------------------------------------------
 
-    def _loose_object(self, oid: str) -> Optional[bytes]:
+    def _loose_object(self, oid: str) -> bytes | None:
         """Read a loose (non-pack) object, if present.
 
         A loose object is a zlib stream holding ``<type> <length>\\0<body>``, so
@@ -147,7 +147,7 @@ class ObjectExtractor:
         self._pack_cache = [merged]
         return self._pack_cache
 
-    def _pack_object(self, oid: str) -> Optional[bytes]:
+    def _pack_object(self, oid: str) -> bytes | None:
         """Read a resolved object from whichever pack contains it."""
         for object_set in self._pack_sets():
             found = object_set.objects.get(bytes.fromhex(oid))
@@ -155,7 +155,7 @@ class ObjectExtractor:
                 return found[1]
         return None
 
-    async def extract_object(self, oid: str) -> Optional[bytes]:
+    async def extract_object(self, oid: str) -> bytes | None:
         """Return the body of ``oid`` with deltas applied, or None.
 
         The result is the object's true content: for a delta entry that means
@@ -247,7 +247,7 @@ class ObjectExtractor:
             return []
         return self.parse_tree(data)
 
-    def parse_commit(self, data: bytes) -> Optional[str]:
+    def parse_commit(self, data: bytes) -> str | None:
         """Return the tree OID named by a commit object."""
         # The header ends at the first blank line; the message may contain
         # anything, so only scan the header.
@@ -564,7 +564,7 @@ class WorkingDirectoryChecker:
         self.git_dir = git_dir
         self.repo_root = git_dir.parent
 
-    async def get_current_commit(self) -> Optional[str]:
+    async def get_current_commit(self) -> str | None:
         """Return the OID HEAD points at, resolving symbolic refs."""
         head_file = self.git_dir / "HEAD"
         if not head_file.exists():

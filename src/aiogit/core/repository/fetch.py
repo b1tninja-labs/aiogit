@@ -16,7 +16,6 @@ import struct
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
 
 from ...errors import (
     CorruptDataError,
@@ -63,8 +62,8 @@ class _PackEntry:
     offset: int
     obj_type: int
     data: bytes  # decompressed payload (for a delta: the delta itself)
-    base_offset: Optional[int]  # set for OBJ_OFS_DELTA
-    base_oid: Optional[bytes]  # set for OBJ_REF_DELTA
+    base_offset: int | None  # set for OBJ_OFS_DELTA
+    base_oid: bytes | None  # set for OBJ_REF_DELTA
     end: int  # exclusive end of this entry's compressed data
 
 
@@ -85,7 +84,7 @@ class ObjectSet:
     objects: dict[bytes, tuple[int, bytes]]
 
     @classmethod
-    def from_packs(cls, packs: list[bytes]) -> "ObjectSet":
+    def from_packs(cls, packs: list[bytes]) -> ObjectSet:
         set_ = cls(resolved={}, objects={})
 
         # Walk each pack once and keep the entries, so repeated passes do not
@@ -135,7 +134,7 @@ class ObjectSet:
         # resolution now happens in dependency order.
         self.objects.setdefault(_hash_object(_git_type(obj_type), body), (obj_type, body))
 
-    def base_for(self, pi: int, entry: _PackEntry) -> Optional[tuple[int, bytes]]:
+    def base_for(self, pi: int, entry: _PackEntry) -> tuple[int, bytes] | None:
         """Look up the base object an entry deltas against."""
         if entry.obj_type == OBJ_OFS_DELTA:
             # OFS_DELTA is always relative within its own pack.
@@ -153,7 +152,7 @@ class ObjectSet:
 
 def build_pack_index(
     pack_data: bytes,
-    object_set: Optional[ObjectSet] = None,
+    object_set: ObjectSet | None = None,
     pack_index: int = 0,
 ) -> bytes:
     """Build a pack index (``.idx`` v2) for ``pack_data``.
@@ -233,7 +232,7 @@ def _hash_object(kind: bytes, body: bytes) -> bytes:
 
 def _walk_pack_entries(
     pack_data: bytes,
-) -> list[tuple[int, int, bytes, Optional[int], int]]:
+) -> list[tuple[int, int, bytes, int | None, int]]:
     """Walk pack entries.
 
     Returns a list of ``(offset, obj_type, data, base_offset, end)`` where
@@ -250,7 +249,7 @@ def _walk_pack_entries(
     if version not in (2, 3):
         raise CorruptDataError(f"unsupported pack version {version}")
 
-    entries: list[tuple[int, int, bytes, Optional[int], int]] = []
+    entries: list[tuple[int, int, bytes, int | None, int]] = []
     pos = 12
 
     for _ in range(num_objects):
@@ -267,8 +266,8 @@ def _walk_pack_entries(
             size |= (header & 0x7F) << shift
             shift += 7
 
-        base_offset: Optional[int] = None
-        base_oid: Optional[bytes] = None
+        base_offset: int | None = None
+        base_oid: bytes | None = None
         if obj_type == OBJ_OFS_DELTA:
             # The negative offset is a variable-length integer. Read it and
             # advance past it in one step: reading the value and then skipping
@@ -456,7 +455,7 @@ class NativePackStore:
     def save(
         self,
         pack_data: bytes,
-        extra_packs: Optional[list[bytes]] = None,
+        extra_packs: list[bytes] | None = None,
     ) -> tuple[Path, Path]:
         """Persist a pack and index, returning their paths.
 
@@ -499,11 +498,11 @@ async def fetch_pack(
     repo_url: str,
     want_oids: list[str],
     timeout: int = 300,
-    depth: Optional[int] = None,
-    filter_spec: Optional[str] = None,
-    want_refs: Optional[list[str]] = None,
+    depth: int | None = None,
+    filter_spec: str | None = None,
+    want_refs: list[str] | None = None,
     *,
-    token: Optional[str] = None,
+    token: str | None = None,
 ) -> FetchResult:
     """Fetch a pack over protocol v2.
 
@@ -567,8 +566,8 @@ def missing_delta_bases(pack_data: bytes) -> list[bytes]:
 def store_loose_objects(
     objects_dir: Path,
     packs: list[bytes],
-    only: Optional[set[str]] = None,
-    alongside: Optional[list[bytes]] = None,
+    only: set[str] | None = None,
+    alongside: list[bytes] | None = None,
 ) -> int:
     """Write objects from ``packs`` as loose objects.
 
@@ -634,11 +633,11 @@ async def fetch_missing_blobs(
     needed: set[str],
     have: ObjectSet,
     timeout: int = 300,
-    filter_spec: Optional[str] = None,
+    filter_spec: str | None = None,
     batch: int = 32,
-    progress: Optional[ProgressTracker] = None,
+    progress: ProgressTracker | None = None,
     *,
-    token: Optional[str] = None,
+    token: str | None = None,
 ) -> list[bytes]:
     """Fetch objects that a shallow pack references but does not contain.
 
@@ -707,12 +706,12 @@ async def fetch_pack_set(
     repo_url: str,
     want_oids: list[str],
     timeout: int = 300,
-    depth: Optional[int] = None,
-    filter_spec: Optional[str] = None,
+    depth: int | None = None,
+    filter_spec: str | None = None,
     max_rounds: int = 8,
-    progress: Optional[ProgressTracker] = None,
+    progress: ProgressTracker | None = None,
     *,
-    token: Optional[str] = None,
+    token: str | None = None,
 ) -> tuple[list[bytes], FetchResult]:
     """Fetch a pack plus any follow-up packs needed to resolve thin deltas.
 

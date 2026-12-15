@@ -1,24 +1,25 @@
 """Tests for the credential manager system."""
 
+from __future__ import annotations
+
 import pytest
-from aiogit.auth.credentials import (
-    CredentialManager,
-    CredentialConfig,
-)
+
 from aiogit.auth.base import CredentialSource
-from aiogit.auth.sources.env import EnvVarSource
-from aiogit.auth.sources.gh_cli import GhCliSource
-from aiogit.auth.sources.keyring import KeyringSource
 from aiogit.auth.credentials import (
+    CredentialConfig,
+    CredentialManager,
     resolve_token,
     resolve_token_for_url,
 )
+from aiogit.auth.sources.env import EnvVarSource
+from aiogit.auth.sources.gh_cli import GhCliSource
+from aiogit.auth.sources.keyring import KeyringSource
 
 
 class MockSource(CredentialSource):
     """Mock credential source for testing."""
 
-    def __init__(self, token: str = None, available: bool = True):
+    def __init__(self, token: str | None = None, available: bool = True):
         self._token = token
         self._available = available
 

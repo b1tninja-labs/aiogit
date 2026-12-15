@@ -1,12 +1,22 @@
 """Tests for authentication token resolution."""
 
 import pytest
+
+import aiogit.auth.credentials as creds
 from aiogit.auth.credentials import (
-    resolve_github_token,
-    get_token_for_url,
     check_gh_available,
     get_auth_info,
+    get_token_for_url,
+    resolve_github_token,
 )
+
+
+@pytest.fixture(autouse=True)
+def _fresh_default_manager():
+    """Reset the module-level default manager so env changes take effect."""
+    creds._default_manager = None
+    yield
+    creds._default_manager = None
 
 
 def test_resolve_token_from_env_gh_token(monkeypatch):
@@ -76,13 +86,13 @@ def test_get_auth_info():
     info = get_auth_info()
 
     assert isinstance(info, dict)
-    assert "env" in info
-    assert "gh_cli" in info
-    assert "keyring" in info
+    # Keys are the sources' display names (see CredentialSource.name).
+    assert "environment variables" in info
+    assert "GitHub CLI" in info
+    assert "system keyring" in info
 
-    assert isinstance(info["env"], bool)
-    assert isinstance(info["gh_cli"], bool)
-    assert isinstance(info["keyring"], bool)
+    for value in info.values():
+        assert isinstance(value, bool)
 
 
 def test_get_auth_info_with_env_token(monkeypatch):
@@ -90,7 +100,7 @@ def test_get_auth_info_with_env_token(monkeypatch):
     monkeypatch.setenv("GH_TOKEN", "ghp_test")
 
     info = get_auth_info()
-    assert info["env"] is True
+    assert info["environment variables"] is True
 
 
 # Integration tests (require gh to be installed)
