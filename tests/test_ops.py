@@ -91,9 +91,9 @@ async def test_v2_fetch_returns_valid_pack():
     assert num_objects > 0
 
     # The trailer is a SHA-1 over everything preceding it.
-    assert (
-        hashlib.sha1(result.pack_data[:-20]).digest() == result.pack_data[-20:]
-    ), "pack checksum mismatch"
+    assert hashlib.sha1(result.pack_data[:-20]).digest() == result.pack_data[-20:], (
+        "pack checksum mismatch"
+    )
 
 
 @pytest.mark.asyncio
@@ -131,22 +131,18 @@ async def test_fetch_pack_raises_on_empty():
 
 
 def test_build_pack_index_shape():
-    refs_data = __import__("asyncio").run(
-        _fetch_small_pack()
-    )
+    refs_data = __import__("asyncio").run(_fetch_small_pack())
     idx = build_pack_index(refs_data)
 
     assert idx[:4] == b"\377tOc", "bad idx magic"
     assert struct.unpack(">I", idx[4:8])[0] == 2, "expected idx v2"
 
-    num_objects = struct.unpack(">I", idx[8 + 255 * 4:12 + 255 * 4])[0]
+    num_objects = struct.unpack(">I", idx[8 + 255 * 4 : 12 + 255 * 4])[0]
     assert num_objects > 0
 
     # Trailer: pack checksum then idx checksum.
     assert len(idx) >= 40
-    assert (
-        hashlib.sha1(idx[:-20]).digest() == idx[-20:]
-    ), "idx checksum mismatch"
+    assert hashlib.sha1(idx[:-20]).digest() == idx[-20:], "idx checksum mismatch"
 
 
 async def _fetch_small_pack() -> bytes:
@@ -207,9 +203,7 @@ async def test_clone_checks_out_files(tmp_path):
     matched = 0
     for path in files:
         content = path.read_bytes()
-        digest = hashlib.sha1(
-            b"blob " + str(len(content)).encode() + b"\x00" + content
-        ).hexdigest()
+        digest = hashlib.sha1(b"blob " + str(len(content)).encode() + b"\x00" + content).hexdigest()
         if digest in objects:
             matched += 1
 
@@ -256,9 +250,7 @@ async def test_blobless_clone(tmp_path):
 @pytest.mark.asyncio
 async def test_parallel_clone(tmp_path):
     repos = [HELLO, "https://github.com/octocat/Spoon-Knife.git"]
-    results = await parallel_clone(
-        repos, dest_dir=tmp_path, concurrency=2, depth=1, timeout=240
-    )
+    results = await parallel_clone(repos, dest_dir=tmp_path, concurrency=2, depth=1, timeout=240)
     assert len(results) == 2
     for repo, op in results.items():
         assert op.success, f"{repo}: {op.error}"
@@ -293,9 +285,7 @@ async def test_clone_index_is_readable_by_git(tmp_path):
         text=True,
     )
     assert status.returncode == 0, status.stderr
-    assert status.stdout.strip() == "", (
-        f"working tree not clean after clone:\n{status.stdout}"
-    )
+    assert status.stdout.strip() == "", f"working tree not clean after clone:\n{status.stdout}"
 
     staged = subprocess.run(
         ["git", "-C", str(dest), "ls-files", "-s"],
@@ -323,7 +313,7 @@ async def test_clone_passes_git_fsck(tmp_path):
         capture_output=True,
         text=True,
     )
-    assert fsck.returncode == 0, (fsck.stdout + fsck.stderr)
+    assert fsck.returncode == 0, fsck.stdout + fsck.stderr
 
     log = subprocess.run(
         ["git", "-C", str(dest), "log", "--oneline"],
@@ -381,15 +371,15 @@ def test_delta_copy_operands_are_little_endian_by_bit():
                 return bytes(out)
 
     body = bytearray()
-    body.extend(varint(len(base)))   # source size
+    body.extend(varint(len(base)))  # source size
     body.extend(varint(65_759 + 29))  # target size (large enough to matter)
-    body.append(0x95)                 # copy: bits 0 and 2
+    body.append(0x95)  # copy: bits 0 and 2
     body.extend(bytes([0xDF, 0x01]))  # offset operands
-    body.extend(bytes([0x1D]))        # size = 29
+    body.extend(bytes([0x1D]))  # size = 29
 
     result = _apply_delta(base, bytes(body))
 
     # The reconstruction must read from the per-bit offset, not the per-byte one.
-    assert result == base[65_759:65_759 + 29], (
+    assert result == base[65_759 : 65_759 + 29], (
         "copy operand was decoded per-byte instead of per-bit"
     )

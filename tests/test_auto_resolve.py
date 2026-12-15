@@ -1,9 +1,8 @@
 """Tests for automatic token resolution in the public API."""
 
-import os
 import pytest
 from pathlib import Path
-from aiogit import clone, clone_or_raise, ls_remote, ls_remote_or_raise
+from aiogit import clone, ls_remote_or_raise
 
 
 PUBLIC_REPO = "https://github.com/octocat/Hello-World.git"
@@ -15,22 +14,19 @@ async def test_ls_remote_auto_resolve():
     # Just verify the parameter exists and the function signature is correct
     # Actual network tests would require real credentials or mocks
     import inspect
+
     sig = inspect.signature(ls_remote_or_raise)
-    assert 'auto_resolve_token' in sig.parameters
-    assert sig.parameters['auto_resolve_token'].default is True
+    assert "auto_resolve_token" in sig.parameters
+    assert sig.parameters["auto_resolve_token"].default is True
 
 
 @pytest.mark.asyncio
 async def test_ls_remote_disable_auto_resolve(monkeypatch):
     """ls_remote_or_raise can disable auto-resolution."""
     monkeypatch.setenv("GH_TOKEN", "ghp_test_token")
-    
+
     # Should work without auto-resolution
-    refs = await ls_remote_or_raise(
-        PUBLIC_REPO, 
-        timeout=30,
-        auto_resolve_token=False
-    )
+    refs = await ls_remote_or_raise(PUBLIC_REPO, timeout=30, auto_resolve_token=False)
     assert isinstance(refs, dict)
 
 
@@ -38,9 +34,9 @@ async def test_ls_remote_disable_auto_resolve(monkeypatch):
 async def test_clone_auto_resolve(monkeypatch):
     """clone auto-resolves token from environment."""
     import tempfile
-    
+
     monkeypatch.setenv("GH_TOKEN", "ghp_test_token")
-    
+
     with tempfile.TemporaryDirectory() as tmp:
         dest = Path(tmp) / "clone"
         result = await clone(PUBLIC_REPO, dest, depth=1, timeout=60)
@@ -52,18 +48,12 @@ async def test_clone_auto_resolve(monkeypatch):
 async def test_clone_disable_auto_resolve(monkeypatch):
     """clone can disable auto-resolution."""
     import tempfile
-    
+
     monkeypatch.setenv("GH_TOKEN", "ghp_test_token")
-    
+
     with tempfile.TemporaryDirectory() as tmp:
         dest = Path(tmp) / "clone"
-        result = await clone(
-            PUBLIC_REPO, 
-            dest, 
-            depth=1, 
-            timeout=60,
-            auto_resolve_token=False
-        )
+        result = await clone(PUBLIC_REPO, dest, depth=1, timeout=60, auto_resolve_token=False)
         assert isinstance(result.success, bool)
 
 
@@ -71,10 +61,10 @@ async def test_clone_disable_auto_resolve(monkeypatch):
 async def test_clone_with_explicit_token(monkeypatch):
     """clone uses explicit token over auto-resolution."""
     import tempfile
-    
+
     monkeypatch.setenv("GH_TOKEN", "ghp_env_token")
     explicit_token = "ghp_explicit_token"
-    
+
     with tempfile.TemporaryDirectory() as tmp:
         dest = Path(tmp) / "clone"
         result = await clone(

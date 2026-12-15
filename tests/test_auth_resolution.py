@@ -1,6 +1,5 @@
 """Tests for authentication token resolution."""
 
-import os
 import pytest
 from aiogit.auth.credentials import (
     resolve_github_token,
@@ -14,7 +13,7 @@ def test_resolve_token_from_env_gh_token(monkeypatch):
     """resolve_github_token finds GH_TOKEN environment variable."""
     monkeypatch.setenv("GH_TOKEN", "ghp_test_gh_token")
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
-    
+
     token = resolve_github_token()
     assert token == "ghp_test_gh_token"
 
@@ -23,7 +22,7 @@ def test_resolve_token_from_env_github_token(monkeypatch):
     """resolve_github_token finds GITHUB_TOKEN environment variable."""
     monkeypatch.delenv("GH_TOKEN", raising=False)
     monkeypatch.setenv("GITHUB_TOKEN", "ghp_test_github_token")
-    
+
     token = resolve_github_token()
     assert token == "ghp_test_github_token"
 
@@ -32,7 +31,7 @@ def test_resolve_token_prefers_gh_token(monkeypatch):
     """resolve_github_token prefers GH_TOKEN over GITHUB_TOKEN."""
     monkeypatch.setenv("GH_TOKEN", "ghp_first")
     monkeypatch.setenv("GITHUB_TOKEN", "ghp_second")
-    
+
     token = resolve_github_token()
     assert token == "ghp_first"
 
@@ -41,7 +40,7 @@ def test_resolve_token_no_env_vars(monkeypatch):
     """resolve_github_token returns None when no env vars set."""
     monkeypatch.delenv("GH_TOKEN", raising=False)
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
-    
+
     # This will try gh CLI and keyring, which may or may not be available
     # We just verify it doesn't crash
     token = resolve_github_token()
@@ -52,7 +51,7 @@ def test_resolve_token_no_env_vars(monkeypatch):
 def test_get_token_for_url_github_com(monkeypatch):
     """get_token_for_url extracts hostname and resolves token."""
     monkeypatch.setenv("GH_TOKEN", "ghp_test_token")
-    
+
     token = get_token_for_url("https://github.com/org/repo.git")
     assert token == "ghp_test_token"
 
@@ -60,7 +59,7 @@ def test_get_token_for_url_github_com(monkeypatch):
 def test_get_token_for_url_enterprise(monkeypatch):
     """get_token_for_url works with GitHub Enterprise URLs."""
     monkeypatch.setenv("GH_TOKEN", "ghp_enterprise_token")
-    
+
     token = get_token_for_url("https://git.company.com/org/repo.git")
     assert token == "ghp_enterprise_token"
 
@@ -75,12 +74,12 @@ def test_check_gh_available():
 def test_get_auth_info():
     """get_auth_info returns expected structure."""
     info = get_auth_info()
-    
+
     assert isinstance(info, dict)
     assert "env" in info
     assert "gh_cli" in info
     assert "keyring" in info
-    
+
     assert isinstance(info["env"], bool)
     assert isinstance(info["gh_cli"], bool)
     assert isinstance(info["keyring"], bool)
@@ -89,7 +88,7 @@ def test_get_auth_info():
 def test_get_auth_info_with_env_token(monkeypatch):
     """get_auth_info detects environment token."""
     monkeypatch.setenv("GH_TOKEN", "ghp_test")
-    
+
     info = get_auth_info()
     assert info["env"] is True
 

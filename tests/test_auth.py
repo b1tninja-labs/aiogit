@@ -7,7 +7,6 @@ API and injected into HTTP Authorization headers.
 import pytest
 from aiogit import (
     clone,
-    clone_or_raise,
     ls_remote,
     ls_remote_or_raise,
 )

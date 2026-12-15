@@ -4,7 +4,6 @@ These tests verify that the token parameter is properly passed through the
 API and injected into HTTP Authorization headers, without requiring network access.
 """
 
-import pytest
 from aiogit.core.transport.http import GitHTTPClient
 from aiogit.core.protocol.upload_pack import GitProtocolV2Client
 
@@ -53,20 +52,20 @@ def test_ops_ls_remote_or_raise_signature():
     """ls_remote_or_raise accepts a token parameter."""
     from aiogit import ls_remote_or_raise
     import inspect
-    
+
     sig = inspect.signature(ls_remote_or_raise)
-    assert 'token' in sig.parameters
-    assert sig.parameters['token'].default is None
+    assert "token" in sig.parameters
+    assert sig.parameters["token"].default is None
 
 
 def test_ops_clone_signature():
     """clone accepts a token parameter."""
     from aiogit import clone
     import inspect
-    
+
     sig = inspect.signature(clone)
-    assert 'token' in sig.parameters
-    assert sig.parameters['token'].default is None
+    assert "token" in sig.parameters
+    assert sig.parameters["token"].default is None
 
 
 # Integration tests with actual network access would go here, but they require:

@@ -23,7 +23,6 @@ from aiogit import (
     FetchError,
     NotARepositoryError,
     ObjectNotFoundError,
-    ProtocolError,
     RepositoryNotFound,
     ServerError,
     ServerSideError,
@@ -48,8 +47,7 @@ HELLO = "https://github.com/octocat/Hello-World.git"
 
 def test_everything_derives_from_aiogit_error():
     names = [
-        n for n in sys.modules["aiogit.errors"].__all__
-        if n not in ("translate", "AiogitError")
+        n for n in sys.modules["aiogit.errors"].__all__ if n not in ("translate", "AiogitError")
     ]
     import aiogit.errors as errors
 
@@ -96,8 +94,7 @@ def test_empty_message_still_produces_text():
 
 
 def test_status_and_url_appear_in_message():
-    exc = ServerError("unauthorized", url="https://example.invalid/r.git",
-                      status=401)
+    exc = ServerError("unauthorized", url="https://example.invalid/r.git", status=401)
     text = str(exc)
     assert "401" in text
     assert "example.invalid" in text
@@ -119,8 +116,7 @@ def test_translate_classifies_timeout():
 
 
 def test_translate_classifies_oserror_as_connection():
-    exc = translate(OSError("connection refused"),
-                    url="https://example.invalid/r.git")
+    exc = translate(OSError("connection refused"), url="https://example.invalid/r.git")
     assert isinstance(exc, ConnectionError_)
     assert isinstance(exc, TransportError)
 
@@ -171,8 +167,7 @@ async def test_ls_remote_or_raise_reports_unsupported_scheme():
 async def test_ls_remote_or_raise_reports_unresolvable_host():
     """A DNS failure must not look like a timeout."""
     with pytest.raises(ConnectionError_) as info:
-        await ls_remote_or_raise("https://no-such-host-abcxyz.tld/r.git",
-                                 timeout=10)
+        await ls_remote_or_raise("https://no-such-host-abcxyz.tld/r.git", timeout=10)
     assert info.value.kind == "connection"
 
 
@@ -189,8 +184,7 @@ async def test_ls_remote_or_raise_reports_missing_repository():
 
 @pytest.mark.asyncio
 async def test_clone_failure_carries_kind_and_cause(tmp_path):
-    result = await clone("https://no-such-host-abcxyz.tld/r.git",
-                         tmp_path / "c", timeout=10)
+    result = await clone("https://no-such-host-abcxyz.tld/r.git", tmp_path / "c", timeout=10)
 
     assert not result.success
     assert result.error, "error message must not be empty"
@@ -200,8 +194,7 @@ async def test_clone_failure_carries_kind_and_cause(tmp_path):
 
 @pytest.mark.asyncio
 async def test_raise_for_error_bridges_back(tmp_path):
-    result = await clone("https://no-such-host-abcxyz.tld/r.git",
-                         tmp_path / "c", timeout=10)
+    result = await clone("https://no-such-host-abcxyz.tld/r.git", tmp_path / "c", timeout=10)
 
     with pytest.raises(AiogitError):
         result.raise_for_error()
