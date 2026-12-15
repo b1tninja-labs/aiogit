@@ -37,8 +37,8 @@ printing or counter updates.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 from collections.abc import Callable
+from dataclasses import dataclass, field
 
 # Phases a clone passes through, in order. They are strings rather than an enum
 # so that a callback written against an older aiogit does not break when a phase
