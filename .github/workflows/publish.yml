@@ -114,7 +114,7 @@ jobs:
         path: dist/*.sigstore.json
         retention-days: 5
 
-    - name: Create GitHub Release
+    - name: Create or update GitHub Release
       env:
         GITHUB_TOKEN: ${{ github.token }}
       run: >
@@ -123,8 +123,11 @@ jobs:
         --draft=false
         --generate-notes
         --verify-tag
-      # Add the built artifacts to the release
-      # Note: gh release create will automatically pick up files in dist/
+        --repo '${{ github.repository }}'
+        ||
+        gh release edit
+        '${{ github.ref_name }}'
+        --repo '${{ github.repository }}'
 
     - name: Upload artifact signatures to GitHub Release
       env:
@@ -134,5 +137,6 @@ jobs:
       # sigstore-produced signatures and certificates.
       run: >
         gh release upload
-        '${{ github.ref_name }}' dist/**
+        '${{ github.ref_name }}' dist/*
         --repo '${{ github.repository }}'
+        --clobber
