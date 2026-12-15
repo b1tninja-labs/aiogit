@@ -35,9 +35,6 @@ from .core.repository.fetch import (
 )
 from .core.transport.http import GitHTTPClient
 from .progress import (
-    PHASE_CHECKOUT,
-    PHASE_DISCOVER,
-    PHASE_DONE,
     PHASE_FILL,
     ProgressCallback,
     ProgressTracker,
@@ -133,9 +130,9 @@ async def ls_remote(repo_url: str, timeout: int = 60) -> dict[str, str]:
 
 
 async def ls_remote_or_raise(
-    repo_url: str, 
-    timeout: int = 60, 
-    *, 
+    repo_url: str,
+    timeout: int = 60,
+    *,
     token: Optional[str] = None,
     auto_resolve_token: bool = True,
 ) -> dict[str, str]:
@@ -371,7 +368,9 @@ async def clone(
     tracker = ProgressTracker(on_progress, url=repo_url)
 
     try:
-        refs = await ls_remote_or_raise(repo_url, timeout, token=token, auto_resolve_token=auto_resolve_token)
+        refs = await ls_remote_or_raise(
+            repo_url, timeout, token=token, auto_resolve_token=auto_resolve_token
+        )
     except AiogitError as exc:
         return _failure(exc, url=repo_url)
 
@@ -380,9 +379,7 @@ async def clone(
     try:
         branch, head_oid = _pick_branch(refs)
         if not head_oid:
-            return _failure(
-                AiogitError("no HEAD ref in the advertisement"), url=repo_url
-            )
+            return _failure(AiogitError("no HEAD ref in the advertisement"), url=repo_url)
 
         git_dir = await _init_repo_layout(dest, repo_url)
 
@@ -413,7 +410,13 @@ async def clone(
         object_count = 0
         if checkout:
             object_count = await _fill_missing_and_checkout(
-                repo_url, git_dir, head_oid, dest, packs, timeout, filter_spec,
+                repo_url,
+                git_dir,
+                head_oid,
+                dest,
+                packs,
+                timeout,
+                filter_spec,
                 progress=tracker,
             )
         else:
@@ -472,7 +475,9 @@ async def clone_or_raise(
     """
     tracker = ProgressTracker(on_progress, url=repo_url)
 
-    refs = await ls_remote_or_raise(repo_url, timeout, token=token, auto_resolve_token=auto_resolve_token)
+    refs = await ls_remote_or_raise(
+        repo_url, timeout, token=token, auto_resolve_token=auto_resolve_token
+    )
     tracker.discovered(len(refs))
 
     branch, head_oid = _pick_branch(refs)
@@ -500,7 +505,13 @@ async def clone_or_raise(
     object_count = 0
     if checkout:
         object_count = await _fill_missing_and_checkout(
-            repo_url, git_dir, head_oid, dest, packs, timeout, filter_spec,
+            repo_url,
+            git_dir,
+            head_oid,
+            dest,
+            packs,
+            timeout,
+            filter_spec,
             progress=tracker,
         )
     else:
@@ -552,7 +563,11 @@ async def fetch(
             return _failure(NotARepositoryError("not a git repository"))
 
         return await fetch_or_raise(
-            repo_url, dest, timeout, depth, checkout, 
+            repo_url,
+            dest,
+            timeout,
+            depth,
+            checkout,
             on_progress=on_progress,
             token=token,
             auto_resolve_token=auto_resolve_token,
@@ -598,7 +613,9 @@ async def fetch_or_raise(
     if not git_dir.exists():
         raise NotARepositoryError("not a git repository")
 
-    refs = await ls_remote_or_raise(repo_url, timeout, token=token, auto_resolve_token=auto_resolve_token)
+    refs = await ls_remote_or_raise(
+        repo_url, timeout, token=token, auto_resolve_token=auto_resolve_token
+    )
     tracker.discovered(len(refs))
 
     head_oid = refs.get("HEAD")
@@ -664,9 +681,7 @@ async def blobless_clone(
     Useful for triage: history and structure are present, file bodies are
     not. The server must advertise the ``filter`` capability.
     """
-    return await clone(
-        repo_url, dest, timeout=timeout, filter_spec="blob:none", checkout=False
-    )
+    return await clone(repo_url, dest, timeout=timeout, filter_spec="blob:none", checkout=False)
 
 
 async def checkout(
@@ -725,9 +740,7 @@ async def parallel_ls_remote(
         async with semaphore:
             return url, await ls_remote(url, timeout)
 
-    results = await asyncio.gather(
-        *[_ls(url) for url in repos], return_exceptions=True
-    )
+    results = await asyncio.gather(*[_ls(url) for url in repos], return_exceptions=True)
 
     output: dict[str, dict[str, str]] = {}
     for result in results:
@@ -758,9 +771,7 @@ async def parallel_clone(
             result = await clone(repo, dest, timeout=timeout, depth=depth)
             return repo, result
 
-    results = await asyncio.gather(
-        *[_clone(repo) for repo in repos], return_exceptions=True
-    )
+    results = await asyncio.gather(*[_clone(repo) for repo in repos], return_exceptions=True)
 
     output: dict[str, NativeGitResult] = {}
     for result in results:

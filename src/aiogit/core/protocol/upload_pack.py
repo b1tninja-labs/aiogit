@@ -46,7 +46,6 @@ import aiohttp
 from ...errors import (
     EmptyPackError,
     FetchError,
-    ProtocolError,
     RepositoryNotFound,
     ServerError,
     ServerSideError,
@@ -86,17 +85,10 @@ def _status_error(status: int, url: str, detail: str = "") -> Exception:
     repository simply is not there.
     """
     if status in (401, 403, 404):
-        return RepositoryNotFound(
-            detail or "repository not available", url=url, status=status
-        )
+        return RepositoryNotFound(detail or "repository not available", url=url, status=status)
     if status >= 500:
-        return ServerError(
-            detail or "server error", url=url, status=status
-        )
+        return ServerError(detail or "server error", url=url, status=status)
     return ServerError(detail or f"HTTP {status}", url=url, status=status)
-
-
-
 
 
 @dataclass
@@ -446,8 +438,6 @@ class GitProtocolV2Client:
                         data.decode(errors="replace").strip(),
                     )
             elif channel == 3:
-                raise ServerSideError(
-                    data.decode(errors="replace"), url=self.repo_url
-                )
+                raise ServerSideError(data.decode(errors="replace"), url=self.repo_url)
 
         result.pack_data = bytes(pack)

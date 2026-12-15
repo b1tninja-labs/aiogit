@@ -20,18 +20,18 @@ from urllib.parse import urlparse
 def resolve_github_token(hostname: str = "github.com") -> Optional[str]:
     """
     Resolve a GitHub token using available sources.
-    
+
     Tries in order:
     1. Environment variables (GH_TOKEN, GITHUB_TOKEN)
     2. gh auth token command (if gh is installed)
     3. System keyring (if keyring library available)
-    
+
     Args:
         hostname: The GitHub hostname (github.com or GHES hostname)
-    
+
     Returns:
         Token string or None if not found
-    
+
     Examples:
         >>> token = resolve_github_token()
         >>> if token:
@@ -42,7 +42,7 @@ def resolve_github_token(hostname: str = "github.com") -> Optional[str]:
         token = os.environ.get(env_var)
         if token:
             return token
-    
+
     # 2. Try gh auth token (handles all gh logic including refresh)
     try:
         result = subprocess.run(
@@ -50,7 +50,7 @@ def resolve_github_token(hostname: str = "github.com") -> Optional[str]:
             capture_output=True,
             text=True,
             timeout=5,
-            env={**os.environ, "GH_HOST": hostname}
+            env={**os.environ, "GH_HOST": hostname},
         )
         if result.returncode == 0:
             token = result.stdout.strip()
@@ -58,10 +58,11 @@ def resolve_github_token(hostname: str = "github.com") -> Optional[str]:
                 return token
     except (subprocess.SubprocessError, FileNotFoundError, subprocess.TimeoutExpired):
         pass
-    
+
     # 3. Try keyring (optional dependency)
     try:
         import keyring
+
         service = f"git:https://{hostname}"
         token = keyring.get_password(service, hostname)
         if token:
@@ -69,20 +70,20 @@ def resolve_github_token(hostname: str = "github.com") -> Optional[str]:
     except (ImportError, Exception):
         # keyring not available or failed - that's okay
         pass
-    
+
     return None
 
 
 def get_token_for_url(repo_url: str) -> Optional[str]:
     """
     Extract hostname from repository URL and resolve token.
-    
+
     Args:
         repo_url: Repository URL (https://github.com/org/repo.git)
-    
+
     Returns:
         Token string or None if not found
-    
+
     Examples:
         >>> token = get_token_for_url("https://github.com/org/private.git")
     """
@@ -94,16 +95,12 @@ def get_token_for_url(repo_url: str) -> Optional[str]:
 def check_gh_available() -> bool:
     """
     Check if GitHub CLI is available and authenticated.
-    
+
     Returns:
         True if gh is installed and user is authenticated
     """
     try:
-        result = subprocess.run(
-            ["gh", "auth", "status"],
-            capture_output=True,
-            timeout=5
-        )
+        result = subprocess.run(["gh", "auth", "status"], capture_output=True, timeout=5)
         return result.returncode == 0
     except (subprocess.SubprocessError, FileNotFoundError, subprocess.TimeoutExpired):
         return False
@@ -112,13 +109,13 @@ def check_gh_available() -> bool:
 def get_auth_info() -> dict[str, any]:
     """
     Get information about available authentication sources.
-    
+
     Returns:
         Dictionary with availability of each auth source:
         - env: bool (GH_TOKEN or GITHUB_TOKEN set)
         - gh_cli: bool (gh installed and authenticated)
         - keyring: bool (keyring library available)
-    
+
     Examples:
         >>> info = get_auth_info()
         >>> if info['gh_cli']:
@@ -129,14 +126,15 @@ def get_auth_info() -> dict[str, any]:
         "gh_cli": check_gh_available(),
         "keyring": False,
     }
-    
+
     # Check if keyring is available
     try:
         import keyring  # noqa: F401
+
         info["keyring"] = True
     except ImportError:
         pass
-    
+
     return info
 
 

@@ -73,7 +73,7 @@ from .sources.keyring import KeyringSource
 @dataclass
 class CredentialConfig:
     """Configuration for credential resolution.
-    
+
     Attributes:
         sources: List of source names or CredentialSource instances to try,
                  in order of priority. Defaults to ["env", "gh_cli", "keyring"].
@@ -82,13 +82,11 @@ class CredentialConfig:
         cache_ttl: Token cache TTL in seconds (0 = no expiration).
         timeout: Timeout for subprocess calls (gh CLI).
     """
-    
+
     sources: Sequence[str | CredentialSource] = field(
         default_factory=lambda: ["env", "gh_cli", "keyring"]
     )
-    env_vars: Sequence[str] = field(
-        default_factory=lambda: ("GH_TOKEN", "GITHUB_TOKEN")
-    )
+    env_vars: Sequence[str] = field(default_factory=lambda: ("GH_TOKEN", "GITHUB_TOKEN"))
     cache_tokens: bool = True
     cache_ttl: int = 0  # 0 = no expiration
     timeout: int = 5
@@ -101,16 +99,16 @@ class CredentialConfig:
 
 class CredentialManager:
     """Manages credential resolution from multiple sources.
-    
+
     The manager tries each configured source in order until one returns a token.
     Optionally caches resolved tokens for the session.
-    
+
     Examples:
         >>> manager = CredentialManager()
         >>> token = manager.get_token()
         >>> if token:
         ...     print(f"Found token from {manager.last_source}")
-        
+
         >>> # Custom configuration
         >>> config = CredentialConfig(
         ...     sources=["env", "gh_cli"],
@@ -118,13 +116,13 @@ class CredentialManager:
         ... )
         >>> manager = CredentialManager(config)
     """
-    
+
     def __init__(self, config: Optional[CredentialConfig] = None):
         self.config = config or CredentialConfig()
         self._sources = self._initialize_sources()
         self._token_cache: dict[str, str] = {}
         self.last_source: Optional[str] = None
-    
+
     def _initialize_sources(self) -> list[CredentialSource]:
         """Initialize credential sources from configuration."""
         sources = []
@@ -138,7 +136,7 @@ class CredentialManager:
             else:
                 raise ValueError(f"Invalid source specification: {source_spec}")
         return sources
-    
+
     def _create_source_from_name(self, name: str) -> Optional[CredentialSource]:
         """Create a credential source from a name."""
         if name == "env":
@@ -150,16 +148,16 @@ class CredentialManager:
         else:
             # Unknown source name
             return None
-    
+
     def get_token(self, hostname: str = "github.com") -> Optional[str]:
         """
         Resolve a token for the given hostname.
-        
+
         Tries each configured source in order until one returns a token.
-        
+
         Args:
             hostname: The GitHub hostname (github.com or GHES hostname)
-        
+
         Returns:
             Token string if found, None otherwise
         """
@@ -167,73 +165,66 @@ class CredentialManager:
         if self.config.cache_tokens and hostname in self._token_cache:
             self.last_source = "cache"
             return self._token_cache[hostname]
-        
+
         # Try each source
         for source in self._sources:
             if not source.is_available():
                 continue
-            
+
             try:
                 token = source.get_token(hostname)
                 if token:
                     self.last_source = source.name
-                    
+
                     # Cache the token
                     if self.config.cache_tokens:
                         self._token_cache[hostname] = token
-                    
+
                     return token
             except Exception:
                 # Source failed, try next one
                 continue
-        
+
         self.last_source = None
         return None
-    
+
     def get_token_for_url(self, repo_url: str) -> Optional[str]:
         """
         Resolve a token for a repository URL.
-        
+
         Extracts the hostname from the URL and resolves a token for it.
-        
+
         Args:
             repo_url: Repository URL (https://github.com/org/repo.git)
-        
+
         Returns:
             Token string if found, None otherwise
         """
         parsed = urlparse(repo_url)
         hostname = parsed.netloc or "github.com"
         return self.get_token(hostname)
-    
+
     def clear_cache(self) -> None:
         """Clear the token cache."""
         self._token_cache.clear()
-    
+
     def get_available_sources(self) -> list[str]:
         """
         Get list of available sources.
-        
+
         Returns:
             List of source names that are currently available
         """
-        return [
-            source.name 
-            for source in self._sources 
-            if source.is_available()
-        ]
-    
+        return [source.name for source in self._sources if source.is_available()]
+
     def get_source_info(self) -> dict[str, bool]:
         """
         Get information about all configured sources.
-        
+
         Returns:
             Dictionary mapping source name to availability status
         """
-        return {
-            source.name: source.is_available()
-            for source in self._sources
-        }
+        return {source.name: source.is_available() for source in self._sources}
 
 
 # ============================================================================
@@ -256,7 +247,7 @@ def get_default_manager() -> CredentialManager:
 def resolve_token(hostname: str = "github.com") -> Optional[str]:
     """
     Resolve a token using the default manager.
-    
+
     This is a convenience function that uses the default CredentialManager.
     """
     return get_default_manager().get_token(hostname)
@@ -265,7 +256,7 @@ def resolve_token(hostname: str = "github.com") -> Optional[str]:
 def resolve_token_for_url(repo_url: str) -> Optional[str]:
     """
     Resolve a token for a repository URL using the default manager.
-    
+
     This is a convenience function that uses the default CredentialManager.
     """
     return get_default_manager().get_token_for_url(repo_url)
@@ -279,14 +270,14 @@ def resolve_token_for_url(repo_url: str) -> Optional[str]:
 def resolve_github_token(hostname: str = "github.com") -> Optional[str]:
     """
     Resolve a GitHub token using available sources.
-    
+
     .. deprecated::
         Use :func:`resolve_token` instead, or create a CredentialManager
         for more control.
-    
+
     Args:
         hostname: The GitHub hostname (github.com or GHES hostname)
-    
+
     Returns:
         Token string or None if not found
     """
@@ -296,14 +287,14 @@ def resolve_github_token(hostname: str = "github.com") -> Optional[str]:
 def get_token_for_url(repo_url: str) -> Optional[str]:
     """
     Extract hostname from repository URL and resolve token.
-    
+
     .. deprecated::
         Use :func:`resolve_token_for_url` instead, or create a CredentialManager
         for more control.
-    
+
     Args:
         repo_url: Repository URL (https://github.com/org/repo.git)
-    
+
     Returns:
         Token string or None if not found
     """
@@ -313,10 +304,10 @@ def get_token_for_url(repo_url: str) -> Optional[str]:
 def check_gh_available() -> bool:
     """
     Check if GitHub CLI is available and authenticated.
-    
+
     .. deprecated::
         Use CredentialManager().get_available_sources() instead.
-    
+
     Returns:
         True if gh is installed and user is authenticated
     """
@@ -327,10 +318,10 @@ def check_gh_available() -> bool:
 def get_auth_info() -> dict[str, any]:
     """
     Get information about available authentication sources.
-    
+
     .. deprecated::
         Use CredentialManager().get_source_info() instead.
-    
+
     Returns:
         Dictionary with availability of each auth source
     """

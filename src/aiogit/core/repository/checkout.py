@@ -115,7 +115,7 @@ class ObjectExtractor:
         nul = raw.find(b"\0", 0, 64)
         if nul == -1:
             return raw
-        return raw[nul + 1:]
+        return raw[nul + 1 :]
 
     def _pack_sets(self) -> list[ObjectSet]:
         """Resolved object tables, one per pack, cached after first use.
@@ -223,7 +223,7 @@ class ObjectExtractor:
             header = data[pos:null].decode("utf-8", errors="replace")
             pos = null + 1
 
-            oid_bytes = data[pos:pos + 20]
+            oid_bytes = data[pos : pos + 20]
             pos += 20
             if len(oid_bytes) != 20:
                 break
@@ -285,10 +285,7 @@ class ObjectExtractor:
         # A gitlink (mode 160000) is indexed like any other entry -- it records
         # the commit of another repository, and git reports the path as deleted
         # if the entry is missing even though the directory exists on disk.
-        indexable = [
-            e for e in entries
-            if e.is_blob or e.is_symlink or e.is_submodule
-        ]
+        indexable = [e for e in entries if e.is_blob or e.is_symlink or e.is_submodule]
 
         if indexable:
             write_index(self.git_dir, indexable)
@@ -349,17 +346,14 @@ class ObjectExtractor:
             out.append(_with_path(entry, rel))
 
     # Back-compat alias for callers expecting the old dict-shaped helper.
-    async def extract_tree_dict(
-        self, tree_oid: str
-    ) -> dict[str, tuple[str, str]]:
+    async def extract_tree_dict(self, tree_oid: str) -> dict[str, tuple[str, str]]:
         """Return a tree as a name -> (mode, oid) mapping.
 
         The mode is formatted the way a tree object spells it, for callers
         that expect the historical string form.
         """
         return {
-            e.name: (format(e.mode, "o").zfill(6), e.oid)
-            for e in await self.extract_tree(tree_oid)
+            e.name: (format(e.mode, "o").zfill(6), e.oid) for e in await self.extract_tree(tree_oid)
         }
 
 
@@ -510,6 +504,7 @@ def _sort_entries(entries: Iterable[TreeEntry]) -> list[TreeEntry]:
     separators of their own; nested files arrive already flattened to their
     full relative path by the checkout walker.
     """
+
     def key(entry: TreeEntry) -> bytes:
         return entry.name.encode("utf-8", errors="surrogateescape")
 

@@ -18,6 +18,7 @@ from ...errors import CorruptDataError
 @dataclass
 class PackObject:
     """A single object in a pack file."""
+
     oid: str  # Object ID (SHA-1 hash)
     type: int  # Object type (1=commit, 2=tree, 3=blob, 4=tag, 6=ofs-delta, 7=ref-delta)
     size: int  # Uncompressed size
@@ -36,11 +37,11 @@ class PackIndex:
     def _parse(self):
         """Parse the pack index file."""
         # Check magic number: \377tOc
-        if self._data[:4] != b'\377tOc':
+        if self._data[:4] != b"\377tOc":
             raise CorruptDataError("not a valid pack index file")
 
         # Version (should be 2)
-        version = struct.unpack('>I', self._data[4:8])[0]
+        version = struct.unpack(">I", self._data[4:8])[0]
         if version != 2:
             raise CorruptDataError(f"unsupported pack index version: {version}")
 
@@ -48,7 +49,7 @@ class PackIndex:
         self.fanout = []
         for i in range(256):
             offset = 8 + i * 4
-            count = struct.unpack('>I', self._data[offset:offset+4])[0]
+            count = struct.unpack(">I", self._data[offset : offset + 4])[0]
             self.fanout.append(count)
 
         self.num_objects = self.fanout[255]
@@ -58,7 +59,7 @@ class PackIndex:
         names_offset = 8 + 256 * 4
         for i in range(self.num_objects):
             offset = names_offset + i * 20
-            oid_bytes = self._data[offset:offset+20]
+            oid_bytes = self._data[offset : offset + 20]
             self.oids.append(oid_bytes.hex())
 
         # CRC32 table
@@ -66,7 +67,7 @@ class PackIndex:
         crc_offset = names_offset + self.num_objects * 20
         for i in range(self.num_objects):
             offset = crc_offset + i * 4
-            crc = struct.unpack('>I', self._data[offset:offset+4])[0]
+            crc = struct.unpack(">I", self._data[offset : offset + 4])[0]
             self.crc32s.append(crc)
 
         # Offset table (4-byte offsets)
@@ -75,7 +76,7 @@ class PackIndex:
 
         for i in range(self.num_objects):
             offset = offset_offset + i * 4
-            offset_val = struct.unpack('>I', self._data[offset:offset+4])[0]
+            offset_val = struct.unpack(">I", self._data[offset : offset + 4])[0]
 
             # Check if this is a large offset (MSB set)
             if offset_val & 0x80000000:
@@ -86,15 +87,16 @@ class PackIndex:
 
         # Large offset table (8-byte offsets)
         self.large_offsets = []
-        if self.num_objects > 0 and (self.offsets and max(self.offsets) & 0x80000000 or
-                                      self.offsets[-1] & 0x80000000):
+        if self.num_objects > 0 and (
+            self.offsets and max(self.offsets) & 0x80000000 or self.offsets[-1] & 0x80000000
+        ):
             large_offset_start = offset_offset + self.num_objects * 4
             # Read until we run out or hit the trailer
             for i in range((self.num_objects - len(self.offsets))):
                 offset = large_offset_start + i * 8
                 if offset + 8 > len(self._data) - 40:  # Leave room for trailer
                     break
-                large_offset = struct.unpack('>Q', self._data[offset:offset+8])[0]
+                large_offset = struct.unpack(">Q", self._data[offset : offset + 8])[0]
                 self.large_offsets.append(large_offset)
 
     def get_oid(self, index: int) -> str:
@@ -130,7 +132,7 @@ class PackFile:
 
     def __init__(self, pack_path: Path, idx_path: Optional[Path] = None):
         self.pack_path = pack_path
-        self.idx_path = idx_path or pack_path.with_suffix('.idx')
+        self.idx_path = idx_path or pack_path.with_suffix(".idx")
         self._data = pack_path.read_bytes()
 
         # Parse header
@@ -141,11 +143,11 @@ class PackFile:
 
     def _parse_header(self):
         """Parse pack file header."""
-        if self._data[:4] != b'PACK':
+        if self._data[:4] != b"PACK":
             raise CorruptDataError("not a valid pack file")
 
-        self.version = struct.unpack('>I', self._data[4:8])[0]
-        self.num_objects = struct.unpack('>I', self._data[8:12])[0]
+        self.version = struct.unpack(">I", self._data[4:8])[0]
+        self.num_objects = struct.unpack(">I", self._data[8:12])[0]
 
     def _read_size(self, data: bytes, offset: int) -> tuple[int, int]:
         """Read variable-length size encoding.
@@ -211,10 +213,10 @@ class PackFile:
 
         # Compute OID
         type_names = {
-            self.OBJ_COMMIT: b'commit',
-            self.OBJ_TREE: b'tree',
-            self.OBJ_BLOB: b'blob',
-            self.OBJ_TAG: b'tag',
+            self.OBJ_COMMIT: b"commit",
+            self.OBJ_TREE: b"tree",
+            self.OBJ_BLOB: b"blob",
+            self.OBJ_TAG: b"tag",
         }
 
         if obj_type in type_names:

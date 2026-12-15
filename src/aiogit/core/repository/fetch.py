@@ -90,9 +90,7 @@ class ObjectSet:
 
         # Walk each pack once and keep the entries, so repeated passes do not
         # re-decompress the whole pack each time.
-        all_entries: list[list[_PackEntry]] = [
-            _walk_pack_entries(pack) for pack in packs
-        ]
+        all_entries: list[list[_PackEntry]] = [_walk_pack_entries(pack) for pack in packs]
 
         # Seed with complete objects: entries that are not deltas.
         for pi, entries in enumerate(all_entries):
@@ -135,8 +133,7 @@ class ObjectSet:
         # An OID names exactly one object, so whichever reconstruction produced
         # it is authoritative. setdefault keeps the first, which is fine because
         # resolution now happens in dependency order.
-        self.objects.setdefault(_hash_object(_git_type(obj_type), body),
-                                (obj_type, body))
+        self.objects.setdefault(_hash_object(_git_type(obj_type), body), (obj_type, body))
 
     def base_for(self, pi: int, entry: _PackEntry) -> Optional[tuple[int, bytes]]:
         """Look up the base object an entry deltas against."""
@@ -150,9 +147,7 @@ class ObjectSet:
     def blocked(self, pi: int, pack: bytes) -> list[_PackEntry]:
         """Entries whose base could not be reconstructed."""
         return [
-            entry
-            for entry in _walk_pack_entries(pack)
-            if (pi, entry.offset) not in self.resolved
+            entry for entry in _walk_pack_entries(pack) if (pi, entry.offset) not in self.resolved
         ]
 
 
@@ -194,7 +189,7 @@ def build_pack_index(
 
         # Git's per-entry CRC covers the entry header through the end of its
         # compressed data -- exactly pack[offset:end].
-        crc = zlib.crc32(pack_data[entry.offset:entry.end]) & 0xFFFFFFFF
+        crc = zlib.crc32(pack_data[entry.offset : entry.end]) & 0xFFFFFFFF
         indexed.append((oid, crc, entry.offset))
 
     if not indexed:
@@ -234,9 +229,6 @@ def _git_type(obj_type: int) -> bytes:
 def _hash_object(kind: bytes, body: bytes) -> bytes:
     header = kind + b" " + str(len(body)).encode() + b"\x00"
     return _sha1(header + body)
-
-
-
 
 
 def _walk_pack_entries(
@@ -285,7 +277,7 @@ def _walk_pack_entries(
             neg, pos = _read_ofs_delta_offset(pack_data, pos)
             base_offset = start - neg
         elif obj_type == OBJ_REF_DELTA:
-            base_oid = pack_data[pos:pos + 20]
+            base_oid = pack_data[pos : pos + 20]
             pos += 20
 
         body, pos = _read_deflated(pack_data, pos)
@@ -377,10 +369,10 @@ def _apply_delta(base: bytes, delta: bytes) -> bytes:
                     pos += 1
             if size == 0:
                 size = 0x10000
-            out.extend(base[offset:offset + size])
+            out.extend(base[offset : offset + size])
         elif cmd:
             # Insert literal.
-            out.extend(delta[pos:pos + cmd])
+            out.extend(delta[pos : pos + cmd])
             pos += cmd
         # cmd == 0 is reserved.
 
@@ -403,7 +395,7 @@ def _encode_idx(indexed: list[tuple[bytes, int, int]], pack_data: bytes) -> byte
     """Encode a v2 pack index from sorted ``(oid, crc, offset)`` rows."""
     idx = bytearray()
 
-    idx.extend(b"\377tOc")           # magic
+    idx.extend(b"\377tOc")  # magic
     idx.extend(struct.pack(">I", 2))  # version
 
     # Fan-out table: cumulative count per leading byte.
@@ -498,9 +490,7 @@ class NativePackStore:
             idx_data = build_pack_index(pack, object_set=object_set, pack_index=pi)
             idx_path = self.pack_dir / f"pack-{digest}.idx"
             idx_path.write_bytes(idx_data)
-            results.append(
-                (self.pack_dir / f"pack-{digest}.pack", idx_path)
-            )
+            results.append((self.pack_dir / f"pack-{digest}.pack", idx_path))
 
         return results[0]
 
@@ -690,7 +680,7 @@ async def fetch_missing_blobs(
     seen: set[bytes] = set()
 
     for start in range(0, len(missing), batch):
-        chunk = missing[start:start + batch]
+        chunk = missing[start : start + batch]
         try:
             result = await client.fetch(
                 want_oids=chunk,
@@ -781,8 +771,7 @@ async def fetch_pack_set(
         if progress is not None:
             progress.emit(
                 PHASE_FETCH,
-                f"resolving {len(pending)} missing delta bases "
-                f"(pack {len(packs)})",
+                f"resolving {len(pending)} missing delta bases (pack {len(packs)})",
                 rounds=round_no,
             )
 
@@ -794,12 +783,10 @@ async def fetch_pack_set(
         # Wants are batched, because a large want list makes the server cover
         # only part of it -- verified against GitHub, where a bulk request
         # delivered 43 of 91 objects but a single-object request delivered it.
-        owned = sorted(
-            oid.hex() for oid, (_t, _b) in ObjectSet.from_packs(packs).objects.items()
-        )
+        owned = sorted(oid.hex() for oid, (_t, _b) in ObjectSet.from_packs(packs).objects.items())
 
         for start in range(0, len(pending), _FOLLOW_UP_BATCH):
-            batch = pending[start:start + _FOLLOW_UP_BATCH]
+            batch = pending[start : start + _FOLLOW_UP_BATCH]
             asked.update(batch)
 
             follow_up = await client.fetch(

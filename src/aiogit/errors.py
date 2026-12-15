@@ -284,17 +284,11 @@ def translate(exc: BaseException, *, url: Optional[str] = None) -> AiogitError:
         import aiohttp
 
         if isinstance(exc, aiohttp.ClientConnectorDNSError):
-            return ConnectionError_(
-                "could not resolve host", url=url, cause=exc
-            )
+            return ConnectionError_("could not resolve host", url=url, cause=exc)
         if isinstance(exc, aiohttp.ClientConnectorSSLError):
-            return ConnectionError_(
-                "TLS handshake failed", url=url, cause=exc
-            )
+            return ConnectionError_("TLS handshake failed", url=url, cause=exc)
         if isinstance(exc, aiohttp.ClientConnectionError):
-            return ConnectionError_(
-                _safe_str(exc) or "connection failed", url=url, cause=exc
-            )
+            return ConnectionError_(_safe_str(exc) or "connection failed", url=url, cause=exc)
         if isinstance(exc, aiohttp.ClientResponseError):
             return ServerError(
                 _safe_str(exc) or "server returned an error",
@@ -307,13 +301,9 @@ def translate(exc: BaseException, *, url: Optional[str] = None) -> AiogitError:
 
     if isinstance(exc, OSError):
         # Carries whatever the OS said rather than a guess.
-        return ConnectionError_(
-            _safe_str(exc) or "connection failed", url=url, cause=exc
-        )
+        return ConnectionError_(_safe_str(exc) or "connection failed", url=url, cause=exc)
 
-    return TransportError(
-        _safe_str(exc) or "transport failure", url=url, cause=exc
-    )
+    return TransportError(_safe_str(exc) or "transport failure", url=url, cause=exc)
 
 
 __all__ = [

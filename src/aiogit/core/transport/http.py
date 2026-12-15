@@ -5,6 +5,7 @@ Implements the HTTP-based git smart protocol (for https:// and http:// URLs).
 
 from __future__ import annotations
 
+from typing import Optional
 from urllib.parse import urlparse
 
 import aiohttp
@@ -28,9 +29,7 @@ def _status_error(status: int, url: str, detail: str = "") -> Exception:
     repository simply is not there.
     """
     if status in (401, 403, 404):
-        return RepositoryNotFound(
-            detail or "repository not available", url=url, status=status
-        )
+        return RepositoryNotFound(detail or "repository not available", url=url, status=status)
     return ServerError(detail or f"HTTP {status}", url=url, status=status)
 
 
@@ -92,9 +91,7 @@ class GitHTTPClient:
                     # First line is a comment: # service=git-upload-pack
                     first_pkt = await reader.read_pkt_line()
                     if first_pkt and not first_pkt.startswith(b"#"):
-                        raise ProtocolError(
-                            f"unexpected first packet: {first_pkt!r}", url=url
-                        )
+                        raise ProtocolError(f"unexpected first packet: {first_pkt!r}", url=url)
 
                     # Flush packet
                     await reader.read_pkt_line()

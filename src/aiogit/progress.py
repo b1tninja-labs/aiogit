@@ -43,11 +43,11 @@ from typing import Callable, Optional
 # Phases a clone passes through, in order. They are strings rather than an enum
 # so that a callback written against an older aiogit does not break when a phase
 # is added, and so that a CLI can print them without importing anything.
-PHASE_DISCOVER = "discover"        # reading the ref advertisement
-PHASE_FETCH = "fetch"             # one upload-pack request
-PHASE_FILL = "fill"               # fetching blobs the pack omitted
-PHASE_CHECKOUT = "checkout"       # writing the working tree
-PHASE_DONE = "done"               # finished
+PHASE_DISCOVER = "discover"  # reading the ref advertisement
+PHASE_FETCH = "fetch"  # one upload-pack request
+PHASE_FILL = "fill"  # fetching blobs the pack omitted
+PHASE_CHECKOUT = "checkout"  # writing the working tree
+PHASE_DONE = "done"  # finished
 
 
 @dataclass
@@ -119,22 +119,18 @@ class ProgressTracker:
         self.emit(PHASE_DISCOVER, f"found {ref_count} refs", refs=ref_count)
 
     def fetch_started(self, want_count: int) -> None:
-        self.emit(PHASE_FETCH, f"requesting {want_count} objects",
-                   rounds=1)
+        self.emit(PHASE_FETCH, f"requesting {want_count} objects", rounds=1)
 
     def fetch_received(self, size: int) -> None:
         self.add_bytes(size)
-        self.emit(PHASE_FETCH, f"received {size:,} bytes",
-                  pack_bytes=size)
+        self.emit(PHASE_FETCH, f"received {size:,} bytes", pack_bytes=size)
 
     def fill_started(self, missing: int) -> None:
-        self.emit(PHASE_FILL, f"fetching {missing} missing objects",
-                  missing=missing)
+        self.emit(PHASE_FILL, f"fetching {missing} missing objects", missing=missing)
 
     def fill_received(self, size: int) -> None:
         self.add_bytes(size)
-        self.emit(PHASE_FILL, f"received {size:,} bytes",
-                  pack_bytes=size)
+        self.emit(PHASE_FILL, f"received {size:,} bytes", pack_bytes=size)
 
     def pack_received(self, size: int, phase: str = PHASE_FETCH) -> None:
         """Record received pack bytes and emit an event for ``phase``.
@@ -151,5 +147,4 @@ class ProgressTracker:
         self.emit(PHASE_CHECKOUT, "writing working tree")
 
     def done(self, object_count: int) -> None:
-        self.emit(PHASE_DONE, f"{object_count} objects available",
-                  objects=object_count)
+        self.emit(PHASE_DONE, f"{object_count} objects available", objects=object_count)

@@ -36,10 +36,10 @@ MAX_pkt_PAYLOAD = MAX_pkt_LINE - 4  # 65516 payload bytes
 class PktLineResult(Enum):
     """Why a pkt-line read stopped producing payload."""
 
-    DATA = "data"          # a normal packet; ``last_payload`` holds the body
-    DELIMITER = "delim"    # 0001 delimiter; no payload
-    FLUSH = "flush"        # 0000 flush; section boundary
-    EOF = "eof"            # stream exhausted
+    DATA = "data"  # a normal packet; ``last_payload`` holds the body
+    DELIMITER = "delim"  # 0001 delimiter; no payload
+    FLUSH = "flush"  # 0000 flush; section boundary
+    EOF = "eof"  # stream exhausted
 
 
 class PktLineReader:
