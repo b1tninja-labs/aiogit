@@ -144,15 +144,16 @@ class GitHTTPClient:
                 break
 
             # Split on NUL to separate ref name from capabilities.
+            ref_part: bytes
             if b"\0" in pkt:
                 ref_part = pkt.split(b"\0", 1)[0]
             else:
                 ref_part = pkt
 
             if b" " in ref_part:
-                sha, ref = ref_part.split(b" ", 1)
-                sha = sha.decode()
-                ref = ref.decode().strip()
+                sha_bytes, ref_bytes = ref_part.split(b" ", 1)
+                sha = sha_bytes.decode()
+                ref = ref_bytes.decode().strip()
 
                 # Skip capability[] entries, which are not refs.
                 if not ref.startswith("capability[]="):

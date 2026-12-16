@@ -482,12 +482,12 @@ def write_index(git_dir: Path, entries: Iterable[TreeEntry]) -> Path:
     # (The "expanded" timestamp is a v3 addition; adding it here shifts every
     # entry by four bytes and git rejects the index.)
     header = b"DIRC" + struct.pack(">II", 2, len(ordered))
-    body = header + bytes(body)
+    index = bytes(header + body)
 
-    checksum = hashlib.sha1(bytes(body)).digest()
+    checksum = hashlib.sha1(index).digest()
 
     path = git_dir / "index"
-    path.write_bytes(bytes(body) + checksum)
+    path.write_bytes(index + checksum)
     return path
 
 

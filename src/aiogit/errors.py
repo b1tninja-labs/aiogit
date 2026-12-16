@@ -49,6 +49,7 @@ class AiogitError(Exception):
         *,
         url: str | None = None,
         status: int | None = None,
+        cause: BaseException | None = None,
     ) -> None:
         # Keep the message non-empty even when the underlying exception had
         # none. asyncio.TimeoutError str()s to the empty string, which is how a
@@ -57,6 +58,9 @@ class AiogitError(Exception):
         self.message = message or self.kind
         self.url = url
         self.status = status
+        # The original exception, for callers who want the traceback without
+        # importing aiohttp or asyncio themselves.
+        self.cause = cause
 
     def __str__(self) -> str:
         parts = [self.message]
@@ -98,22 +102,12 @@ class UnsupportedSchemeError(ConfigurationError):
 class TransportError(AiogitError):
     """The network failed, or the server was unreachable.
 
-    Carries ``cause`` so the original ``OSError`` or ``aiohttp`` exception is
-    still available for a traceback, without forcing callers to import aiohttp.
+    Carries ``cause`` (inherited from :class:`AiogitError`) so the original
+    ``OSError`` or ``aiohttp`` exception is still available for a traceback,
+    without forcing callers to import aiohttp.
     """
 
     kind = "transport"
-
-    def __init__(
-        self,
-        message: str = "",
-        *,
-        url: str | None = None,
-        status: int | None = None,
-        cause: BaseException | None = None,
-    ) -> None:
-        super().__init__(message, url=url, status=status)
-        self.cause = cause
 
 
 class ConnectionError_(TransportError):

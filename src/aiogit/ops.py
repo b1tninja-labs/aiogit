@@ -743,7 +743,7 @@ async def parallel_ls_remote(
 
     output: dict[str, dict[str, str]] = {}
     for result in results:
-        if isinstance(result, Exception):
+        if isinstance(result, BaseException):
             continue
         url, refs = result
         output[url] = refs
@@ -773,7 +773,7 @@ async def parallel_clone(
 
     output: dict[str, NativeGitResult] = {}
     for result in results:
-        if isinstance(result, Exception):
+        if isinstance(result, BaseException):
             continue
         repo, op = result
         output[repo] = op

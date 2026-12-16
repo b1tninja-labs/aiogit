@@ -54,6 +54,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from typing import Any
 from urllib.parse import urlparse
 
 # Import CredentialSource from base to break circular imports
@@ -314,7 +315,7 @@ def check_gh_available() -> bool:
     return "GitHub CLI" in manager.get_available_sources()
 
 
-def get_auth_info() -> dict[str, any]:
+def get_auth_info() -> dict[str, Any]:
     """
     Get information about available authentication sources.
 

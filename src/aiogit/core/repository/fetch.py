@@ -137,7 +137,10 @@ class ObjectSet:
     def base_for(self, pi: int, entry: _PackEntry) -> tuple[int, bytes] | None:
         """Look up the base object an entry deltas against."""
         if entry.obj_type == OBJ_OFS_DELTA:
-            # OFS_DELTA is always relative within its own pack.
+            # OFS_DELTA is always relative within its own pack, so
+            # base_offset is set; the guard keeps the lookup honest.
+            if entry.base_offset is None:
+                return None
             return self.resolved.get((pi, entry.base_offset))
         if entry.base_oid is None:
             return None
@@ -230,17 +233,14 @@ def _hash_object(kind: bytes, body: bytes) -> bytes:
     return _sha1(header + body)
 
 
-def _walk_pack_entries(
-    pack_data: bytes,
-) -> list[tuple[int, int, bytes, int | None, int]]:
+def _walk_pack_entries(pack_data: bytes) -> list[_PackEntry]:
     """Walk pack entries.
 
-    Returns a list of ``(offset, obj_type, data, base_offset, end)`` where
-    ``end`` is the exclusive end of this entry's compressed data. Git's pack
-    CRC covers exactly ``pack[offset:end]``, so recording the bound while we
-    walk is what makes a correct index possible -- guessing it from the next
-    entry is not equivalent, because deltas and large varints shift the
-    boundary.
+    Returns a list of :class:`_PackEntry` where ``end`` is the exclusive end
+    of each entry's compressed data. Git's pack CRC covers exactly
+    ``pack[offset:end]``, so recording the bound while we walk is what makes a
+    correct index possible -- guessing it from the next entry is not
+    equivalent, because deltas and large varints shift the boundary.
     """
     if pack_data[:4] != b"PACK":
         raise CorruptDataError("not a pack file")
@@ -249,7 +249,7 @@ def _walk_pack_entries(
     if version not in (2, 3):
         raise CorruptDataError(f"unsupported pack version {version}")
 
-    entries: list[tuple[int, int, bytes, int | None, int]] = []
+    entries: list[_PackEntry] = []
     pos = 12
 
     for _ in range(num_objects):
@@ -559,7 +559,9 @@ def missing_delta_bases(pack_data: bytes) -> list[bytes]:
     return [
         entry.base_oid
         for entry in entries
-        if entry.obj_type == OBJ_REF_DELTA and entry.base_oid not in present
+        if entry.obj_type == OBJ_REF_DELTA
+        and entry.base_oid is not None
+        and entry.base_oid not in present
     ]
 
 

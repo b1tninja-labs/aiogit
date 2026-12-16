@@ -35,7 +35,6 @@ jobs:
     - name: Type check with mypy
       run: |
         mypy src/aiogit --ignore-missing-imports
-      continue-on-error: true  # Don't fail on type errors yet
 
     - name: Test with pytest
       run: |
@@ -103,4 +102,3 @@ jobs:
     - name: Type check with mypy
       run: |
         mypy src/aiogit --ignore-missing-imports
-      continue-on-error: true

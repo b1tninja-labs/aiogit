@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+from typing import Any
 from urllib.parse import urlparse
 
 
@@ -105,7 +106,7 @@ def check_gh_available() -> bool:
         return False
 
 
-def get_auth_info() -> dict[str, any]:
+def get_auth_info() -> dict[str, Any]:
     """
     Get information about available authentication sources.
 

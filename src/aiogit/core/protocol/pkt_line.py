@@ -91,7 +91,7 @@ class PktLineReader:
 
         if length == 4:
             # An empty payload packet; nothing more to read.
-            return b""
+            return PktLineResult.DATA
 
         self.last_payload = await self.reader.readexactly(length - 4)
         return PktLineResult.DATA
