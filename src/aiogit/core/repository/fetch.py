@@ -311,12 +311,23 @@ def _read_ofs_delta_offset(data: bytes, pos: int) -> tuple[int, int]:
     return value, pos
 
 
+# How much of the pack to feed the decompressor at once. Feeding the whole
+# remainder per entry made walking a pack O(n^2): every entry copied and
+# scanned all the bytes after it. Chunked feeding makes the walk linear.
+_DEFLATE_CHUNK = 1 << 16
+
+
 def _read_deflated(data: bytes, pos: int) -> tuple[bytes, int]:
     """Inflate one entry's payload, returning it and the new position.
 
     Pack entries are zlib-wrapped DEFLATE, not raw DEFLATE: a git-written pack
     starts an entry's payload with ``78 9c``, a zlib header. So the decompressor
     keeps the default ``wbits=15``.
+
+    The pack is fed in chunks rather than to the end: ``decompress(data[pos:])``
+    copies and scans the entire rest of the pack for every entry, which is
+    quadratic in the number of entries. Feeding chunks keeps the walk linear,
+    at the cost of a loop here.
 
     ``unused_data`` is what tells us where this entry's compressed bytes stop.
     It is only populated after the stream is complete, so the caller must not
@@ -325,9 +336,20 @@ def _read_deflated(data: bytes, pos: int) -> tuple[bytes, int]:
     that boundary.
     """
     decompressor = zlib.decompressobj()
-    body = decompressor.decompress(data[pos:])
-    consumed = len(data[pos:]) - len(decompressor.unused_data)
-    return body, pos + consumed
+    out = bytearray()
+    consumed = 0
+    end = len(data)
+    while True:
+        chunk = data[pos + consumed : min(pos + consumed + _DEFLATE_CHUNK, end)]
+        if not chunk:
+            # Ran off the end of the data before the stream completed: a
+            # truncated pack.
+            raise CorruptDataError("truncated pack entry: deflate stream incomplete")
+        out.extend(decompressor.decompress(chunk))
+        if decompressor.eof:
+            # The stream ended inside this chunk; unused_data holds the rest.
+            return bytes(out), pos + consumed + len(chunk) - len(decompressor.unused_data)
+        consumed += len(chunk)
 
 
 def _apply_delta(base: bytes, delta: bytes) -> bytes:
