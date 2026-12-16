@@ -1,5 +1,7 @@
 # aiogit
 
+[![PyPI version](https://badge.fury.io/py/aiogit.svg)](https://pypi.org/project/aiogit/)
+
 Async git over the wire protocols. No `git` subprocess.
 
 Where most Python git libraries shell out to the `git` executable, aiogit
@@ -81,6 +83,32 @@ Two details worth knowing:
 `ls_remote` returns `{}` for any unreachable host, because batch scanning wants
 to skip a bad URL. Use `ls_remote_or_raise` when you need to know why.
 
+## Authentication
+
+Private repositories work without any configuration: aiogit resolves a token
+from your environment (`GH_TOKEN`, `GITHUB_TOKEN`), your GitHub CLI login
+(`gh auth token`), or the system keyring, and sends it as
+`Authorization: Bearer`.
+
+```python
+from aiogit import CredentialManager
+
+manager = CredentialManager()
+token = manager.get_token()          # resolves from configured sources
+print(manager.last_source)           # which source answered
+```
+
+Every operation accepts `token=` and `auto_resolve_token=` (on by default):
+
+```python
+await clone("https://github.com/org/private.git", dest)                 # auto
+await clone(url, dest, token="ghp_...")                                 # explicit
+await clone(url, dest, auto_resolve_token=False, token=os.environ["T"]) # explicit only
+```
+
+A rejected token never locks you out of a public repository: if GitHub answers
+401/403, aiogit retries the request unauthenticated.
+
 ## Limitations
 
 Worth knowing before you start:
@@ -96,10 +124,16 @@ Each of these is discussed in CLI.md.
 ## Installation
 
 ```bash
+pip install aiogit
+```
+
+Or from a checkout:
+
+```bash
 pip install -e .
 ```
 
-Requires Python 3.9+ and `aiohttp`.
+Requires Python 3.10+ and `aiohttp`.
 
 ## Documentation
 
