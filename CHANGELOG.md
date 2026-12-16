@@ -5,7 +5,9 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.2.0] - 2026-12-11
+## [0.2.0] - 2026-12-15
+
+First PyPI release. Published via GitHub Actions trusted publishing.
 
 ### Added
 
@@ -42,6 +44,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Thin-pack base chasing for shallow clones
 - Index writing for checkout operations
 - Delta resolution across multiple packs
+- A rejected token no longer locks out public repositories: `ls_refs`
+  retries unauthenticated on 401/403 when a token was sent. GitHub answers
+  an invalid or insufficient token with 401 even for world-readable repos.
+
+### Removed
+
+- Python 3.9 support: EOL (October 2025) and absent from GitHub's
+  Ubuntu 26.04 runners. Minimum is now 3.10.
 
 ## [0.1.0] - 2026-11-15
 
