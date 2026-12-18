@@ -218,8 +218,15 @@ class GitProtocolV2Client:
         # --- command + client capabilities ---
         body += encode_pkt(b"command=fetch\n")
         body += encode_pkt(f"agent={AGENT}\n".encode())
-        if server_caps.get("object-format") == "sha1":
-            body += encode_pkt(b"object-format=sha1\n")
+        # Echo the server's object format. GitHub's SHA-256 repositories reject a
+        # fetch that does not name the format: the server answers 200 with an empty
+        # body ("mismatched algorithms: client sha1; server sha256" in git's trace),
+        # which reads as an empty repository. Verified against
+        # BilibiliSponsorBlock/server_list, a SHA-256 repo whose 64-hex OIDs the
+        # advertisement itself gives away.
+        object_format = server_caps.get("object-format", "")
+        if object_format:
+            body += encode_pkt(f"object-format={object_format}\n".encode())
 
         # Delimiter terminates the *client* capability list.
         body += b"0001"

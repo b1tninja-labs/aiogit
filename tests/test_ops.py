@@ -119,6 +119,28 @@ async def test_v2_capabilities_advertised():
 
 
 @pytest.mark.asyncio
+async def test_v2_fetch_echoes_sha256_object_format():
+    """A SHA-256 repository must be fetched with object-format=sha256 in the request.
+
+    GitHub answers a fetch that does not name the format with HTTP 200 and an
+    empty body, which reads as an empty repository. Verified against
+    BilibiliSponsorBlock/server_list, a SHA-256 repo (64-hex OIDs).
+    """
+    sha256_repo = "https://github.com/BilibiliSponsorBlock/server_list.git"
+    refs = await ls_remote(sha256_repo, timeout=60)
+    head = refs["HEAD"]
+    assert len(head) == 64, "expected a SHA-256 repository"
+
+    client = GitProtocolV2Client(sha256_repo, timeout=120)
+    caps = await client.discover_capabilities()
+    assert caps.get("object-format") == "sha256"
+
+    result = await client.fetch(want_oids=[head])
+    assert result.pack_data, "sha256 repo returned no pack data"
+    assert result.pack_data[:4] == b"PACK"
+
+
+@pytest.mark.asyncio
 async def test_fetch_pack_raises_on_empty():
     # A ref that does not exist should not silently yield an empty pack.
     with pytest.raises(FetchError):
