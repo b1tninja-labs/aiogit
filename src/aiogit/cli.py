@@ -234,6 +234,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="also fetch every tag (annotated tags with their tag objects)",
     )
+    p.add_argument(
+        "--prune",
+        action="store_true",
+        help="remove remote-tracking branches (and, with --tags, tags fetched earlier) the server no longer has",
+    )
     p.add_argument("-q", "--quiet", action="store_true", help="no progress output")
     _add_network_options(p, timeout=300)
 
@@ -339,6 +344,7 @@ async def _cmd_fetch(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
             remote_name=args.remote_name,
             branches=args.branches,
             tags=args.tags,
+            prune=args.prune,
             **_auth(args),  # type: ignore[arg-type]
         )
     except AiogitError as exc:
@@ -349,12 +355,14 @@ async def _cmd_fetch(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         printer.finish()
     if result.up_to_date:
         print(f"{args.url} is already up to date: commit {result.commit_oid}", file=out)
-        return EXIT_OK
-    print(
-        f"fetched {args.url} into {dest}: commit {result.commit_oid}, "
-        f"{result.pack_size:,} pack bytes",
-        file=out,
-    )
+    else:
+        print(
+            f"fetched {args.url} into {dest}: commit {result.commit_oid}, "
+            f"{result.pack_size:,} pack bytes",
+            file=out,
+        )
+    for ref in result.pruned:
+        print(f"pruned {ref}", file=out)
     return EXIT_OK
 
 

@@ -141,6 +141,51 @@ def list_refs(git_dir: str | Path, prefixes: tuple[str, ...] = ("refs/",)) -> di
     return found
 
 
+def delete_ref(git_dir: str | Path, name: str, *, keep_dir: str | None = None) -> bool:
+    """Delete ref ``name`` (a full name under ``refs/``): its loose file and its ``packed-refs`` line.
+
+    Directories the deletion leaves empty are removed, except ``refs/`` and its direct children (``refs/heads``,
+    ``refs/tags``, ``refs/remotes``) and ``keep_dir`` (a directory such as ``refs/remotes/origin``). Returns
+    whether the ref existed.
+    A name that is not under ``refs/`` or could climb out of it is refused with ``ValueError``.
+    """
+    git_dir = Path(git_dir)
+    if not name.startswith("refs/") or not _safe_ref_name(name):
+        raise ValueError(f"not a ref name that can be deleted: {name!r}")
+    existed = False
+    path = git_dir / name
+    if path.is_file():
+        path.unlink()
+        existed = True
+    packed_path = git_dir / "packed-refs"
+    if name in _read_packed(git_dir):
+        existed = True
+        kept: list[bytes] = []
+        skip_peel = False
+        for line in packed_path.read_bytes().splitlines(keepends=True):
+            text = line.decode("utf-8", errors="replace").rstrip("\r\n")
+            if skip_peel and text.startswith("^"):
+                continue
+            skip_peel = False
+            if text and not text.startswith(("#", "^")) and text.partition(" ")[2].strip() == name:
+                skip_peel = True
+                continue
+            kept.append(line)
+        packed_path.write_bytes(b"".join(kept))
+    parent = path.parent
+    refs_root = git_dir / "refs"
+    kept_dirs = {refs_root, *refs_root.iterdir()} if refs_root.is_dir() else {refs_root}
+    if keep_dir:
+        kept_dirs.add(git_dir / keep_dir)
+    while parent not in kept_dirs and parent.is_dir() and parent.is_relative_to(refs_root):
+        try:
+            parent.rmdir()
+        except OSError:
+            break
+        parent = parent.parent
+    return existed
+
+
 async def _peel(extractor: ObjectExtractor, oid: str, peeled: str | None) -> str:
     """Follow annotated tag objects from ``oid`` to the first non-tag."""
     for _ in range(_MAX_TAG_DEPTH):

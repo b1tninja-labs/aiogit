@@ -55,6 +55,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   SHA-256 checksums for such a repository. Each of these takes an `algo` argument (default: read from the
   repository, else `sha1`). A `fetch` from a server of the other hash algorithm, and a `checkout_commit` of an id of
   the other length, raise `ProtocolError` naming both formats before anything is written.
+- `prune` (keyword-only, default `False`) on `fetch`, `fetch_or_raise`, `clone` and `clone_or_raise`, and
+  `aiogit fetch --prune`: removes `refs/remotes/<remote_name>/<branch>` refs whose branch the server no longer
+  advertises (whatever `branches` selects; the symbolic `HEAD` stays) before the new refs are written, and with
+  `tags` the tags an earlier fetch stored from that remote (recorded in `.git/aiogit/remote-tags/<remote_name>`)
+  that the server has dropped and that still point where they were fetched. Local branches, other remotes' refs
+  and tags a person made or moved are never touched; a failed fetch prunes nothing. `NativeGitResult.pruned` lists
+  the removed refs (default `[]`). `aiogit.core.repository.refs.delete_ref` removes a ref's loose file and its
+  `packed-refs` line.
 
 ### Fixed
 
