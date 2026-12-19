@@ -52,6 +52,7 @@ class VaultSource(CredentialSource):
 
 from __future__ import annotations
 
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -121,6 +122,7 @@ class CredentialManager:
         self.config = config or CredentialConfig()
         self._sources = self._initialize_sources()
         self._token_cache: dict[str, str] = {}
+        self._cached_at: dict[str, float] = {}
         self.last_source: str | None = None
 
     def _initialize_sources(self) -> list[CredentialSource]:
@@ -171,8 +173,13 @@ class CredentialManager:
         """
         # Check cache first
         if self.config.cache_tokens and hostname in self._token_cache:
-            self.last_source = "cache"
-            return self._token_cache[hostname]
+            ttl = self.config.cache_ttl
+            if ttl > 0 and time.monotonic() - self._cached_at[hostname] >= ttl:
+                del self._token_cache[hostname]
+                del self._cached_at[hostname]
+            else:
+                self.last_source = "cache"
+                return self._token_cache[hostname]
 
         # Try each source
         for source in self._sources:
@@ -187,6 +194,7 @@ class CredentialManager:
                     # Cache the token
                     if self.config.cache_tokens:
                         self._token_cache[hostname] = token
+                        self._cached_at[hostname] = time.monotonic()
 
                     return token
             except Exception:
@@ -219,6 +227,7 @@ class CredentialManager:
     def clear_cache(self) -> None:
         """Clear the token cache."""
         self._token_cache.clear()
+        self._cached_at.clear()
 
     def get_available_sources(self) -> list[str]:
         """

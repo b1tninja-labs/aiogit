@@ -64,6 +64,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `CredentialManager.get_token_for_url` looked a token up under the URL's whole network location, so
   `https://user:secret@ghe.example/o/r` asked for the host `user:secret@ghe.example` and found nothing; it now uses the
   part after the last `@`. A URL `urlparse` rejects (`http://[::1/x`) gives no token instead of raising `ValueError`.
+- `CredentialConfig.cache_ttl` was documented and ignored; a cached token now expires after that many seconds
+  (0, the default, still means never).
 
 ## [0.3.0] - 2026-12-19
 
