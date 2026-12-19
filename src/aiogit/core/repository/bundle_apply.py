@@ -249,10 +249,14 @@ def apply_bundle(
     pack = _complete_thin_pack(git_dir, bundle.pack_data, repo_format)
 
     before = set(pack_dir.glob("pack-*")) if pack_dir.is_dir() else set()
-    store = NativePackStore(pack_dir, repo_format)
-    pack_path, idx_path = store.save(pack)
+    pack_path: pathlib.Path | None = None
+    idx_path: pathlib.Path | None = None
     try:
-        held = set(PackIndex(idx_path, repo_format).oids) | have
+        held = set(have)
+        # a bundle may carry no new object (its refs name objects the repository holds): there is no pack to index
+        if struct.unpack(">I", pack[8:12])[0]:
+            pack_path, idx_path = NativePackStore(pack_dir, repo_format).save(pack)
+            held |= set(PackIndex(idx_path, repo_format).oids)
         absent = [
             oid
             for oid in bundle.refs.values()
@@ -266,7 +270,7 @@ def apply_bundle(
     except BaseException:
         # remove only what this call wrote: a pack with the same name may predate it
         for written_path in (pack_path, idx_path):
-            if written_path not in before:
+            if written_path is not None and written_path not in before:
                 written_path.unlink(missing_ok=True)
         raise
 

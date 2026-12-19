@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `apply_bundle` and `clone_with_bundle` no longer fail with `pack contains no entries` on a bundle whose pack holds no
+  object (a valid bundle whose refs name objects the repository already has, or one with no refs): no pack is written and
+  the refs are still checked and written.
+
 ## [0.3.0] - 2026-12-19
 
 ### Added

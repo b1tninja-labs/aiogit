@@ -19,6 +19,7 @@ from test_sha256 import _fsck as _fsck_sha256
 
 from aiogit import (
     BundlePrerequisiteError,
+    CorruptDataError,
     ObjectNotFoundError,
     apply_bundle,
     clone_with_bundle,
@@ -549,4 +550,80 @@ async def test_a_clone_through_duplicated_bundles_succeeds(
     assert result.commit_oid == c3
     assert len(fake.requests_for("fetch")) == 1  # only c3 was missing
     assert (dest / "f2.txt").read_bytes() == b"file 2\n"
+    _fsck_sha1(dest)
+
+
+def _empty_pack(algo: str) -> bytes:
+    import hashlib
+    import struct
+
+    body = b"PACK" + struct.pack(">II", 2, 0)
+    return body + hashlib.new(algo, body).digest()
+
+
+@pytest.mark.parametrize("algo", ["sha1", "sha256"])
+def test_an_empty_bundle_applies_cleanly_and_so_does_one_applied_twice(
+    tmp_path: pathlib.Path, algo: str
+) -> None:
+    repo = FakeRepo(algo)
+    (c1,) = linear(repo, 1)
+    caps = [f"object-format={algo}"]
+    git_dir = _git_dir(tmp_path, algo)
+    apply_bundle(git_dir, parse_bundle(make_bundle(repo, {"refs/heads/main": c1}, caps=caps)))
+    packs = sorted((git_dir / "objects" / "pack").iterdir())
+
+    def empty(refs: dict[str, str], prerequisites: list[str]) -> bytes:
+        head = b"# v3 git bundle\n" + f"@object-format={algo}\n".encode()
+        head += b"".join(f"-{p} held\n".encode() for p in prerequisites)
+        head += b"".join(f"{oid} {name}\n".encode() for name, oid in refs.items())
+        return head + b"\n" + _empty_pack(algo)
+
+    # no refs and no objects
+    assert apply_bundle(git_dir, parse_bundle(empty({}, []))) == {}
+    # a ref at an object the repository holds, on top of a prerequisite it holds, and no new object
+    written = apply_bundle(git_dir, parse_bundle(empty({"refs/tags/seen": c1}, [c1])))
+    assert written == {"refs/tags/seen": c1}
+    assert (git_dir / "refs" / "tags" / "seen").read_bytes() == c1.encode() + b"\n"
+    # the same bundle again, and the original again: same files, nothing duplicated or broken
+    apply_bundle(git_dir, parse_bundle(empty({"refs/tags/seen": c1}, [c1])))
+    apply_bundle(git_dir, parse_bundle(make_bundle(repo, {"refs/heads/main": c1}, caps=caps)))
+    assert {
+        p for p in (git_dir / "objects" / "pack").iterdir() if p.suffix in (".pack", ".idx")
+    } >= set(packs)
+    assert len(list((git_dir / "objects" / "pack").glob("*.idx"))) <= 2
+    _fsck_for(algo, tmp_path)
+
+
+@pytest.mark.parametrize("algo", ["sha1", "sha256"])
+def test_an_empty_bundle_naming_an_object_the_repository_lacks_is_still_refused(
+    tmp_path: pathlib.Path, algo: str
+) -> None:
+    git_dir = _git_dir(tmp_path, algo)
+    bogus = "c" * (40 if algo == "sha1" else 64)
+    head = f"# v3 git bundle\n@object-format={algo}\n{bogus} refs/heads/main\n\n".encode()
+    with pytest.raises(CorruptDataError, match="does not contain"):
+        apply_bundle(git_dir, parse_bundle(head + _empty_pack(algo)))
+    assert list((git_dir / "objects" / "pack").iterdir()) == []
+    assert not (git_dir / "refs" / "heads" / "main").exists()
+
+
+async def test_a_clone_through_an_empty_bundle_after_a_full_one_succeeds(
+    tmp_path: pathlib.Path,
+) -> None:
+    repo, (c1, c2) = _history(count=2)
+    full = make_bundle(repo, {"refs/heads/main": c2})
+    head = f"# v3 git bundle\n@object-format=sha1\n-{c2} held\n{c2} refs/heads/main\n\n"
+    fake, server = await serve(
+        {NAME: repo},
+        files={"full": full, "empty": head.encode() + _empty_pack("sha1")},
+        entries=[("full", "full", 1), ("empty", "empty", 2)],
+    )
+    dest = tmp_path / "w"
+    try:
+        result = await clone_with_bundle(fake.url(NAME), dest, auto_resolve_token=False)
+    finally:
+        await server.close()
+    assert result.success, result.error
+    assert fake.downloads == ["full", "empty"] and fake.requests_for("fetch") == []
+    assert len(list((dest / ".git" / "objects" / "pack").glob("*.idx"))) == 1
     _fsck_sha1(dest)
