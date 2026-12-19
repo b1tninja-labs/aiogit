@@ -111,6 +111,36 @@ def _unique_prefix(extractor: ObjectExtractor, prefix: str) -> list[str]:
     return sorted(found)
 
 
+def list_refs(git_dir: str | Path, prefixes: tuple[str, ...] = ("refs/",)) -> dict[str, str]:
+    """Every ref under ``prefixes`` as ``{name: oid}``, loose refs and ``packed-refs`` together.
+
+    A loose ref wins over a packed one of the same name, as in git. Symbolic refs are followed; an entry that
+    does not hold a full object id is left out. Nothing is peeled: the value is what the ref file says.
+    """
+    git_dir = Path(git_dir)
+    packed = _read_packed(git_dir)
+    found: dict[str, str] = {
+        name: oid for name, (oid, _peeled) in packed.items() if name.startswith(prefixes)
+    }
+    for prefix in prefixes:
+        root = git_dir / prefix.rstrip("/")
+        if not root.is_dir():
+            continue
+        for path in sorted(root.rglob("*")):
+            if not path.is_file():
+                continue
+            name = path.relative_to(git_dir).as_posix()
+            if not name.startswith(prefixes) or not _safe_ref_name(name):
+                continue
+            try:
+                value = _read_ref(git_dir, name, packed)
+            except CommitNotFoundError:
+                continue
+            if value is not None:
+                found[name] = value[0]
+    return found
+
+
 async def _peel(extractor: ObjectExtractor, oid: str, peeled: str | None) -> str:
     """Follow annotated tag objects from ``oid`` to the first non-tag."""
     for _ in range(_MAX_TAG_DEPTH):
@@ -174,4 +204,4 @@ async def resolve_rev(git_dir: str | Path, name: str) -> str:
     )
 
 
-__all__ = ["resolve_rev"]
+__all__ = ["list_refs", "resolve_rev"]

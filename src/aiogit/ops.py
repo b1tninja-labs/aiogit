@@ -23,17 +23,34 @@ import aiohttp
 
 from .auth.credentials import CredentialManager
 from .core.repository.checkout import ObjectExtractor
+from .core.repository.bundle_apply import _complete_thin_pack
 from .core.repository.fetch import (
     NativePackStore,
+    ObjectSet,
     fetch_missing_blobs,
     fetch_pack_set,
     store_loose_objects,
 )
+from .core.repository.graph import CommitGraph, read_shallow
+from .core.repository.incremental import (
+    collect_haves,
+    current_branch,
+    holds_commit_and_tree,
+    pack_object_count,
+    remote_branch_for,
+    update_shallow,
+)
+from .core.repository.refs import list_refs
 from .core.protocol.upload_pack import GitProtocolV2Client
 from .core.transport.http import GitHTTPClient
 from .errors import (
     AiogitError,
+    CommitNotFoundError,
+    CorruptDataError,
+    EmptyPackError,
+    FetchError,
     NotARepositoryError,
+    ObjectNotFoundError,
     UnsupportedSchemeError,
     translate,
 )
@@ -74,6 +91,9 @@ class NativeGitResult:
     # ``kind`` attribute on :class`aiogit.errors.AiogitError`.
     error_kind: str = ""
     error_cause: AiogitError | None = None
+    # Set by fetch when the repository already held everything the remote's HEAD reaches: nothing was
+    # downloaded and no working tree file was touched.
+    up_to_date: bool = False
 
     def raise_for_error(self) -> None:
         """Re-raise the caught exception, if there was one.
@@ -618,6 +638,7 @@ async def fetch(
     auto_resolve_token: bool = True,
     max_bytes: int | None = None,
     require_filter: bool = True,
+    filter_spec: str | None = None,
 ) -> NativeGitResult:
     """Fetch the remote HEAD into an existing repository.
 
@@ -652,6 +673,7 @@ async def fetch(
             auto_resolve_token=auto_resolve_token,
             max_bytes=max_bytes,
             require_filter=require_filter,
+            filter_spec=filter_spec,
         )
 
     except AiogitError as exc:
@@ -672,8 +694,22 @@ async def fetch_or_raise(
     auto_resolve_token: bool = True,
     max_bytes: int | None = None,
     require_filter: bool = True,
+    filter_spec: str | None = None,
 ) -> NativeGitResult:
     """Like :func:`fetch`, but raises :class:`AiogitError` instead.
+
+    The request names the commits the repository already holds (the tips of ``refs/remotes`` and
+    ``refs/heads``, and up to 255 of their newest ancestors) as ``have`` lines, so only the objects the
+    repository lacks come back. The pack is thin, and is completed from the objects already on disk before it
+    is indexed. A repository that already holds the remote's HEAD sends no pack request at all and the result
+    has ``up_to_date`` set.
+
+    Refs move only after the pack is indexed and the new tip (its commit and root tree) is readable:
+    ``refs/remotes/origin/<branch>`` and ``FETCH_HEAD`` always, and the local branch only when it is the
+    branch ``HEAD`` names, has the remote branch's name and the new tip descends from it (a fast-forward, or
+    an unborn branch). The working tree is written only in that case. A diverged or detached ``HEAD`` keeps
+    its refs and files, and the fetched objects stay in the repository. ``.git/shallow`` is sent as
+    ``shallow`` lines and updated from the server's answer.
 
     Args:
         repo_url: Repository URL (``https://`` or ``http://``).
@@ -684,9 +720,14 @@ async def fetch_or_raise(
         on_progress: Optional callback receiving progress events.
         token: Optional GitHub personal access token for private repositories.
         auto_resolve_token: If True (default), automatically resolve a token
-            from available sources when token is None.
+            from available sources when token is None. The one resolved token goes to every request.
         max_bytes: Abort with :class:`SizeLimitError` once more than this many pack bytes have arrived.
         require_filter: Raise :class:`FilterNotSupportedError` instead of dropping an unadvertised filter.
+        filter_spec: Partial-clone filter for the new objects, e.g. ``"blob:none"``.
+
+    Returns:
+        The result; ``pack_size`` is the bytes received and ``object_count`` the objects that arrived (the
+        pack's own, plus any blobs fetched to fill the checkout), not the repository's total.
 
     Raises:
         NotARepositoryError: ``dest`` has no ``.git``.
@@ -698,54 +739,186 @@ async def fetch_or_raise(
     if not git_dir.exists():
         raise NotARepositoryError("not a git repository")
 
-    refs = await ls_remote_or_raise(
-        repo_url, timeout, token=token, auto_resolve_token=auto_resolve_token
-    )
+    token = _resolve_token(repo_url, token, auto_resolve_token)
+    refs = await ls_remote_or_raise(repo_url, timeout, token=token, auto_resolve_token=False)
     tracker.discovered(len(refs))
 
     head_oid = refs.get("HEAD")
     if not head_oid:
         raise AiogitError("no HEAD ref in the advertisement", url=repo_url)
 
-    packs, result = await fetch_pack_set(
-        repo_url,
-        want_oids=[head_oid],
-        timeout=timeout,
-        depth=depth,
-        progress=tracker,
-        max_bytes=max_bytes,
-        require_filter=require_filter,
-    )
+    local_branch = current_branch(git_dir)
+    branch = remote_branch_for(refs, head_oid, local_branch)
 
-    store = NativePackStore(git_dir / "objects" / "pack")
-    store.save(packs[0], extra_packs=packs[1:])
-
-    if result.shallow_oids:
-        (git_dir / "shallow").write_text("\n".join(result.shallow_oids) + "\n")
-
-    branch_file = git_dir / "refs" / "heads" / "master"
-    if branch_file.exists():
-        _write_ref(branch_file, head_oid)
-
+    pack_size = 0
     object_count = 0
-    if checkout:
-        if tracker.callback is not None:
-            tracker.checkout_started()
-        extractor = ObjectExtractor(git_dir)
-        await extractor.checkout_commit(head_oid, dest)
-        object_count = len(await extractor.list_objects())
+    fetched = False
+    async with aiohttp.ClientSession() as session:
+        client = GitProtocolV2Client(
+            repo_url,
+            timeout=timeout,
+            progress=tracker,
+            token=token,
+            max_bytes=max_bytes,
+            require_filter=require_filter,
+            session=session,
+        )
+        if not await holds_commit_and_tree(git_dir, head_oid):
+            pack_size, object_count = await _fetch_new_objects(
+                client, git_dir, head_oid, depth, filter_spec
+            )
+            fetched = True
+            if not await holds_commit_and_tree(git_dir, head_oid):
+                raise FetchError(
+                    f"the fetch finished but {head_oid} (or its tree) is not in the repository; "
+                    "no ref was changed",
+                    url=repo_url,
+                )
 
+        # From here every object the new tip needs is on disk: move the refs.
+        if branch is not None:
+            _write_ref(git_dir / "refs" / "remotes" / "origin" / branch, head_oid)
+        _write_fetch_head(git_dir, head_oid, branch, repo_url)
+
+        moved = await _advance_local_branch(git_dir, local_branch, branch, head_oid)
+        if checkout and moved:
+            if tracker.callback is not None:
+                tracker.checkout_started()
+            object_count += await _checkout_filling(
+                git_dir, dest, head_oid, repo_url, client, tracker, timeout
+            )
+
+    up_to_date = not fetched
     tracker.done(object_count)
 
     return NativeGitResult(
         success=True,
-        output=f"fetched {repo_url}",
+        output=f"{repo_url} is already up to date" if up_to_date else f"fetched {repo_url}",
         error="",
         returncode=0,
         commit_oid=head_oid,
-        pack_size=len(result.pack_data),
+        pack_size=pack_size,
         object_count=object_count,
+        up_to_date=up_to_date,
     )
+
+
+def _write_fetch_head(git_dir: pathlib.Path, oid: str, branch: str | None, repo_url: str) -> None:
+    """``FETCH_HEAD`` as git writes it for one fetched ref: oid, not-for-merge marker blank, description."""
+    what = f"branch '{branch}' of {repo_url}" if branch else repo_url
+    (git_dir / "FETCH_HEAD").write_bytes(f"{oid}\t\t{what}\n".encode())
+
+
+async def _fetch_new_objects(
+    client: GitProtocolV2Client,
+    git_dir: pathlib.Path,
+    head_oid: str,
+    depth: int | None,
+    filter_spec: str | None,
+) -> tuple[int, int]:
+    """Request ``head_oid`` telling the server what ``git_dir`` holds, and index what comes back.
+
+    Returns ``(bytes received, objects received)``. A thin pack is completed from the repository's own
+    objects. When that cannot be done (a base is not here) or a server answers nothing to a request that had
+    ``have`` lines, the whole history of ``head_oid`` is fetched instead, as a clone would, and indexed beside
+    what is already stored.
+    """
+    haves = await collect_haves(git_dir)
+    shallow = sorted(read_shallow(git_dir))
+    pack_dir = git_dir / "objects" / "pack"
+    received_before = client.received
+    result = None
+    try:
+        result = await client.fetch(
+            want_oids=[head_oid],
+            have_oids=haves,
+            deepen=depth,
+            filter_spec=filter_spec,
+            shallow_oids=shallow,
+        )
+        count = pack_object_count(result.pack_data)
+        if count:
+            NativePackStore(pack_dir).save(_complete_thin_pack(git_dir, result.pack_data))
+    except EmptyPackError:
+        if not haves:
+            raise
+        result = None
+    except ObjectNotFoundError:
+        result = None
+
+    if result is None:
+        packs, result = await fetch_pack_set(
+            client.repo_url,
+            [head_oid],
+            timeout=client.timeout,
+            depth=depth,
+            filter_spec=filter_spec,
+            progress=client.progress,
+            client=client,
+        )
+        NativePackStore(pack_dir).save(packs[0], extra_packs=packs[1:])
+        count = sum(pack_object_count(p) for p in packs)
+
+    update_shallow(git_dir, result.shallow_oids, result.unshallow_oids)
+    return client.received - received_before, count
+
+
+async def _is_ancestor(git_dir: pathlib.Path, ancestor: str, descendant: str) -> bool:
+    graph = CommitGraph(git_dir)
+    try:
+        async for commit in graph.walk([descendant]):
+            if commit.oid == ancestor:
+                return True
+    except (CommitNotFoundError, CorruptDataError):
+        return False
+    return False
+
+
+async def _advance_local_branch(
+    git_dir: pathlib.Path, local_branch: str | None, remote_branch: str | None, head_oid: str
+) -> bool:
+    """Move the checked-out branch to ``head_oid`` when that is a fast-forward; True if the tree should follow."""
+    if local_branch is None or local_branch != remote_branch:
+        return False
+    ref = f"refs/heads/{local_branch}"
+    current = list_refs(git_dir, ("refs/heads/",)).get(ref)
+    if current == head_oid:
+        return False
+    if current is not None and not await _is_ancestor(git_dir, current, head_oid):
+        return False
+    _write_ref(git_dir / "refs" / "heads" / local_branch, head_oid)
+    return True
+
+
+async def _checkout_filling(
+    git_dir: pathlib.Path,
+    dest: pathlib.Path,
+    commit_oid: str,
+    repo_url: str,
+    client: GitProtocolV2Client,
+    tracker: ProgressTracker,
+    timeout: int,
+    rounds: int = 6,
+) -> int:
+    """Check out ``commit_oid``, fetching as loose objects the blobs the pack left out. Returns blobs fetched."""
+    fetched = 0
+    for _ in range(rounds):
+        extractor = ObjectExtractor(git_dir)
+        await extractor.checkout_commit(commit_oid, dest)
+        if not extractor.missing_blobs:
+            break
+        extra = await fetch_missing_blobs(
+            repo_url,
+            needed=extractor.missing_blobs,
+            have=ObjectSet.from_packs([]),
+            timeout=timeout,
+            progress=tracker,
+            client=client,
+        )
+        if not extra:
+            break
+        fetched += store_loose_objects(git_dir / "objects", extra, only=extractor.missing_blobs)
+    return fetched
 
 
 async def shallow_clone(

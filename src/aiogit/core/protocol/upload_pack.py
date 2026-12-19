@@ -254,6 +254,7 @@ class GitProtocolV2Client:
         filter_spec: str | None = None,
         want_refs: list[str] | None = None,
         server_caps: dict[str, str] | None = None,
+        shallow_oids: list[str] | None = None,
     ) -> bytes:
         """Build a v2 ``fetch`` command request body."""
         server_caps = server_caps or {}
@@ -294,6 +295,11 @@ class GitProtocolV2Client:
         # ``deepen`` that arrives after the ``want`` lines is applied too late
         # to shape the pack it decides to send. Tracing ``git clone --depth 1``
         # shows deepen and filter emitted first, then the wants.
+        # The commits this client holds as shallow boundaries, so the server does not assume their parents are
+        # here. Only sent to a server that advertises ``shallow``, as git does.
+        if shallow_oids and "shallow" in fetch_features.split():
+            for oid in shallow_oids:
+                body += encode_pkt(f"shallow {oid}\n".encode())
         if deepen:
             body += encode_pkt(f"deepen {deepen}\n".encode())
         if deepen_since:
@@ -324,12 +330,15 @@ class GitProtocolV2Client:
         filter_spec: str | None = None,
         want_refs: list[str] | None = None,
         max_bytes: int | None = None,
+        shallow_oids: list[str] | None = None,
     ) -> FetchResult:
         """Run a v2 fetch and return the pack plus shallow info.
 
         Raises :class:`FilterNotSupportedError` before the request when ``filter_spec`` is set, the server's
         ``fetch`` features lack ``filter`` and ``require_filter`` is on. ``max_bytes``, if given, replaces the
-        client's limit; pack bytes already received by this client count against it.
+        client's limit; pack bytes already received by this client count against it. ``shallow_oids`` are the
+        commits the local repository holds as shallow boundaries (``.git/shallow``); they are sent as ``shallow``
+        lines when the server advertises that feature.
         """
         if max_bytes is not None:
             self.max_bytes = max_bytes
@@ -352,6 +361,7 @@ class GitProtocolV2Client:
             filter_spec=filter_spec,
             want_refs=want_refs,
             server_caps=server_caps,
+            shallow_oids=shallow_oids,
         )
 
         result = FetchResult(server_agent=server_caps.get("agent", ""))

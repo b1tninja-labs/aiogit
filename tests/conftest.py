@@ -287,13 +287,38 @@ class FakeRepo:
         depth: int | None = None,
         blobless: bool = False,
         have: set[str] = frozenset(),  # type: ignore[assignment]
+        client_shallow: set[str] = frozenset(),  # type: ignore[assignment]
     ) -> tuple[list[str], list[str]]:
-        """The oids a fetch sends, commits then trees then blobs, and the shallow boundary commits."""
+        """The oids a fetch sends, commits then trees then blobs, and the shallow boundary commits.
+
+        A ``have`` commit means the client holds everything it reaches (its ancestors, trees and blobs), except
+        beyond the commits the client listed as shallow, whose parents it lacks.
+        """
         commits: list[str] = []
         trees: list[str] = []
         blobs: list[str] = []
         shallow: list[str] = []
         seen: set[str] = set(have)
+        pending = [h for h in have if h in self.objects and self.objects[h][0] == COMMIT]
+        while pending:
+            oid = pending.pop()
+            tree = self.objects[oid][1].decode().split("\n", 1)[0].split()[1]
+            stack = [tree]
+            while stack:
+                node = stack.pop()
+                if node in seen and node != tree:
+                    continue
+                seen.add(node)
+                for mode, child in self._tree_entries(node):
+                    if mode == "40000":
+                        stack.append(child)
+                    elif mode != "160000":
+                        seen.add(child)
+            if oid not in client_shallow:
+                for parent in self._parents[oid]:
+                    if parent not in seen:
+                        seen.add(parent)
+                        pending.append(parent)
         rooted_in_commit = any(self.objects[w][0] == COMMIT for w in wants)
 
         def add_tree(oid: str) -> None:
@@ -537,6 +562,7 @@ class FakeGitServer:
 
         wants = [ln[5:] for ln in lines if ln.startswith("want ")]
         have = {ln[5:] for ln in lines if ln.startswith("have ")}
+        client_shallow = {ln[8:] for ln in lines if ln.startswith("shallow ")}
         deepen = next((int(ln.split()[1]) for ln in lines if ln.startswith("deepen ")), None)
         spec = next((ln.split(" ", 1)[1] for ln in lines if ln.startswith("filter ")), None)
         for want in wants:
@@ -544,7 +570,13 @@ class FakeGitServer:
                 return web.Response(
                     body=_pkt(f"ERR upload-pack: not our ref {want}\n".encode()), content_type=ctype
                 )
-        oids, shallow = repo.select(wants, depth=deepen, blobless=spec == "blob:none", have=have)
+        oids, shallow = repo.select(
+            wants,
+            depth=deepen,
+            blobless=spec == "blob:none",
+            have=have,
+            client_shallow=client_shallow,
+        )
         out = b""
         if deepen is not None:
             out += (
