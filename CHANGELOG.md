@@ -53,6 +53,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `apply_bundle` and `clone_with_bundle` no longer fail with `pack contains no entries` on a bundle whose pack holds no
   object (a valid bundle whose refs name objects the repository already has, or one with no refs): no pack is written and
   the refs are still checked and written.
+- `GhCliSource` raised `PermissionError` for a non-executable `gh`, `ValueError` for a hostname with a NUL and
+  `UnicodeDecodeError` for output that was not UTF-8, instead of returning no token; stdin is now closed so a
+  prompting `gh` cannot wait for a person.
 
 ## [0.3.0] - 2026-12-19
 
