@@ -42,6 +42,11 @@ from .core.protocol.bundle import (
     list_bundles,
     parse_bundle,
 )
+from .core.repository.bundle_apply import (
+    BundlePrerequisiteError,
+    apply_bundle,
+    clone_with_bundle,
+)
 from .core.transport.http import GitHTTPClient
 from .log import Commit, rev_list
 from .core.repository.refs import resolve_rev
@@ -103,6 +108,9 @@ __all__ = [
     "Bundle",
     "BundleInfo",
     "BundleList",
+    "BundlePrerequisiteError",
+    "apply_bundle",
+    "clone_with_bundle",
     "fetch_bundle",
     "list_bundles",
     "parse_bundle",

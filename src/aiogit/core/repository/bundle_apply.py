@@ -1,0 +1,408 @@
+"""Install a parsed bundle into a repository, and clone through the bundles a server lists.
+
+:func:`apply_bundle` is the local half: it checks that the repository already holds every prerequisite object,
+verifies the pack, completes it when it is thin (a bundle's deltas may be based on prerequisite objects, and git
+wants a self-contained pack on disk), writes the pack and its index into ``objects/pack`` and then writes the
+bundle's refs.
+
+:func:`clone_with_bundle` is the network half: it asks the server for its bundles, downloads them within a byte
+budget, applies them, and fetches only what the bundles lacked, telling the server what the bundles already
+provided. A server that lists no bundle gets a plain :func:`aiogit.ops.clone`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import pathlib
+import re
+import struct
+import zlib
+from typing import TYPE_CHECKING
+
+from ...errors import (
+    AiogitError,
+    CorruptDataError,
+    EmptyPackError,
+    NotARepositoryError,
+    ObjectNotFoundError,
+)
+from ..objects.pack import PackIndex
+from ..protocol.bundle import Bundle, fetch_bundle, list_bundles
+from ..protocol.upload_pack import GitProtocolV2Client
+from .fetch import (
+    NativePackStore,
+    ObjectSet,
+    fetch_pack_set,
+    missing_delta_bases,
+    pack_checksum,
+)
+
+if TYPE_CHECKING:
+    from ...ops import NativeGitResult
+    from ...progress import ProgressCallback
+
+__all__ = ["BundlePrerequisiteError", "apply_bundle", "clone_with_bundle"]
+
+_TYPE_NUMBER = {b"commit": 1, b"tree": 2, b"blob": 3, b"tag": 4}
+_REF_PART = re.compile(r"^[^\x00-\x20\x7f~^:?*\[\\]+$")
+
+
+class BundlePrerequisiteError(ObjectNotFoundError):
+    """The bundle is incremental and the repository lacks objects it is built on.
+
+    ``missing`` lists the absent object ids. The remedy is to apply the bundle that holds them first (bundles
+    listed by a server carry a ``creationToken``: apply in that order) or to fetch the history they belong to.
+    """
+
+    kind = "bundle-prerequisite"
+
+    def __init__(self, missing: list[str]) -> None:
+        self.missing = list(missing)
+        shown = ", ".join(missing[:5]) + (
+            f" and {len(missing) - 5} more" if len(missing) > 5 else ""
+        )
+        super().__init__(
+            f"the bundle requires {len(missing)} object(s) this repository does not have: {shown}; "
+            "apply the bundle that contains them first, or fetch the earlier history"
+        )
+
+
+# ----------------------------------------------------------------------
+# object lookup in the repository
+# ----------------------------------------------------------------------
+
+
+def _pack_oids(pack_dir: pathlib.Path) -> set[str]:
+    oids: set[str] = set()
+    for idx in pack_dir.glob("pack-*.idx"):
+        if idx.with_suffix(".pack").exists():
+            oids.update(PackIndex(idx).oids)
+    return oids
+
+
+def _read_loose(objects_dir: pathlib.Path, oid: str) -> tuple[int, bytes] | None:
+    path = objects_dir / oid[:2] / oid[2:]
+    if not path.is_file():
+        return None
+    try:
+        raw = zlib.decompress(path.read_bytes())
+    except (OSError, zlib.error):
+        return None
+    nul = raw.find(b"\0")
+    kind, _, _size = raw[:nul].partition(b" ")
+    number = _TYPE_NUMBER.get(kind)
+    return None if number is None else (number, raw[nul + 1 :])
+
+
+def _encode_entry(obj_type: int, body: bytes) -> bytes:
+    size = len(body)
+    first = (obj_type << 4) | (size & 0x0F)
+    size >>= 4
+    out = bytearray()
+    while size:
+        out.append(first | 0x80)
+        first = size & 0x7F
+        size >>= 7
+    out.append(first)
+    return bytes(out) + zlib.compress(body)
+
+
+def _complete_thin_pack(git_dir: pathlib.Path, pack: bytes) -> bytes:
+    """Append the delta bases a pack lacks, taken from the repository, and return the self-contained pack.
+
+    Raises :class:`ObjectNotFoundError` naming the bases the repository cannot supply.
+    """
+    wanted = [oid.hex() for oid in missing_delta_bases(pack)]
+    if not wanted:
+        return pack
+    objects_dir = git_dir / "objects"
+    pack_dir = objects_dir / "pack"
+    existing = [
+        p.read_bytes()
+        for p in sorted(pack_dir.glob("pack-*.pack"))
+        if p.with_suffix(".idx").exists()
+    ]
+    in_packs = ObjectSet.from_packs(existing).objects if existing else {}
+    appended = bytearray()
+    missing: list[str] = []
+    for oid in wanted:
+        found = _read_loose(objects_dir, oid) or in_packs.get(bytes.fromhex(oid))
+        if found is None:
+            missing.append(oid)
+            continue
+        appended += _encode_entry(found[0], found[1])
+    if missing:
+        raise ObjectNotFoundError(
+            f"the pack is built on {len(missing)} object(s) the repository does not have: "
+            + ", ".join(missing[:5])
+        )
+    count = struct.unpack(">I", pack[8:12])[0] + len(wanted)
+    body = pack[:8] + struct.pack(">I", count) + pack[12:-20] + bytes(appended)
+    return body + hashlib.sha1(body).digest()
+
+
+def _verify_pack(pack: bytes) -> None:
+    if len(pack) < 32 or pack[:4] != b"PACK":
+        raise CorruptDataError("the bundle's pack is truncated or is not a pack")
+    if struct.unpack(">I", pack[4:8])[0] not in (2, 3):
+        raise CorruptDataError("the bundle's pack has an unsupported version")
+    if pack_checksum(pack) != pack[-20:]:
+        raise CorruptDataError(
+            "the bundle's pack fails its trailing checksum; it is corrupt or truncated"
+        )
+
+
+def _ref_path(git_dir: pathlib.Path, name: str, remote_name: str | None) -> pathlib.Path | None:
+    """Where a bundle ref lands, or ``None`` for a ref this installer does not write (HEAD, notes, ...)."""
+    for prefix in ("refs/heads/", "refs/tags/"):
+        if name.startswith(prefix):
+            rest = name[len(prefix) :]
+            break
+    else:
+        return None
+    parts = rest.split("/")
+    if not all(
+        _REF_PART.match(p)
+        and p not in (".", "..")
+        and not p.endswith((".lock", "."))
+        and ".." not in p
+        for p in parts
+    ):
+        raise CorruptDataError(f"the bundle names a ref that is not a valid ref name: {name!r}")
+    if remote_name is not None and prefix == "refs/heads/":
+        if not _REF_PART.match(remote_name) or remote_name in (".", ".."):
+            raise ValueError(f"not a valid remote name: {remote_name!r}")
+        return git_dir.joinpath("refs", "remotes", remote_name, *parts)
+    return git_dir.joinpath("refs", prefix.split("/")[1], *parts)
+
+
+# ----------------------------------------------------------------------
+# apply
+# ----------------------------------------------------------------------
+
+
+def apply_bundle(
+    git_dir: pathlib.Path | str,
+    bundle: Bundle,
+    *,
+    remote_name: str | None = None,
+) -> dict[str, str]:
+    """Install ``bundle`` into the repository at ``git_dir`` and return the refs written (name as written -> oid).
+
+    The order is: every prerequisite must already be present (loose or packed) or
+    :class:`BundlePrerequisiteError` is raised and nothing is written; the pack's checksum must match
+    (:class:`~aiogit.errors.CorruptDataError` otherwise); a thin pack is completed from the repository's own
+    objects; the pack and its index are written; every ref's object must be in the repository after indexing
+    (the pack files are removed again if one is not); only then are refs written. Branches go to
+    ``refs/heads/<name>``, or to ``refs/remotes/<remote_name>/<name>`` when ``remote_name`` is given; tags go to
+    ``refs/tags/``. Other refs (``HEAD``, notes) are not written.
+    """
+    git_dir = pathlib.Path(git_dir)
+    objects_dir = git_dir / "objects"
+    if not objects_dir.is_dir():
+        raise NotARepositoryError(f"{git_dir} has no objects directory; it is not a git directory")
+    pack_dir = objects_dir / "pack"
+
+    have = _pack_oids(pack_dir) if pack_dir.is_dir() else set()
+    missing = [
+        oid
+        for oid in bundle.prerequisites
+        if oid not in have and not (objects_dir / oid[:2] / oid[2:]).is_file()
+    ]
+    if missing:
+        raise BundlePrerequisiteError(missing)
+
+    targets = {name: _ref_path(git_dir, name, remote_name) for name in bundle.refs}
+
+    _verify_pack(bundle.pack_data)
+    pack = _complete_thin_pack(git_dir, bundle.pack_data)
+
+    before = set(pack_dir.glob("pack-*")) if pack_dir.is_dir() else set()
+    store = NativePackStore(pack_dir)
+    pack_path, idx_path = store.save(pack)
+    try:
+        held = set(PackIndex(idx_path).oids) | have
+        absent = [
+            oid
+            for oid in bundle.refs.values()
+            if oid not in held and not (objects_dir / oid[:2] / oid[2:]).is_file()
+        ]
+        if absent:
+            raise CorruptDataError(
+                f"the bundle names {len(absent)} ref tip(s) that its pack does not contain: "
+                + ", ".join(absent[:5])
+            )
+    except BaseException:
+        # remove only what this call wrote: a pack with the same name may predate it
+        for written_path in (pack_path, idx_path):
+            if written_path not in before:
+                written_path.unlink(missing_ok=True)
+        raise
+
+    written: dict[str, str] = {}
+    for name, path in targets.items():
+        if path is None:
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(bundle.refs[name].encode("ascii") + b"\n")
+        written[str(path.relative_to(git_dir).as_posix())] = bundle.refs[name]
+    return written
+
+
+# ----------------------------------------------------------------------
+# clone
+# ----------------------------------------------------------------------
+
+
+def _header_size(bundle: Bundle) -> int:
+    """An estimate of the bytes a bundle's text header took, for the shared download budget."""
+    return (
+        16
+        + sum(len(k) + len(v) + 2 for k, v in bundle.capabilities.items())
+        + sum(len(n) + 42 for n in bundle.refs)
+        + 82 * len(bundle.prerequisites)
+        + 1
+    )
+
+
+def _creation_key(index_and_info: tuple[int, object]) -> tuple[int, int]:
+    index, info = index_and_info
+    token = getattr(info, "extra", {}).get("creationToken", "")
+    return (int(token) if token.isdigit() else index, index)
+
+
+async def clone_with_bundle(
+    repo_url: str,
+    dest: pathlib.Path,
+    timeout: int = 300,
+    checkout: bool = True,
+    on_progress: ProgressCallback | None = None,
+    *,
+    token: str | None = None,
+    auto_resolve_token: bool = True,
+    max_bytes: int | None = None,
+    require_filter: bool = True,
+) -> NativeGitResult:
+    """Clone ``repo_url`` into ``dest``, downloading the bundles the server lists instead of a full pack.
+
+    With ``bundle.mode=all`` every listed bundle is downloaded in creation order (``creationToken``, else listing
+    order); with ``any``, one. ``max_bytes`` bounds all downloads together (bundles, then the incremental fetch):
+    past it the result fails with :class:`~aiogit.errors.SizeLimitError`. The header share of the budget is an
+    estimate. What the bundles lack is fetched with their tips as ``have`` lines. A server that does not
+    advertise ``bundle-uri`` or lists none gets a plain :func:`aiogit.ops.clone`.
+    """
+    from ... import ops  # a module-level import would be circular
+    from ...auth.credentials import CredentialManager
+    from ...progress import ProgressTracker
+
+    if token is None and auto_resolve_token:
+        token = CredentialManager().get_token_for_url(repo_url)
+
+    async def plain() -> NativeGitResult:
+        return await ops.clone(
+            repo_url,
+            dest,
+            timeout=timeout,
+            checkout=checkout,
+            on_progress=on_progress,
+            token=token,
+            auto_resolve_token=False,
+            max_bytes=max_bytes,
+            require_filter=require_filter,
+        )
+
+    client = GitProtocolV2Client(
+        repo_url, timeout=timeout, token=token, require_filter=require_filter
+    )
+    try:
+        listed = await list_bundles(client)
+    except AiogitError:
+        return await plain()
+    if not listed.bundles:
+        return await plain()
+
+    tracker = ProgressTracker(on_progress, url=repo_url)
+    try:
+        refs = await ops.ls_remote_or_raise(
+            repo_url, timeout, token=token, auto_resolve_token=False
+        )
+        tracker.discovered(len(refs))
+        branch, head_oid = ops._pick_branch(refs)
+        if not head_oid:
+            return ops._failure(AiogitError("no HEAD ref in the advertisement"), url=repo_url)
+
+        ordered = [info for _, info in sorted(enumerate(listed.bundles), key=_creation_key)]
+        if listed.settings.get("mode", "all") != "all":
+            ordered = ordered[:1]
+
+        git_dir = await ops._init_repo_layout(dest, repo_url)
+        remaining = max_bytes
+        tips: set[str] = set()
+        for info in ordered:
+            bundle = await fetch_bundle(
+                info.uri, max_bytes=remaining, timeout=timeout, token=token, repo_url=repo_url
+            )
+            if remaining is not None:
+                remaining = max(remaining - len(bundle.pack_data) - _header_size(bundle), 0)
+            written = apply_bundle(git_dir, bundle, remote_name="origin")
+            tips.update(written.values())
+            tips.update(bundle.refs.values())
+
+        pack_dir = git_dir / "objects" / "pack"
+        if head_oid not in _pack_oids(pack_dir):
+            fetcher = GitProtocolV2Client(
+                repo_url,
+                timeout=timeout,
+                progress=tracker,
+                token=token,
+                max_bytes=remaining,
+                require_filter=require_filter,
+            )
+            try:
+                result = await fetcher.fetch(want_oids=[head_oid], have_oids=sorted(tips))
+                extra = _complete_thin_pack(git_dir, result.pack_data)
+                NativePackStore(pack_dir).save(extra)
+            except (EmptyPackError, ObjectNotFoundError):
+                # the server's answer cannot be completed from what we hold: take the whole history instead
+                ops._clear_pack_dir(git_dir)
+                packs, _ = await fetch_pack_set(
+                    repo_url,
+                    [head_oid],
+                    timeout=timeout,
+                    progress=tracker,
+                    token=token,
+                    max_bytes=remaining,
+                    require_filter=require_filter,
+                )
+                NativePackStore(pack_dir).save(packs[0], extra_packs=packs[1:])
+
+        packs = [p.read_bytes() for p in sorted(pack_dir.glob("pack-*.pack"))]
+        ops._write_ref(git_dir / "refs" / "heads" / branch, head_oid)
+        ops._write_ref(git_dir / "refs" / "remotes" / "origin" / branch, head_oid)
+        ops._write_ref(git_dir / "HEAD", f"ref: refs/heads/{branch}")
+
+        object_count = len(set(_pack_oids(pack_dir)))
+        if checkout:
+            object_count = await ops._fill_missing_and_checkout(
+                repo_url,
+                git_dir,
+                head_oid,
+                dest,
+                packs,
+                timeout,
+                progress=tracker,
+                max_bytes=remaining,
+                require_filter=require_filter,
+            )
+        tracker.done(object_count)
+        return ops.NativeGitResult(
+            success=True,
+            output=f"cloned {repo_url} to {dest} through {len(ordered)} bundle(s)",
+            error="",
+            returncode=0,
+            commit_oid=head_oid,
+            pack_size=sum(map(len, packs)),
+            object_count=object_count,
+        )
+    except Exception as exc:
+        return ops._failure(exc, url=repo_url)
