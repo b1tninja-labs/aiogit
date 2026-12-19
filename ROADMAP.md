@@ -50,7 +50,7 @@ local repository, 11 verify failed, 12 no git binary, 13 clone-many partial.
 
 ## Later
 
-- [ ] Commit graph traversal (`rev-list` equivalent)
+- [x] Commit graph traversal (`rev-list` equivalent)
 - [ ] Incremental fetch against a local repository
 - [ ] Object writing, if authoring history ever becomes a goal
 - [x] Connection reuse: `GitProtocolV2Client` and `GitHTTPClient` take `session=` or `async with client:`; the capability advertisement is cached per client; `clone` and `fetch_pack_set` run over one session (`tests/test_connection_reuse.py`)
