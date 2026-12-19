@@ -274,13 +274,6 @@ async def test_clone_many_with_an_empty_list_is_a_usage_error(tmp_path) -> None:
 # --------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AiogitError,
-    reason="ProgressTracker.emit passes refs=/pack_bytes=/missing=/objects= to Progress, which has no "
-    "such fields, so any callback turns the fetch into a TypeError. Fix in progress.py "
-    "(put them in Progress.extras); then drop this marker and the _progress_works probe in cli.py.",
-)
 async def test_pack_packets_reach_a_progress_callback_through_the_protocol_client() -> None:
     """ROADMAP item 4: a fetch reports each side-band packet, with a running byte total."""
     events: list[Progress] = []
@@ -296,17 +289,19 @@ async def test_pack_packets_reach_a_progress_callback_through_the_protocol_clien
     assert tracker.bytes_downloaded == 150
 
 
-async def test_a_clone_without_working_progress_says_so_instead_of_crashing(
+async def test_a_clone_always_hands_the_library_a_progress_printer_unless_quiet(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
+    seen: list[object] = []
+
     async def fake_clone(url: str, dest: object, **kwargs: object) -> ops.NativeGitResult:
-        assert kwargs["on_progress"] is None
+        seen.append(kwargs["on_progress"])
         return ops.NativeGitResult(True, "", "", 0, commit_oid=OID)
 
     monkeypatch.setattr(ops, "clone_or_raise", fake_clone)
-    monkeypatch.setattr(cli, "_progress_works", lambda: False)
-    code, _, err = await _run("clone", "http://x/r.git", str(tmp_path / "c"))
-    assert code == 0 and "progress output is unavailable" in err
+    assert (await _run("clone", "http://x/r.git", str(tmp_path / "c")))[0] == 0
+    assert (await _run("clone", "-q", "http://x/r.git", str(tmp_path / "d")))[0] == 0
+    assert isinstance(seen[0], cli._ProgressPrinter) and seen[1] is None
 
 
 def test_the_progress_printer_writes_a_line_per_phase_change_when_not_a_terminal() -> None:

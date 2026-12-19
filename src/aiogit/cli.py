@@ -23,7 +23,7 @@ from typing import TextIO
 from . import __version__, ops
 from .core.repository.checkout import ObjectExtractor, WorkingDirectoryChecker
 from .errors import AiogitError, NotARepositoryError
-from .progress import PHASE_DONE, Progress, ProgressTracker
+from .progress import PHASE_DONE, Progress
 
 EXIT_OK = 0
 EXIT_ERROR = 1  # an AiogitError with no more specific code
@@ -121,26 +121,8 @@ class _ProgressPrinter:
             self._open_line = False
 
 
-def _progress_works() -> bool:
-    """Whether the library can deliver progress events at all.
-
-    ``ProgressTracker.emit`` builds a ``Progress`` from keyword arguments (``refs``, ``pack_bytes``,
-    ``missing``, ``objects``) that ``Progress`` does not accept, so with any callback attached an operation
-    dies with a ``TypeError``. Probe for that instead of assuming it, so progress switches itself on once the
-    library is fixed.
-    """
-    try:
-        ProgressTracker(lambda event: None).discovered(0)
-    except TypeError:
-        return False
-    return True
-
-
 def _make_printer(args: argparse.Namespace, err: TextIO) -> _ProgressPrinter | None:
     if args.quiet:
-        return None
-    if not _progress_works():
-        print("aiogit: note: progress output is unavailable in this build of the library", file=err)
         return None
     return _ProgressPrinter(err)
 

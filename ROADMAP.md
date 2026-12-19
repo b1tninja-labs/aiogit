@@ -26,16 +26,14 @@ See CLI.md for the full reasoning. In order:
 2. [x] Fix the version mismatch — both say 0.2.0
 3. [x] Replace the bare `except Exception` with a real error taxonomy
        (`aiogit/errors.py`); every failure now has a `kind` and a message
-4. [ ] Progress callbacks for `fetch_pack_set` — wired but broken. `clone`,
-       `fetch` and `fetch_pack_set` take `on_progress`/`progress`, and
-       `GitProtocolV2Client` reports each side-band packet, but
-       `ProgressTracker.emit` passes `refs=`, `pack_bytes=`, `missing=` and
-       `objects=` to `Progress`, which has no such fields, so any callback turns
-       the operation into a `TypeError`. No test exercised it. Fix in
-       `progress.py` (put them in `Progress.extras`); the strict-xfail test
-       `test_pack_packets_reach_a_progress_callback_through_the_protocol_client`
-       then starts passing and must lose its marker. Until then the CLI probes
-       for the bug and runs without progress output, saying so.
+4. [x] Progress callbacks for `fetch_pack_set`. `clone`, `fetch` and
+       `fetch_pack_set` take `on_progress`/`progress`, and
+       `GitProtocolV2Client` reports each side-band packet. `refs`,
+       `pack_bytes`, `missing` and `objects` travel in `Progress.extras`; a
+       callback that raises is swallowed. Pinned by
+       `tests/test_progress.py` and
+       `test_pack_packets_reach_a_progress_callback_through_the_protocol_client`.
+       The CLI always shows progress unless `--quiet`.
 5. [x] `cli.py` with `ls-remote`, `clone`, `info`, `verify`
        (`tests/test_cli.py`)
 6. [x] `[project.scripts]` entry point: `aiogit = "aiogit.cli:main"`
