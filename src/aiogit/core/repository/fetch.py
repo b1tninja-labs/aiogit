@@ -472,6 +472,25 @@ def _read_deflated(data: bytes, pos: int, expected: int | None = None) -> tuple[
         consumed += len(chunk)
 
 
+def _max_delta_output(instruction_bytes: int, base_len: int) -> int:
+    """The most bytes ``instruction_bytes`` bytes of git delta instructions can produce from a ``base_len`` base.
+
+    A copy is a command byte (high bit set) followed by the operand bytes its low bits select: bits 0-3 pick offset
+    bytes, bits 4-6 pick the bytes of the size, whose weights are 1, 0x100 and 0x10000, and a size of 0 means
+    0x10000. So the cheapest copies are one byte (``0x80``: 0x10000 bytes) and two bytes (``0xC0 0xFF``: size
+    0xFF0000, nearly 16 MiB); three selected size bytes make 0xFFFF00 and four 0xFFFFFF, which is less per byte than
+    two copies of two. A copy cannot read past the base, so none yields more than ``base_len``. An insert takes at
+    most 127 literal bytes with one command byte. The best use of the bytes is all pairs (and one single if odd), all
+    singles, or all inserts; the largest of the three bounds every mix.
+    """
+    one = min(0x10000, base_len)
+    two = min(0xFF0000, base_len)
+    pairs = (instruction_bytes // 2) * two + (instruction_bytes % 2) * one
+    singles = instruction_bytes * one
+    inserts = instruction_bytes * 127 // 128
+    return max(pairs, singles, inserts)
+
+
 def _apply_delta(base: bytes, delta: bytes, *, max_output: int | None = None) -> bytes:
     """Apply a git delta to ``base`` and return the reconstructed object.
 
@@ -488,11 +507,13 @@ def _apply_delta(base: bytes, delta: bytes, *, max_output: int | None = None) ->
             f"delta was made against a {src_size}-byte base but the base is {len(base)} bytes"
         )
 
-    # Every opcode is at least one byte and yields at most 0x10000, so a larger declared target is a lie
-    # that would otherwise only be caught after the output was built.
-    if target_size > len(delta) * 0x10000:
+    # What the instructions that remain can produce at most: a larger declared target is a lie that would
+    # otherwise only be caught after the output was built.
+    ceiling = _max_delta_output(len(delta) - pos, len(base))
+    if target_size > ceiling:
         raise CorruptDataError(
-            f"a {len(delta)}-byte delta cannot produce the {target_size} bytes it declares"
+            f"a {len(delta)}-byte delta cannot produce the {target_size} bytes it declares "
+            f"(at most {ceiling} from a {len(base)}-byte base)"
         )
 
     if max_output is not None and target_size > max_output:

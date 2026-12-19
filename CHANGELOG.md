@@ -41,6 +41,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A valid delta could be refused as a lie: `_apply_delta` rejected any target over 65,536 bytes per delta byte, but a
+  two-byte copy instruction (`0xC0 0xFF`) copies 16,711,680 bytes, so a dozen bytes of copies may rebuild tens of
+  megabytes. The bound is now what the instruction bytes can make from the base at hand (pairs of two-byte copies,
+  one-byte copies or inserts of 127 bytes, none past the base's length), and a larger declared target is still
+  `CorruptDataError` before anything is allocated.
 - `WorkingDirectoryChecker.get_current_commit` read HEAD and the ref with the locale's encoding and followed any
   `ref:` target, so `ref: ../../x` or an absolute path read a file outside the git directory, and a non-UTF-8
   file raised `UnicodeDecodeError`. A target must now be a plain `refs/` path that stays inside the git directory,
