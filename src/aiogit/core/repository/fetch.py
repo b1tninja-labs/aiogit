@@ -624,7 +624,7 @@ def _encode_idx(
     # Offsets. 31-bit inline; larger offsets go in the 64-bit table.
     large: list[int] = []
     for _oid, _crc, off in indexed:
-        if off & 0x80000000:
+        if off >= 0x80000000:
             idx.extend(struct.pack(">I", 0x80000000 | len(large)))
             large.append(off)
         else:
