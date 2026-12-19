@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import pytest
 
+from aiogit.errors import ConfigurationError
+
 from aiogit.auth.base import CredentialSource
 from aiogit.auth.credentials import (
     CredentialConfig,
@@ -302,7 +304,7 @@ class TestCredentialManager:
         """Raises error for invalid source type."""
         config = CredentialConfig(sources=[123])  # type: ignore
 
-        with pytest.raises(ValueError):
+        with pytest.raises(ConfigurationError):
             CredentialManager(config)
 
 

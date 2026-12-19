@@ -58,6 +58,8 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse
 
+from ..errors import ConfigurationError
+
 # Import CredentialSource from base to break circular imports
 from .base import CredentialSource, normalize_token
 
@@ -136,7 +138,11 @@ class CredentialManager:
             elif isinstance(source_spec, CredentialSource):
                 sources.append(source_spec)
             else:
-                raise ValueError(f"Invalid source specification: {source_spec}")
+                # Name the type, not the value: a source object's repr is its author's to leak.
+                raise ConfigurationError(
+                    f"invalid credential source of type {type(source_spec).__name__}: "
+                    "use a name ('env', 'gh_cli', 'keyring') or a CredentialSource instance"
+                )
         return sources
 
     def _create_source_from_name(self, name: str) -> CredentialSource | None:

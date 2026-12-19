@@ -67,6 +67,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `CredentialConfig.cache_ttl` was documented and ignored; a cached token now expires after that many seconds
   (0, the default, still means never).
 
+### Changed
+- A `CredentialConfig` source that is neither a name nor a `CredentialSource` raises `ConfigurationError` (an
+  `AiogitError`) instead of `ValueError`, and the message names the type rather than the value.
+
 ## [0.3.0] - 2026-12-19
 
 ### Added
