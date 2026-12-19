@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import stat
 import struct
 import zlib
@@ -41,6 +42,9 @@ _FILE_MODES = {MODE_BLOB, MODE_EXEC, MODE_SYMLINK}
 # well-known digest -- so a tree may reference it with no pack containing it.
 # Treating it as missing leaves files absent from the working tree.
 EMPTY_BLOB_OID = "e69de29bb2d1d6434b8b5ae96ce6502e1be9d9c4"
+
+_OID_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
+_HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
 
 
 @dataclass
@@ -167,6 +171,8 @@ class ObjectExtractor:
         # it without any pack containing it.
         if oid == EMPTY_BLOB_OID:
             return b""
+        if not _OID_RE.match(oid):
+            return None
 
         data = self._loose_object(oid)
         if data is not None:
@@ -255,7 +261,12 @@ class ObjectExtractor:
         header = data.split(b"\n\n", 1)[0]
         for line in header.split(b"\n"):
             if line.startswith(b"tree "):
-                return line[5:].decode("ascii").strip()
+                tree = line[5:].decode("ascii", "replace").strip()
+                if not _HEX_RE.match(tree):
+                    raise CorruptDataError(
+                        f"commit names {tree[:80]!r} as its tree, which is not an object id"
+                    )
+                return tree
         return None
 
     # ------------------------------------------------------------------

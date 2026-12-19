@@ -674,3 +674,68 @@ def test_mutated_pack_file_only_raises_aiogit_errors(tmp_path: Any, seed: int) -
                 pack.read_object(offset)
 
         only_aiogit(read_all)
+
+
+# --------------------------------------------------------------------------
+# checkout: objects, commits, trees and the index
+# --------------------------------------------------------------------------
+
+
+def _loose(git_dir: Any, kind: bytes, body: bytes, oid: str | None = None) -> str:
+    """Store a loose object. Git does not check a loose object against its name, so ``oid`` may be any."""
+    import hashlib
+    import zlib
+
+    raw = kind + b" %d\0" % len(body) + body
+    oid = oid or hashlib.sha1(raw).hexdigest()
+    path = git_dir / "objects" / oid[:2] / oid[2:]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(zlib.compress(raw))
+    return oid
+
+
+def _entry(mode: str, name: bytes, oid: str) -> bytes:
+    return mode.encode() + b" " + name + b"\0" + bytes.fromhex(oid)
+
+
+def _extractor(tmp_path: Any) -> Any:
+    from aiogit.core.repository.checkout import ObjectExtractor
+
+    git_dir = tmp_path / ".git"
+    (git_dir / "objects").mkdir(parents=True)
+    return ObjectExtractor(git_dir)
+
+
+def test_parse_commit_reads_the_tree_and_tolerates_a_missing_blank_line(tmp_path: Any) -> None:
+    ex = _extractor(tmp_path)
+    assert ex.parse_commit(b"tree " + OID_A.encode() + b"\nauthor x\n\nmsg") == OID_A
+    assert ex.parse_commit(b"tree " + OID_A.encode()) == OID_A  # no blank line, no message
+    assert (
+        ex.parse_commit(b"author x\n\ntree " + OID_A.encode()) is None
+    )  # the tree line is after the header
+    assert ex.parse_commit(b"") is None
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        b"tree \xff\xfe",
+        b"tree zz",
+        b"tree ../../etc/passwd",
+        b"tree " + b"a" * 39 + b"g",
+        b"tree " + b"\xc3\xa9" * 20,
+    ],
+)
+def test_a_commit_whose_tree_line_is_not_an_object_id_is_corrupt_data(
+    tmp_path: Any, line: bytes
+) -> None:
+    with pytest.raises(CorruptDataError):
+        _extractor(tmp_path).parse_commit(line + b"\n\nmsg")
+
+
+async def test_extract_object_answers_none_for_a_name_that_is_not_an_object_id(
+    tmp_path: Any,
+) -> None:
+    ex = _extractor(tmp_path)
+    for name in ("", "zz", "../../x", "a" * 39, "a" * 41, "g" * 40, "ab\0cd" + "a" * 35, "é" * 40):
+        assert await ex.extract_object(name) is None
