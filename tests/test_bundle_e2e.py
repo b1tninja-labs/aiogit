@@ -486,3 +486,67 @@ async def test_a_bundle_that_404s_mid_list_stops_the_clone_with_nothing_half_app
         _fsck_sha1(dest)
     finally:
         await server.close()
+
+
+# ------------------------------------------------------------------ (5) odd chains
+
+
+async def test_an_unreachable_prerequisite_mid_chain_stops_there_naming_the_ids(
+    tmp_path: pathlib.Path,
+) -> None:
+    repo, (c1, c2, c3) = _history()
+    # a history the server and the other bundles never had
+    other = FakeRepo()
+    f1 = other.commit(other.snapshot({"x": b"x\n"}), [], "foreign", 1_400_000_000)
+    other.set_branch("main", f1)
+    f2 = other.commit(other.snapshot({"x": b"y\n"}), [f1], "foreign 2", 1_400_000_100)
+    other.set_branch("main", f2)
+    files = {
+        "a": make_bundle(repo, {"refs/heads/main": c1}),
+        "b": make_bundle(other, {"refs/heads/main": f2}, prerequisites=[f1]),
+        "c": make_bundle(repo, {"refs/heads/main": c3}, prerequisites=[c2]),
+    }
+    fake, server = await serve(
+        {NAME: repo}, files=files, entries=[("a", "a", 1), ("b", "b", 2), ("c", "c", 3)]
+    )
+    dest = tmp_path / "w"
+    try:
+        result = await clone_with_bundle(fake.url(NAME), dest, auto_resolve_token=False)
+    finally:
+        await server.close()
+    assert not result.success and result.error_kind == "bundle-prerequisite"
+    assert f1 in result.error
+    assert fake.downloads == ["a", "b"]
+    git_dir = dest / ".git"
+    assert len(list((git_dir / "objects" / "pack").glob("*.idx"))) == 1
+    assert list_refs(git_dir, ("refs/heads/",)) == {}
+
+
+async def test_a_clone_through_duplicated_bundles_succeeds(
+    tmp_path: pathlib.Path,
+) -> None:
+    repo, (c1, c2, c3) = _history()
+    full = make_bundle(repo, {"refs/heads/main": c1})
+    inc = make_bundle(repo, {"refs/heads/main": c2}, prerequisites=[c1])
+    fake, server = await serve(
+        {NAME: repo},
+        files={"full": full, "inc": inc},
+        # the full bundle is listed twice under two ids, and the incremental one twice
+        entries=[
+            ("a", "full", 1),
+            ("a2", "full", 2),
+            ("b", "inc", 3),
+            ("b2", "inc", 4),
+        ],
+    )
+    dest = tmp_path / "w"
+    try:
+        result = await clone_with_bundle(fake.url(NAME), dest, auto_resolve_token=False)
+    finally:
+        await server.close()
+    assert result.success, result.error
+    assert fake.downloads == ["full", "full", "inc", "inc"]
+    assert result.commit_oid == c3
+    assert len(fake.requests_for("fetch")) == 1  # only c3 was missing
+    assert (dest / "f2.txt").read_bytes() == b"file 2\n"
+    _fsck_sha1(dest)
