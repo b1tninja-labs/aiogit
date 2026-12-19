@@ -14,7 +14,7 @@ import shutil
 import subprocess
 
 import pytest
-from conftest import BLOB, REF_DELTA, FakeRepo, PackEntry, _make_delta, assemble_pack
+from conftest import BLOB, OFS_DELTA, REF_DELTA, FakeRepo, PackEntry, _make_delta, assemble_pack
 
 from aiogit import clone, fetch_or_raise
 from aiogit.core.protocol.upload_pack import FetchResult, GitProtocolV2Client
@@ -198,3 +198,38 @@ def test_a_ref_delta_whose_base_is_later_in_the_pack_resolves() -> None:
         if o in {entries[0].oid, entries[1].oid}
     } == built
     assert build_pack_index(pack)[:4] == b"\xfftOc"
+
+
+def test_a_ref_delta_chain_resolves_in_any_order() -> None:
+    entries, oids = _chain()
+    for order in ([0, 1, 2], [2, 1, 0], [1, 2, 0]):
+        pack = assemble_pack([entries[i] for i in order])
+        got = ObjectSet.from_packs([pack]).objects
+        assert {oid.hex(): body for oid, (_k, body) in got.items()} == oids, order
+        assert missing_delta_bases(pack) == [], order
+        assert build_pack_index(pack)
+
+
+def test_only_a_base_the_pack_cannot_supply_is_missing() -> None:
+    entries, _ = _chain()
+    absent = b"somewhere else " * 20
+    target = absent + b"edited\n"
+    thin = PackEntry(REF_DELTA, _make_delta(absent, target), _oid(target), base=_oid(absent))
+    pack = assemble_pack([*entries, thin])
+
+    assert missing_delta_bases(pack) == [bytes.fromhex(_oid(absent))]
+
+
+def test_a_delta_against_an_ofs_delta_in_the_pack_is_not_thin() -> None:
+    a = b"alpha " * 50
+    b_ = a + b"beta\n"
+    c = b_ + b"gamma\n"
+    pack = assemble_pack(
+        [
+            PackEntry(BLOB, a, _oid(a)),
+            PackEntry(OFS_DELTA, _make_delta(a, b_), _oid(b_), base=_oid(a)),
+            PackEntry(REF_DELTA, _make_delta(b_, c), _oid(c), base=_oid(b_)),
+        ]
+    )
+
+    assert missing_delta_bases(pack) == []

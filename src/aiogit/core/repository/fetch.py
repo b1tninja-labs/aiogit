@@ -582,13 +582,8 @@ def missing_delta_bases(pack_data: bytes) -> list[bytes]:
     which OIDs to ask for.
     """
     entries = _walk_pack_entries(pack_data)
-    present: set[bytes] = set()
-
-    for entry in entries:
-        if entry.obj_type in (OBJ_OFS_DELTA, OBJ_REF_DELTA):
-            continue
-        kind = _git_type(entry.obj_type)
-        present.add(_hash_object(kind, entry.data))
+    # A delta in the pack is a base too, once it resolves: a REF_DELTA chain names each link by oid.
+    present = set(ObjectSet.from_packs([pack_data]).objects)
 
     return [
         entry.base_oid
