@@ -46,9 +46,8 @@ class BundleList:
 
     settings: dict[str, str] = field(default_factory=dict)
     bundles: list[BundleInfo] = field(default_factory=list)
-    received_bytes: int = (
-        0  # the exact size of the list file as downloaded; 0 when parsed from text
-    )
+    # the exact size of the list file as downloaded; 0 when parsed from text
+    received_bytes: int = 0
 
 
 @dataclass
@@ -70,9 +69,18 @@ class Bundle:
     refs: dict[str, str]  # ref name -> object id
     prerequisites: list[str]  # object ids the receiver must already have
     pack_data: bytes
-    received_bytes: int = (
-        0  # the exact size of the file as downloaded; 0 for a bundle parsed from memory
-    )
+    # the exact size of the file as downloaded; 0 for a bundle parsed from memory
+    received_bytes: int = 0
+
+    @property
+    def object_format(self) -> str:
+        """The hash algorithm of the bundle's objects (``@object-format``; a v2 bundle is always ``sha1``)."""
+        return self.capabilities.get("object-format") or "sha1"
+
+    @property
+    def filter(self) -> str | None:
+        """The partial-clone filter the bundle was made with (``@filter``, v3), or ``None`` for a full bundle."""
+        return self.capabilities.get("filter") or None
 
 
 def parse_bundle_list(lines: list[str]) -> BundleList:

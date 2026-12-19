@@ -252,7 +252,9 @@ class _Server:
         return web.Response(body=body + FLUSH_PKT)
 
     async def upload_pack(self, request: web.Request) -> web.Response:
-        data = await request.read()
+        return await self.upload_pack_from(await request.read())
+
+    async def upload_pack_from(self, data: bytes) -> web.Response:
         if b"command=bundle-uri" in data:
             body = encode_pkt(b"bundle.version=1\n") + encode_pkt(b"bundle.mode=all\n")
             for name in self.bundles:
@@ -371,3 +373,66 @@ async def test_a_server_that_lists_no_bundle_gets_a_plain_clone(
             await server.close()
         assert result.output == "plain"
     assert len(seen) == 2
+
+
+def _v3(refs: dict[str, str], pack: bytes, caps: str) -> bytes:
+    head = b"# v3 git bundle\n" + caps.encode()
+    head += b"".join(f"{o} {n}\n".encode() for n, o in refs.items()) + b"\n"
+    return head + pack
+
+
+def test_a_bundle_of_another_object_format_is_refused_and_nothing_is_written(
+    tmp_path: pathlib.Path,
+) -> None:
+    from aiogit import ProtocolError
+
+    h = _History()
+    git_dir = _git_dir(tmp_path)
+    bundle = parse_bundle(
+        _v3({"refs/heads/main": h.c1_oid}, h.first_pack(), "@object-format=sha256\n")
+    )
+    with pytest.raises(ProtocolError, match="sha256 but the repository uses sha1"):
+        apply_bundle(git_dir, bundle)
+    assert list((git_dir / "objects" / "pack").iterdir()) == []
+    assert not (git_dir / "refs" / "heads" / "main").exists()
+    # the repository's own format may come from its config, or from the caller
+    (git_dir / "config").write_text("[extensions]\n\tobjectformat = sha256\n")
+    with pytest.raises(ProtocolError, match="sha1 but the repository uses sha256"):
+        apply_bundle(git_dir, parse_bundle(_bundle({"refs/heads/main": h.c1_oid}, h.first_pack())))
+    sha1 = parse_bundle(_v3({"refs/heads/main": h.c1_oid}, h.first_pack(), "@object-format=sha1\n"))
+    assert apply_bundle(git_dir, sha1, object_format="sha1")
+
+
+async def test_a_blob_none_bundle_clone_checks_out_through_the_fill_rounds(
+    tmp_path: pathlib.Path,
+) -> None:
+    from aiogit.core.protocol.pkt_line import FLUSH_PKT, encode_pkt
+
+    h = _History()
+    # commits and trees only: the bundle was made with a blob:none filter
+    pack = _pack([_full(b"tree", h.tree), _full(b"commit", h.c1), _full(b"commit", h.c2)])
+    bundle = _v3({"refs/heads/main": h.c2_oid}, pack, "@object-format=sha1\n@filter=blob:none\n")
+
+    class _Blobless(_Server):
+        async def upload_pack(self, request: web.Request) -> web.Response:
+            data = await request.read()
+            if b"command=bundle-uri" in data:
+                return await super().upload_pack_from(data)
+            self.fetches.append(data)
+            assert f"want {h.blob_oid}".encode() in data
+            payload = _pack([_full(b"blob", h.blob)])
+            body = encode_pkt(b"packfile\n") + encode_pkt(b"\x01" + payload) + FLUSH_PKT
+            return web.Response(body=body)
+
+    site = _Blobless(h, {"base": bundle})
+    server = await _serve(site)
+    try:
+        result = await clone_with_bundle(
+            f"http://{server.host}:{server.port}/r", tmp_path / "w", auto_resolve_token=False
+        )
+    finally:
+        await server.close()
+    assert result.success, result.error
+    assert (tmp_path / "w" / "a.txt").read_bytes() == h.blob
+    assert "filter blob:none" in result.output and "fetched from the server" in result.output
+    assert len(site.fetches) == 1  # only the fill round asked for anything

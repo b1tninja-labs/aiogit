@@ -161,6 +161,16 @@ def _verify_pack(pack: bytes) -> None:
         )
 
 
+def _repo_object_format(git_dir: pathlib.Path) -> str:
+    """The repository's hash algorithm: ``extensions.objectformat`` from its config, else ``sha1``."""
+    try:
+        text = (git_dir / "config").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return "sha1"
+    match = re.search(r"^\s*objectformat\s*=\s*(\S+)", text, re.IGNORECASE | re.MULTILINE)
+    return match.group(1).lower() if match else "sha1"
+
+
 def _ref_path(git_dir: pathlib.Path, name: str, remote_name: str | None) -> pathlib.Path | None:
     """Where a bundle ref lands, or ``None`` for a ref this installer does not write (HEAD, notes, ...)."""
     for prefix in ("refs/heads/", "refs/tags/"):
@@ -195,6 +205,7 @@ def apply_bundle(
     bundle: Bundle,
     *,
     remote_name: str | None = None,
+    object_format: str | None = None,
 ) -> dict[str, str]:
     """Install ``bundle`` into the repository at ``git_dir`` and return the refs written (name as written -> oid).
 
@@ -205,12 +216,23 @@ def apply_bundle(
     (the pack files are removed again if one is not); only then are refs written. Branches go to
     ``refs/heads/<name>``, or to ``refs/remotes/<remote_name>/<name>`` when ``remote_name`` is given; tags go to
     ``refs/tags/``. Other refs (``HEAD``, notes) are not written.
+
+    A bundle whose ``@object-format`` differs from the repository's hash algorithm is refused with
+    :class:`~aiogit.errors.ProtocolError` before anything is written. The repository's algorithm is
+    ``object_format`` when given, else ``extensions.objectformat`` in its config, else ``sha1``.
     """
     git_dir = pathlib.Path(git_dir)
     objects_dir = git_dir / "objects"
     if not objects_dir.is_dir():
         raise NotARepositoryError(f"{git_dir} has no objects directory; it is not a git directory")
     pack_dir = objects_dir / "pack"
+
+    repo_format = object_format or _repo_object_format(git_dir)
+    if bundle.object_format != repo_format:
+        raise ProtocolError(
+            f"the bundle's objects are {bundle.object_format} but the repository uses {repo_format}; "
+            "a bundle of the other hash algorithm cannot be applied; fetch from the server instead"
+        )
 
     have = _pack_oids(pack_dir) if pack_dir.is_dir() else set()
     missing = [
@@ -450,6 +472,8 @@ async def clone_with_bundle(
 
         git_dir = await ops._init_repo_layout(dest, repo_url)
         budget = _Budget(max_bytes)
+        server_format = (await client.discover_capabilities()).get("object-format") or "sha1"
+        filters: set[str] = set()
         tips: set[str] = set()
         applied = 0
         async for bundle in _walk_bundles(
@@ -461,7 +485,11 @@ async def clone_with_bundle(
             repo_url=repo_url,
             max_bundle_bytes=max_bundle_bytes,
         ):
-            written = apply_bundle(git_dir, bundle, remote_name="origin")
+            written = apply_bundle(
+                git_dir, bundle, remote_name="origin", object_format=server_format
+            )
+            if bundle.filter:
+                filters.add(bundle.filter)
             tips.update(written.values())
             tips.update(bundle.refs.values())
             applied += 1
@@ -521,9 +549,17 @@ async def clone_with_bundle(
                 token=token,
             )
         tracker.done(object_count)
+        note = ""
+        if filters:
+            seen = ", ".join(sorted(filters))
+            note = f"; the bundles were made with filter {seen}, so the objects they omit " + (
+                "were fetched from the server during checkout"
+                if checkout
+                else "stay missing until a checkout fetches them"
+            )
         return ops.NativeGitResult(
             success=True,
-            output=f"cloned {repo_url} to {dest} through {applied} bundle(s)",
+            output=f"cloned {repo_url} to {dest} through {applied} bundle(s)" + note,
             error="",
             returncode=0,
             commit_oid=head_oid,

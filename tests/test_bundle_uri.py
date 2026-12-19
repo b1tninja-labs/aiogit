@@ -212,3 +212,15 @@ async def test_fetch_bundle_list_downloads_parses_and_is_capped() -> None:
             await fetch_bundle_list(url, max_bytes=50)
     finally:
         await server.close()
+
+
+def test_v3_capabilities_filter_and_object_format_are_read_and_defaults_apply() -> None:
+    v3 = (
+        b"# v3 git bundle\n@object-format=sha256\n@filter=blob:none\n"
+        + f"{OID} refs/heads/main\n\n".encode()
+    )
+    bundle = parse_bundle(v3 + PACK)
+    assert bundle.object_format == "sha256" and bundle.filter == "blob:none"
+    plain = parse_bundle(_bundle(2))
+    assert plain.object_format == "sha1" and plain.filter is None
+    assert parse_bundle(_bundle(3)).object_format == "sha1"
