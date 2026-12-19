@@ -784,3 +784,127 @@ async def test_a_loose_object_with_a_bad_header_is_not_returned_as_a_crash(
     await asyncio.wait_for(ex.extract_object("c" * 40), CASE_SECONDS)
     path.write_bytes(b"not zlib at all")
     assert await ex.extract_object("c" * 40) is None
+
+
+def test_parse_tree_survives_hostile_bytes(tmp_path: Any) -> None:
+    ex = _extractor(tmp_path)
+    oid = "1" * 40
+    assert [
+        e.name for e in ex.parse_tree(_entry("100644", b"a", oid) + _entry("40000", b"d", oid))
+    ] == ["a", "d"]
+    cases = [
+        b"100644 " + b"a" * 5_000_000,  # a name with no terminator
+        b"100644 a\0" + b"\x01" * 19,  # an id cut short
+        b"\0" * 1000,
+        b"no-space\0" + bytes(20),
+        b"zzz name\0" + bytes(20),  # a mode that is not octal
+        b"-1 name\0" + bytes(20),
+        b"7" * 5000 + b" name\0" + bytes(20),  # a huge mode
+        b" \0" + bytes(20) + b" \0" + bytes(20),
+    ]
+    for data in cases:
+        bounded(lambda data=data: ex.parse_tree(data))
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_mutated_tree_and_commit_only_raise_aiogit_errors(tmp_path: Any, seed: int) -> None:
+    ex = _extractor(tmp_path)
+    oid = "2" * 40
+    tree = (
+        _entry("100644", b"a.txt", oid)
+        + _entry("100755", b"run", oid)
+        + _entry("40000", b"dir", oid)
+    )
+    commit = (
+        b"tree " + oid.encode() + b"\nparent " + oid.encode() + b"\nauthor a <a@x> 1 +0000\n\nmsg\n"
+    )
+    for damaged in mutations(tree, seed, 200):
+        bounded(lambda damaged=damaged: ex.parse_tree(damaged))
+    for damaged in mutations(commit, seed, 200):
+        only_aiogit(lambda damaged=damaged: ex.parse_commit(damaged))
+
+
+async def test_a_tree_that_contains_itself_is_corrupt_data(tmp_path: Any) -> None:
+    ex = _extractor(tmp_path)
+    loop_oid = "3" * 40
+    _loose(ex.git_dir, b"tree", _entry("40000", b"again", loop_oid), oid=loop_oid)
+    with pytest.raises(CorruptDataError, match="contains itself"):
+        await asyncio.wait_for(ex._collect_tree(loop_oid, "", []), CASE_SECONDS)
+
+
+async def test_two_trees_that_contain_each_other_are_corrupt_data(tmp_path: Any) -> None:
+    ex = _extractor(tmp_path)
+    a, b = "4" * 40, "5" * 40
+    _loose(ex.git_dir, b"tree", _entry("40000", b"b", b), oid=a)
+    _loose(ex.git_dir, b"tree", _entry("40000", b"a", a), oid=b)
+    with pytest.raises(CorruptDataError):
+        await asyncio.wait_for(ex._collect_tree(a, "", []), CASE_SECONDS)
+
+
+async def test_a_tree_nested_past_the_limit_is_corrupt_data_not_a_recursion_error(
+    tmp_path: Any,
+) -> None:
+    ex = _extractor(tmp_path)
+    depth = 1200  # past Python's own recursion limit
+    names = [f"{i:040x}" for i in range(depth)]
+    for i, name in enumerate(names):
+        body = _entry("40000", b"d", names[i + 1]) if i + 1 < depth else b""
+        _loose(ex.git_dir, b"tree", body, oid=name)
+    with pytest.raises(CorruptDataError, match="nested"):
+        await asyncio.wait_for(ex._collect_tree(names[0], "", []), CASE_SECONDS)
+
+
+async def test_a_tree_that_fans_out_to_billions_of_entries_is_refused(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aiogit.core.repository import checkout
+
+    monkeypatch.setattr(checkout, "MAX_TREE_ENTRIES", 5000)
+    ex = _extractor(tmp_path)
+    depth = 60  # every level names the next one twice: 2**60 paths
+    names = [f"{i:040x}" for i in range(depth)]
+    for i, name in enumerate(names):
+        nxt = names[i + 1] if i + 1 < depth else names[-1]
+        body = _entry("40000", b"x", nxt) + _entry("40000", b"y", nxt) if i + 1 < depth else b""
+        _loose(ex.git_dir, b"tree", body, oid=name)
+    with pytest.raises(CorruptDataError, match="more than 5000"):
+        await asyncio.wait_for(ex._collect_tree(names[0], "", []), CASE_SECONDS)
+
+
+@pytest.mark.parametrize(
+    "name", [b"..", b".", b"a/b", b".git", b".GIT", b".git. ", b"x\xffy/../../z"]
+)
+async def test_a_tree_entry_that_would_leave_the_working_tree_is_refused_before_anything_is_written(
+    tmp_path: Any, name: bytes
+) -> None:
+    ex = _extractor(tmp_path)
+    blob = _loose(ex.git_dir, b"blob", b"pwned\n")
+    tree = _loose(ex.git_dir, b"tree", _entry("100644", name, blob))
+    commit = _loose(ex.git_dir, b"commit", b"tree " + tree.encode() + b"\n\nm\n")
+    dest = tmp_path / "work"
+    dest.mkdir()
+    with pytest.raises(CorruptDataError, match="cannot be checked out"):
+        await ex.checkout_commit(commit, dest)
+    assert list(dest.iterdir()) == []
+    assert sorted(p.name for p in tmp_path.iterdir()) == [".git", "work"]
+
+
+async def test_a_nested_tree_with_an_unsafe_name_is_refused(tmp_path: Any) -> None:
+    ex = _extractor(tmp_path)
+    blob = _loose(ex.git_dir, b"blob", b"x")
+    inner = _loose(ex.git_dir, b"tree", _entry("100644", b"..", blob))
+    outer = _loose(ex.git_dir, b"tree", _entry("40000", b"ok", inner))
+    with pytest.raises(CorruptDataError):
+        await ex._collect_tree(outer, "", [])
+
+
+async def test_an_ordinary_nested_tree_still_collects(tmp_path: Any) -> None:
+    ex = _extractor(tmp_path)
+    blob = _loose(ex.git_dir, b"blob", b"x")
+    inner = _loose(ex.git_dir, b"tree", _entry("100644", b"f.txt", blob))
+    outer = _loose(
+        ex.git_dir, b"tree", _entry("40000", b"d", inner) + _entry("100644", b".gitignore", blob)
+    )
+    out: list[Any] = []
+    await ex._collect_tree(outer, "", out)
+    assert [e.name for e in out] == ["d", "d/f.txt", ".gitignore"]

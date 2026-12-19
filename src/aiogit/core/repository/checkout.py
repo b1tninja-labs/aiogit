@@ -43,6 +43,22 @@ _FILE_MODES = {MODE_BLOB, MODE_EXEC, MODE_SYMLINK}
 # Treating it as missing leaves files absent from the working tree.
 EMPTY_BLOB_OID = "e69de29bb2d1d6434b8b5ae96ce6502e1be9d9c4"
 
+# A tree nested deeper than this, or holding more entries than this once every subtree is counted, is refused.
+# Real repositories stay far below both; a hostile one can reach either with a few small objects, because a loose
+# object is not checked against its name and one tree may be named by many entries.
+MAX_TREE_DEPTH = 256
+MAX_TREE_ENTRIES = 2_000_000
+
+
+def _safe_component(name: str) -> bool:
+    """False for a path component that would leave the working tree or reach into ``.git`` when written."""
+    if name in ("", ".", "..") or "\0" in name or "/" in name:
+        return False
+    if os.name == "nt" and ("\\" in name or ":" in name):
+        return False
+    return name.rstrip(". ").casefold() != ".git"
+
+
 _OID_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
 _HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
 
@@ -327,13 +343,39 @@ class ObjectExtractor:
 
         return entries
 
-    async def _collect_tree(self, tree_oid: str, prefix: str, out: list[TreeEntry]) -> None:
-        """Every entry under a tree, each named by its full path from the root."""
-        for entry in await self.extract_tree(tree_oid):
+    async def _collect_tree(
+        self,
+        tree_oid: str,
+        prefix: str,
+        out: list[TreeEntry],
+        above: tuple[str, ...] = (),
+        memo: dict[str, list[TreeEntry]] | None = None,
+    ) -> None:
+        """Every entry under a tree, each named by its full path from the root.
+
+        ``memo`` keeps each tree's parsed entries, so a tree that many entries name is read from disk once.
+        """
+        if memo is None:
+            memo = {}
+        if tree_oid in above:
+            raise CorruptDataError(f"tree {tree_oid} contains itself")
+        if len(above) >= MAX_TREE_DEPTH:
+            raise CorruptDataError(
+                f"trees are nested more than {MAX_TREE_DEPTH} deep at {prefix!r}"
+            )
+        if tree_oid not in memo:
+            memo[tree_oid] = await self.extract_tree(tree_oid)
+        for entry in memo[tree_oid]:
+            if not _safe_component(entry.name):
+                raise CorruptDataError(
+                    f"tree {tree_oid} has an entry named {entry.name!r}, which cannot be checked out"
+                )
             rel = f"{prefix}{entry.name}" if prefix else entry.name
             out.append(_with_path(entry, rel))
+            if len(out) > MAX_TREE_ENTRIES:
+                raise CorruptDataError(f"the tree holds more than {MAX_TREE_ENTRIES} entries")
             if entry.is_tree:
-                await self._collect_tree(entry.oid, rel + "/", out)
+                await self._collect_tree(entry.oid, rel + "/", out, (*above, tree_oid), memo)
 
     async def _write_entry(
         self, dest: Path, rel: str, entry: TreeEntry, before: TreeEntry | None
