@@ -677,6 +677,7 @@ async def fetch_missing_blobs(
     max_bytes: int | None = None,
     require_filter: bool = True,
     session: aiohttp.ClientSession | None = None,
+    client: GitProtocolV2Client | None = None,
 ) -> list[bytes]:
     """Fetch objects that a shallow pack references but does not contain.
 
@@ -698,22 +699,23 @@ async def fetch_missing_blobs(
         token: Optional GitHub personal access token for private repositories.
         max_bytes: Abort with :class:`SizeLimitError` once more than this many pack bytes have arrived.
         require_filter: Raise :class:`FilterNotSupportedError` instead of dropping an unadvertised filter.
+        client: An existing client to fetch with. It keeps its cached ``info/refs`` advertisement, its session
+            and its running byte total, so ``max_bytes`` here is ignored: the client's own cap is the budget.
 
     Returns:
         Any packs the server sent in response, possibly empty. The caller
         normally stores these as loose objects rather than indexing them.
     """
-    from ..protocol.upload_pack import GitProtocolV2Client
-
-    client = GitProtocolV2Client(
-        repo_url,
-        timeout=timeout,
-        progress=progress,
-        token=token,
-        max_bytes=max_bytes,
-        require_filter=require_filter,
-        session=session,
-    )
+    if client is None:
+        client = GitProtocolV2Client(
+            repo_url,
+            timeout=timeout,
+            progress=progress,
+            token=token,
+            max_bytes=max_bytes,
+            require_filter=require_filter,
+            session=session,
+        )
     missing = [oid for oid in needed if bytes.fromhex(oid) not in have.objects]
     if not missing:
         return []
@@ -764,6 +766,7 @@ async def fetch_pack_set(
     max_bytes: int | None = None,
     require_filter: bool = True,
     session: aiohttp.ClientSession | None = None,
+    client: GitProtocolV2Client | None = None,
 ) -> tuple[list[bytes], FetchResult]:
     """Fetch a pack plus any follow-up packs needed to resolve thin deltas.
 
@@ -787,8 +790,10 @@ async def fetch_pack_set(
         token: Optional GitHub personal access token for private repositories.
         session: A caller-owned session to run every round over; without one the rounds share a session
             opened (and closed) here, so a multi-round fetch is one connection and one ``info/refs`` GET.
+        client: An existing client to run every round with, so a later step (the blob fill) can reuse its
+            advertisement, session and byte total. ``max_bytes`` and ``require_filter`` are then the client's.
     """
-    if session is None:
+    if session is None and client is None:
         async with aiohttp.ClientSession() as shared:
             return await fetch_pack_set(
                 repo_url,
@@ -803,15 +808,16 @@ async def fetch_pack_set(
                 require_filter=require_filter,
                 session=shared,
             )
-    client = GitProtocolV2Client(
-        repo_url,
-        timeout=timeout,
-        progress=progress,
-        token=token,
-        max_bytes=max_bytes,
-        require_filter=require_filter,
-        session=session,
-    )
+    if client is None:
+        client = GitProtocolV2Client(
+            repo_url,
+            timeout=timeout,
+            progress=progress,
+            token=token,
+            max_bytes=max_bytes,
+            require_filter=require_filter,
+            session=session,
+        )
 
     result = await client.fetch(
         want_oids=want_oids,

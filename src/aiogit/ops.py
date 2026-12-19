@@ -29,6 +29,7 @@ from .core.repository.fetch import (
     fetch_pack_set,
     store_loose_objects,
 )
+from .core.protocol.upload_pack import GitProtocolV2Client
 from .core.transport.http import GitHTTPClient
 from .errors import (
     AiogitError,
@@ -246,6 +247,7 @@ async def _fill_missing_and_checkout(
     max_bytes: int | None = None,
     require_filter: bool = True,
     session: aiohttp.ClientSession | None = None,
+    client: GitProtocolV2Client | None = None,
 ) -> int:
     """Check out a commit, fetching any objects the server never sent.
 
@@ -261,7 +263,9 @@ async def _fill_missing_and_checkout(
     another does not.
 
     ``max_bytes`` is what the fill rounds may still receive, in all (see :func:`clone`); each round's fetch is
-    given what the earlier rounds left.
+    given what the earlier rounds left. With ``client``, every round runs over that client instead: it keeps
+    its advertisement (no second ``info/refs`` GET per round) and its byte total, which already counts what
+    the first fetch received, so ``max_bytes`` is not consulted.
 
     Returns the number of objects available after the final round.
     """
@@ -298,6 +302,7 @@ async def _fill_missing_and_checkout(
             max_bytes=None if max_bytes is None else max(max_bytes - spent, 0),
             require_filter=require_filter,
             session=session,
+            client=client,
         )
         spent += sum(len(pack) for pack in extra)
         if not extra:
@@ -392,6 +397,17 @@ async def clone(
 
     # One connection for the whole clone: the fetch rounds and the blob-fill rounds share it.
     session = aiohttp.ClientSession()
+    # One client too: its cached advertisement saves an info/refs GET per fill round, and its byte total
+    # makes max_bytes the budget for the whole clone.
+    client = GitProtocolV2Client(
+        repo_url,
+        timeout=timeout,
+        progress=tracker,
+        token=token,
+        max_bytes=max_bytes,
+        require_filter=require_filter,
+        session=session,
+    )
     try:
         branch, head_oid = _pick_branch(refs)
         if not head_oid:
@@ -409,9 +425,8 @@ async def clone(
             depth=depth,
             filter_spec=filter_spec,
             progress=tracker,
-            max_bytes=max_bytes,
-            require_filter=require_filter,
             session=session,
+            client=client,
         )
 
         if result.shallow_oids:
@@ -437,9 +452,8 @@ async def clone(
                 timeout,
                 filter_spec,
                 progress=tracker,
-                max_bytes=None if max_bytes is None else max(max_bytes - sum(map(len, packs)), 0),
-                require_filter=require_filter,
                 session=session,
+                client=client,
             )
         else:
             store = NativePackStore(git_dir / "objects" / "pack")

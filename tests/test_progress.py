@@ -132,3 +132,47 @@ def test_counts_without_a_field_of_their_own_go_to_extras() -> None:
     assert events[1].rounds == 1
     assert events[2].extras == {"missing": 5}
     assert events[3].extras == {"objects": 9}
+
+
+async def test_the_fill_rounds_reuse_the_clients_advertisement_and_make_one_info_refs_get(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = Repo()
+    patch_refs(monkeypatch, repo.commit_oid)
+    remote = Remote([repo.pack_without_second_blob(), repo.pack_of_second_blob()])
+    server = await serve(remote)
+    try:
+        result = await ops.clone(url(server), tmp_path / "c")
+    finally:
+        await server.close()
+    assert result.success, result.error
+    assert remote.posts == 2  # the fetch and one fill round
+    assert remote.info_gets == 1
+    assert (tmp_path / "c" / "b.txt").read_bytes() == repo.second
+
+
+async def test_max_bytes_is_the_total_for_the_fetch_and_the_fill_rounds_together(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = Repo()
+    patch_refs(monkeypatch, repo.commit_oid)
+    first, second = repo.pack_without_second_blob(), repo.pack_of_second_blob()
+    total = len(first) + len(second)
+
+    async def run(name: str, cap: int) -> tuple[ops.NativeGitResult, Remote]:
+        remote = Remote([first, second])
+        server = await serve(remote)
+        try:
+            return await ops.clone(url(server), tmp_path / name, max_bytes=cap), remote
+        finally:
+            await server.close()
+
+    exact, _ = await run("exact", total)
+    assert exact.success, exact.error
+    over, remote = await run("over", total - 1)
+    assert over.error_kind == "size-limit"
+    assert remote.posts == 2  # the first fetch fit; the cap was crossed during the fill round
+    assert f"{total - 1}" in over.error
+    inside_first, remote = await run("first", len(first) - 1)
+    assert inside_first.error_kind == "size-limit"
+    assert remote.posts == 1
