@@ -9,7 +9,7 @@ This directory contains GitHub Actions workflows for automated testing and publi
 **Triggers**: Push to main/master, pull requests
 
 **Jobs**:
-- **test**: Runs tests across Python 3.9-3.13
+- **test**: Runs tests across Python 3.10-3.13
   - Linting with ruff
   - Type checking with mypy
   - Tests with pytest
@@ -169,7 +169,7 @@ Update the test matrix in `test.yml`:
 ```yaml
 strategy:
   matrix:
-    python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+    python-version: ["3.10", "3.11", "3.12", "3.13"]
 ```
 
 ### Customizing Workflows

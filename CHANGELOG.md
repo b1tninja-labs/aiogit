@@ -69,6 +69,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `CREDENTIAL_MANAGER_GUIDE.md` imported from `aiogit.credentials` (no such module; it is `aiogit` or `aiogit.auth.credentials`),
   said `cache_ttl` worked, showed repeated lookups as uncached, advised printing the first 8 characters of a token and
   did not say the `env` source answers for every host; its samples are now checked by `tests/test_credential_guide.py`.
+- `.github/workflows/OVERVIEW.md` and `QUICK_SETUP.md` said the test matrix runs Python 3.9; it is 3.10 to 3.13, as
+  `requires-python` says.
 
 ### Changed
 - A `CredentialConfig` source that is neither a name nor a `CredentialSource` raises `ConfigurationError` (an

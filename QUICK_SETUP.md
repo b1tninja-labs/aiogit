@@ -107,7 +107,7 @@ ls .github/workflows/
 - ✅ Automated publishing on releases
 - ✅ Trusted publishing (no API tokens)
 - ✅ Sigstore artifact signing
-- ✅ Multi-version Python testing (3.9-3.13)
+- ✅ Multi-version Python testing (3.10-3.13)
 - ✅ Coverage reporting
 
 ## 🎯 Next Steps
