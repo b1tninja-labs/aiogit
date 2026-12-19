@@ -48,6 +48,7 @@ from .core.repository.incremental import (
     select_remote_refs,
     update_shallow,
 )
+from .core.repository.boundedread import MAX_TAG_RECORD_BYTES, read_bounded_text
 from .core.repository.refs import delete_ref, list_refs
 from .core.protocol.upload_pack import DEFAULT_MAX_PACK_BYTES, GitProtocolV2Client
 from .core.transport.guarded import HttpPolicy
@@ -494,7 +495,7 @@ def _read_tag_record(git_dir: pathlib.Path, remote_name: str) -> dict[str, str]:
     ones a person made. This file, written when a fetch or clone stores tags, is that record.
     """
     try:
-        text = _tag_record_path(git_dir, remote_name).read_text(encoding="utf-8")
+        text = read_bounded_text(_tag_record_path(git_dir, remote_name), MAX_TAG_RECORD_BYTES)
     except OSError:
         return {}
     out: dict[str, str] = {}

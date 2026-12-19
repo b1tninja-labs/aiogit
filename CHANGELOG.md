@@ -30,6 +30,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `clone` and `fetch` take `--max-inflated-bytes`, `--max-redirects`, `--allow-cross-host-redirects` and
   `--read-timeout` (`--max-bytes` was already there); a policy flag not given keeps the library default.
 
+- Reads that were still unbounded now are, through `aiogit.core.repository.boundedread` (new
+  `read_bounded_bytes`, `MAX_TAG_RECORD_BYTES`): `HEAD` in a fetch (`current_branch`) and in `aiogit info` (4 KiB),
+  the record of fetched tags (256 MiB), and `packed-refs` and `.git/shallow` in `aiogit info` (64 MiB); a local file
+  over its limit is `CorruptDataError` and `aiogit info` exits with the local code instead of reading it.
+  `GitHTTPClient.ls_refs` takes `max_refs`, `max_response_bytes` and `max_line_bytes` (1,000,000, 256 MiB, 16 KiB, the
+  limits of the v2 `ls_refs`; `None` lifts one) and raises `SizeLimitError` while reading. `PackIndex(max_bytes=)`
+  refuses an `.idx` over `MAX_IDX_BYTES` (2 GiB, about 70 million objects) without reading it, and
+  `PackFile(max_pack_bytes=, max_idx_bytes=)` takes the same for the pack; a pack file is still not capped by default.
+
 ### Fixed
 
 - `WorkingDirectoryChecker.get_current_commit` read HEAD and the ref with the locale's encoding and followed any

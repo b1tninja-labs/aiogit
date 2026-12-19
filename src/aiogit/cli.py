@@ -22,6 +22,12 @@ from typing import TextIO
 
 from . import __version__, ops
 from .core.objects.format import read_object_format
+from .core.repository.boundedread import (
+    MAX_PACKED_REFS_BYTES,
+    MAX_REF_FILE_BYTES,
+    MAX_SHALLOW_BYTES,
+    read_bounded_text,
+)
 from .core.repository.checkout import ObjectExtractor, WorkingDirectoryChecker
 from .core.transport.guarded import HttpPolicy
 from .errors import AiogitError, NotARepositoryError
@@ -492,7 +498,7 @@ def _packed_ref(git_dir: pathlib.Path, name: str) -> str | None:
     packed = git_dir / "packed-refs"
     if not packed.is_file():
         return None
-    for line in packed.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in read_bounded_text(packed, MAX_PACKED_REFS_BYTES).splitlines():
         oid, _, ref = line.partition(" ")
         if ref == name and not line.startswith(("#", "^")):
             return oid
@@ -501,10 +507,14 @@ def _packed_ref(git_dir: pathlib.Path, name: str) -> str | None:
 
 async def _cmd_info(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     try:
-        git_dir = _git_dir_of(args.repo)
+        return await _describe(args, out)
     except AiogitError as exc:
         return _report(exc, err)
-    head_text = (git_dir / "HEAD").read_text(encoding="utf-8", errors="replace").strip()
+
+
+async def _describe(args: argparse.Namespace, out: TextIO) -> int:
+    git_dir = _git_dir_of(args.repo)
+    head_text = read_bounded_text(git_dir / "HEAD", MAX_REF_FILE_BYTES).strip()
     branch = head_text.removeprefix("ref: refs/heads/") if head_text.startswith("ref: ") else None
     commit = await WorkingDirectoryChecker(git_dir).get_current_commit()
     if commit is None and branch is not None:
@@ -513,7 +523,9 @@ async def _cmd_info(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     extractor = ObjectExtractor(git_dir)
     objects = len(await extractor.list_objects()) + len(extractor.loose_oids())
     shallow_file = git_dir / "shallow"
-    shallow = shallow_file.read_text().split() if shallow_file.is_file() else []
+    shallow = (
+        read_bounded_text(shallow_file, MAX_SHALLOW_BYTES).split() if shallow_file.is_file() else []
+    )
     print(f"git dir:  {git_dir}", file=out)
     print(f"branch:   {branch or '(detached)'}", file=out)
     print(f"commit:   {commit or '(none)'}", file=out)
