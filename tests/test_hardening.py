@@ -1296,3 +1296,32 @@ async def test_fetch_bundle_or_list_with_an_unusable_uri_is_a_protocol_error() -
     for fetch in (fetch_bundle, fetch_bundle_list, fetch_bundle_or_list):
         with pytest.raises(ProtocolError, match="not a usable URI"):
             await asyncio.wait_for(fetch("http://[::1"), CASE_SECONDS)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "zz refs/heads/x",
+        "\u00e9" * 40 + " refs/heads/x",
+        "a" * 41 + " refs/heads/x",
+        " refs/heads/x",
+        "-not-an-oid a prerequisite",
+        "-" + "\u00e9" * 40,
+    ],
+    ids=["not-hex", "non-ascii", "too-long", "empty", "bad-prerequisite", "non-ascii-prerequisite"],
+)
+def test_a_bundle_header_naming_a_non_hex_object_is_a_protocol_error(line: str) -> None:
+    from aiogit.core.protocol.bundle import parse_bundle_header
+    from aiogit.errors import ProtocolError
+
+    with pytest.raises(ProtocolError, match="object id"):
+        parse_bundle_header(b"# v2 git bundle\n" + line.encode() + b"\n\n")
+
+
+def test_hostile_ref_names_in_a_bundle_header_are_kept_as_text_for_the_installer_to_judge() -> None:
+    from aiogit.core.protocol.bundle import parse_bundle_header
+
+    names = ["refs/heads/../../x", "refs/heads/a\0b", "refs//x", "refs/heads/" + "d/" * 5000]
+    body = b"".join(f"{i:040x} {n}\n".encode() for i, n in enumerate(names))
+    _version, _caps, refs, _pre, _offset = parse_bundle_header(b"# v2 git bundle\n" + body + b"\n")
+    assert list(refs) == names

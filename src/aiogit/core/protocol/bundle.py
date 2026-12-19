@@ -12,6 +12,7 @@ sent only to that host: a bundle on another host is fetched without it.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from urllib.parse import ParseResult, urljoin, urlparse
 
@@ -29,6 +30,7 @@ from .upload_pack import AGENT, GitProtocolV2Client
 _BUNDLE_V2 = b"# v2 git bundle\n"
 _BUNDLE_V3 = b"# v3 git bundle\n"
 _CHUNK = 64 * 1024
+_OID_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 
 
 @dataclass
@@ -121,6 +123,15 @@ def parse_bundle_list(lines: list[str]) -> BundleList:
     return result
 
 
+def _bundle_oid(oid: str, line: str) -> str:
+    """``oid`` if it is a full hex object id, else :class:`ProtocolError`; a bundle's ids become paths and ref files."""
+    if not _OID_RE.match(oid):
+        raise ProtocolError(
+            f"the bundle header has {line[:80]!r}, which does not start with an object id"
+        )
+    return oid
+
+
 def parse_bundle_header(data: bytes) -> tuple[int, dict[str, str], dict[str, str], list[str], int]:
     """Parse a bundle's text header: ``(version, capabilities, refs, prerequisites, offset_of_the_pack)``.
 
@@ -149,10 +160,10 @@ def parse_bundle_header(data: bytes) -> tuple[int, dict[str, str], dict[str, str
             key, _, value = line[1:].partition("=")
             capabilities[key] = value
         elif line.startswith("-"):
-            prerequisites.append(line[1:].split(" ", 1)[0])
+            prerequisites.append(_bundle_oid(line[1:].split(" ", 1)[0], line))
         else:
             oid, _, name = line.partition(" ")
-            refs[name] = oid
+            refs[name] = _bundle_oid(oid, line)
 
 
 def parse_bundle(data: bytes) -> Bundle:
