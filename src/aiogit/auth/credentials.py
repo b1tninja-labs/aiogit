@@ -6,7 +6,7 @@ multiple sources. Users can configure which sources to use and in what order.
 ## Quick Start
 
 ```python
-from aiogit.credentials import CredentialManager, CredentialConfig
+from aiogit import CredentialManager, CredentialConfig, CredentialSource
 
 # Default: try all sources
 manager = CredentialManager()
@@ -22,7 +22,7 @@ token = manager.get_token()
 
 # Custom: add your own source
 class MySource(CredentialSource):
-    def get_token(self, hostname):
+    def get_token(self, hostname="github.com"):
         # Your logic here
         return token
 
@@ -35,8 +35,9 @@ manager = CredentialManager(config)
 1. **env** - Environment variables (GH_TOKEN, GITHUB_TOKEN, custom)
 2. **gh_cli** - GitHub CLI (gh auth token)
 3. **keyring** - System keyring (optional dependency)
-4. **config_file** - Configuration file (future)
-5. **git_credentials** - Git credential helper (future)
+
+No configuration-file or ``git credential`` source exists; write a ``CredentialSource`` for one.
+A token from any source must be printable ASCII without whitespace; anything else is ignored.
 
 ## Custom Sources
 
@@ -44,7 +45,7 @@ Implement the CredentialSource interface to add your own:
 
 ```python
 class VaultSource(CredentialSource):
-    def get_token(self, hostname: str) -> Optional[str]:
+    def get_token(self, hostname: str = "github.com") -> str | None:
         # Query HashiCorp Vault
         return vault_client.read_token(hostname)
 ```
@@ -52,13 +53,16 @@ class VaultSource(CredentialSource):
 
 from __future__ import annotations
 
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse
 
+from ..errors import ConfigurationError
+
 # Import CredentialSource from base to break circular imports
-from .base import CredentialSource
+from .base import CredentialSource, normalize_token
 
 # Import sources from separate modules
 from .sources.env import EnvVarSource
@@ -80,7 +84,7 @@ class CredentialConfig:
         env_vars: Environment variable names to check (for EnvVarSource).
         cache_tokens: Whether to cache resolved tokens for the session.
         cache_ttl: Token cache TTL in seconds (0 = no expiration).
-        timeout: Timeout for subprocess calls (gh CLI).
+        timeout: Timeout in seconds for the ``gh auth token`` call.
     """
 
     sources: Sequence[str | CredentialSource] = field(
@@ -121,6 +125,7 @@ class CredentialManager:
         self.config = config or CredentialConfig()
         self._sources = self._initialize_sources()
         self._token_cache: dict[str, str] = {}
+        self._cached_at: dict[str, float] = {}
         self.last_source: str | None = None
 
     def _initialize_sources(self) -> list[CredentialSource]:
@@ -134,7 +139,11 @@ class CredentialManager:
             elif isinstance(source_spec, CredentialSource):
                 sources.append(source_spec)
             else:
-                raise ValueError(f"Invalid source specification: {source_spec}")
+                # Name the type, not the value: a source object's repr is its author's to leak.
+                raise ConfigurationError(
+                    f"invalid credential source of type {type(source_spec).__name__}: "
+                    "use a name ('env', 'gh_cli', 'keyring') or a CredentialSource instance"
+                )
         return sources
 
     def _create_source_from_name(self, name: str) -> CredentialSource | None:
@@ -148,6 +157,14 @@ class CredentialManager:
         else:
             # Unknown source name
             return None
+
+    @staticmethod
+    def _is_available(source: CredentialSource) -> bool:
+        """A source whose own availability check fails is unavailable, not fatal."""
+        try:
+            return bool(source.is_available())
+        except Exception:
+            return False
 
     def get_token(self, hostname: str = "github.com") -> str | None:
         """
@@ -163,22 +180,28 @@ class CredentialManager:
         """
         # Check cache first
         if self.config.cache_tokens and hostname in self._token_cache:
-            self.last_source = "cache"
-            return self._token_cache[hostname]
+            ttl = self.config.cache_ttl
+            if ttl > 0 and time.monotonic() - self._cached_at[hostname] >= ttl:
+                del self._token_cache[hostname]
+                del self._cached_at[hostname]
+            else:
+                self.last_source = "cache"
+                return self._token_cache[hostname]
 
         # Try each source
         for source in self._sources:
-            if not source.is_available():
+            if not self._is_available(source):
                 continue
 
             try:
-                token = source.get_token(hostname)
+                token = normalize_token(source.get_token(hostname))
                 if token:
                     self.last_source = source.name
 
                     # Cache the token
                     if self.config.cache_tokens:
                         self._token_cache[hostname] = token
+                        self._cached_at[hostname] = time.monotonic()
 
                     return token
             except Exception:
@@ -200,13 +223,18 @@ class CredentialManager:
         Returns:
             Token string if found, None otherwise
         """
-        parsed = urlparse(repo_url)
-        hostname = parsed.netloc or "github.com"
+        try:
+            netloc = urlparse(repo_url).netloc
+        except ValueError:
+            return None
+        # ``user:secret@host`` names the host after the last ``@``; the userinfo is not part of it.
+        hostname = netloc.rpartition("@")[2] or "github.com"
         return self.get_token(hostname)
 
     def clear_cache(self) -> None:
         """Clear the token cache."""
         self._token_cache.clear()
+        self._cached_at.clear()
 
     def get_available_sources(self) -> list[str]:
         """
@@ -215,7 +243,7 @@ class CredentialManager:
         Returns:
             List of source names that are currently available
         """
-        return [source.name for source in self._sources if source.is_available()]
+        return [source.name for source in self._sources if self._is_available(source)]
 
     def get_source_info(self) -> dict[str, bool]:
         """
@@ -224,7 +252,7 @@ class CredentialManager:
         Returns:
             Dictionary mapping source name to availability status
         """
-        return {source.name: source.is_available() for source in self._sources}
+        return {source.name: self._is_available(source) for source in self._sources}
 
 
 # ============================================================================
@@ -303,13 +331,16 @@ def get_token_for_url(repo_url: str) -> str | None:
 
 def check_gh_available() -> bool:
     """
-    Check if GitHub CLI is available and authenticated.
+    Check if GitHub CLI is installed (``gh --version`` runs).
+
+    It does not check that the user is logged in; ``aiogit.auth.legacy.check_gh_available`` does
+    (``gh auth status``).
 
     .. deprecated::
         Use CredentialManager().get_available_sources() instead.
 
     Returns:
-        True if gh is installed and user is authenticated
+        True if gh is installed
     """
     manager = get_default_manager()
     return "GitHub CLI" in manager.get_available_sources()

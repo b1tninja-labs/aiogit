@@ -3,25 +3,35 @@
 Runs a shallow clone against GitHub with a callback that prints each event, then
 checks the clone is still valid afterwards. Progress output is worthless if it
 fires but the clone is broken, so both are asserted here.
+
+Usage:
+    python verify_progress.py [dest]              # needs the network (GitHub)
+    python verify_progress.py --loopback [dest]   # no network: a local server from the test fixture
+
+``dest`` must not exist; it is removed when the script ends.
 """
 
+from __future__ import annotations
+
+import argparse
 import asyncio
 import shutil
 import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, "src")
+# Run from a checkout without installing: the package lives in src/.
+sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 
-import aiogit
+import aiogit  # noqa: E402
 
 URL = "https://github.com/octocat/Hello-World.git"
-DEST = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("prog_test_repo")
 
 
-async def main() -> None:
+async def main(url: str, dest: Path) -> None:
+    DEST = dest
     if DEST.exists():
-        shutil.rmtree(DEST)
+        raise SystemExit(f"{DEST} exists; pass a path that does not, it is deleted afterwards")
 
     events = []
     start = time.perf_counter()
@@ -34,7 +44,7 @@ async def main() -> None:
               f"(total {event.bytes_downloaded:,} bytes){extra}", flush=True)
 
     result = await aiogit.clone(
-        URL,
+        url,
         DEST,
         depth=1,
         timeout=180,
@@ -68,4 +78,20 @@ async def main() -> None:
     print("\nOK: progress fired and was monotonic")
 
 
-asyncio.run(main())
+async def run() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    parser.add_argument("dest", nargs="?", default="prog_test_repo", type=Path)
+    parser.add_argument("--loopback", action="store_true", help="serve a repository locally; no network")
+    args = parser.parse_args()
+    if args.loopback:
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "examples"))
+        from _loopback import serve
+
+        async with serve() as server:
+            await main(server.url("octocat/Hello-World"), args.dest)
+    else:
+        await main(URL, args.dest)
+
+
+if __name__ == "__main__":
+    asyncio.run(run())

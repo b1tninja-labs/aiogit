@@ -8,7 +8,7 @@ from __future__ import annotations
 import os
 import subprocess
 
-from ..base import CredentialSource
+from ..base import CredentialSource, normalize_token
 
 
 class GhCliSource(CredentialSource):
@@ -26,29 +26,37 @@ class GhCliSource(CredentialSource):
         return "GitHub CLI"
 
     def get_token(self, hostname: str = "github.com") -> str | None:
+        # An argument list, never a shell, and a closed stdin so a prompt cannot wait for a person.
+        # OSError covers a missing or non-executable gh; ValueError covers a hostname the OS refuses
+        # in an environment (an embedded NUL) and output that is not UTF-8.
         try:
             result = subprocess.run(
                 ["gh", "auth", "token"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                stdin=subprocess.DEVNULL,
                 timeout=self.timeout,
                 env={**os.environ, "GH_HOST": hostname},
             )
-            if result.returncode == 0:
-                token = result.stdout.strip()
-                if token:
-                    return token
-        except (subprocess.SubprocessError, FileNotFoundError, subprocess.TimeoutExpired):
-            pass
-        return None
+        except (subprocess.SubprocessError, OSError, ValueError):
+            return None
+        if result.returncode != 0:
+            return None
+        return normalize_token(result.stdout)
 
     def is_available(self) -> bool:
         """Check if gh is installed."""
         if self._gh_available is None:
             try:
-                subprocess.run(["gh", "--version"], capture_output=True, timeout=2)
+                subprocess.run(
+                    ["gh", "--version"],
+                    capture_output=True,
+                    stdin=subprocess.DEVNULL,
+                    timeout=2,
+                )
                 self._gh_available = True
-            except (subprocess.SubprocessError, FileNotFoundError, subprocess.TimeoutExpired):
+            except (subprocess.SubprocessError, OSError, ValueError):
                 self._gh_available = False
         return self._gh_available
 

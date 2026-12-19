@@ -5,7 +5,7 @@ Resolves tokens from the system keyring (Keychain, Credential Manager, Secret Se
 
 from __future__ import annotations
 
-from ..base import CredentialSource
+from ..base import CredentialSource, normalize_token
 
 
 class KeyringSource(CredentialSource):
@@ -31,7 +31,7 @@ class KeyringSource(CredentialSource):
             import keyring
 
             service = f"{self.service_prefix}{hostname}"
-            token = keyring.get_password(service, hostname)
+            token = normalize_token(keyring.get_password(service, hostname))
             if token:
                 return token
         except Exception:

@@ -60,6 +60,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   limits of the v2 `ls_refs`; `None` lifts one) and raises `SizeLimitError` while reading. `PackIndex(max_bytes=)`
   refuses an `.idx` over `MAX_IDX_BYTES` (2 GiB, about 70 million objects) without reading it, and
   `PackFile(max_pack_bytes=, max_idx_bytes=)` takes the same for the pack; a pack file is still not capped by default.
+  The bundle download paths do not use it yet.
+- `--loopback` on `verify_large.py`, `verify_progress.py` and `verify_with_git.py`, and `examples/offline_clone.py`: the
+  same checks against the test suite's local git server, with no network. `tests/test_scripts.py` runs them.
 
 ### Fixed
 
@@ -121,6 +124,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `apply_bundle` and `clone_with_bundle` no longer fail with `pack contains no entries` on a bundle whose pack holds no
   object (a valid bundle whose refs name objects the repository already has, or one with no refs): no pack is written and
   the refs are still checked and written.
+- `GhCliSource` raised `PermissionError` for a non-executable `gh`, `ValueError` for a hostname with a NUL and
+  `UnicodeDecodeError` for output that was not UTF-8, instead of returning no token; stdin is now closed so a
+  prompting `gh` cannot wait for a person.
+- A credential source could hand back a token that was whitespace, held a newline (which would split the
+  `Authorization` header) or was not printable ASCII, for instance a `gh` that printed an error to stdout. `EnvVarSource`,
+  `GhCliSource`, `KeyringSource` and `CredentialManager` now strip surrounding whitespace and ignore anything else
+  (`aiogit.auth.base.normalize_token`). A source whose `is_available()` raised made `get_token`,
+  `get_available_sources` and `get_source_info` raise; it is now unavailable.
+- `CredentialManager.get_token_for_url` looked a token up under the URL's whole network location, so
+  `https://user:secret@ghe.example/o/r` asked for the host `user:secret@ghe.example` and found nothing; it now uses the
+  part after the last `@`. A URL `urlparse` rejects (`http://[::1/x`) gives no token instead of raising `ValueError`.
+- `CredentialConfig.cache_ttl` was documented and ignored; a cached token now expires after that many seconds
+  (0, the default, still means never).
+- `CREDENTIAL_MANAGER_GUIDE.md` imported from `aiogit.credentials` (no such module; it is `aiogit` or `aiogit.auth.credentials`),
+  said `cache_ttl` worked, showed repeated lookups as uncached, advised printing the first 8 characters of a token and
+  did not say the `env` source answers for every host; its samples are now checked by `tests/test_credential_guide.py`.
+- `.github/workflows/OVERVIEW.md` and `QUICK_SETUP.md` said the test matrix runs Python 3.9; it is 3.10 to 3.13, as
+  `requires-python` says.
+- `publish.py` ran its commands through a shell with a string and printed them one character at a time; it now
+  uses argument lists and `sys.executable`. `verify_large.py`, `verify_progress.py` and `verify_with_git.py` took
+  `--help` as a URL or as a directory to delete (`verify_progress.py` removed an existing destination) and ran on
+  import; they now have an argument parser, find `src/` relative to the file, and `verify_progress.py` refuses a
+  destination that exists.
+
+### Changed
+- A `CredentialConfig` source that is neither a name nor a `CredentialSource` raises `ConfigurationError` (an
+  `AiogitError`) instead of `ValueError`, and the message names the type rather than the value.
 
 ## [0.3.0] - 2026-12-19
 

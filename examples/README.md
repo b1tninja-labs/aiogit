@@ -5,6 +5,12 @@ Every snippet here uses an API that exists and is covered by the test suite.
 
 No `git` subprocess is involved in any of these.
 
+**Network.** The snippets below name `github.com` and need a network. To run the same calls offline, use
+`python examples/offline_clone.py`: it starts the test suite's loopback git server and clones, lists refs
+and reports progress against it (a source checkout with `pip install -e ".[dev]"`). The scripts at the
+repository root take `--loopback` for the same thing: `verify_with_git.py`, `verify_progress.py` and
+`verify_large.py`.
+
 ## Ref discovery
 
 ```python

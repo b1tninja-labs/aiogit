@@ -25,7 +25,7 @@ def run_command(cmd: list[str], description: str) -> bool:
     print(f"{'='*60}")
     print(f"Command: {' '.join(cmd)}\n")
     
-    result = subprocess.run(cmd, shell=True)
+    result = subprocess.run(cmd)
     
     if result.returncode == 0:
         print(f"\n✓ {description} - SUCCESS")
@@ -33,6 +33,11 @@ def run_command(cmd: list[str], description: str) -> bool:
     else:
         print(f"\n✗ {description} - FAILED")
         return False
+
+
+def _dist_files() -> list[str]:
+    """The built files, expanded here because no shell is involved."""
+    return sorted(str(path) for path in Path("dist").glob("*"))
 
 
 def clean_build() -> bool:
@@ -56,7 +61,7 @@ def clean_build() -> bool:
 def build_package() -> bool:
     """Build the package."""
     return run_command(
-        "python -m build",
+        [sys.executable, "-m", "build"],
         "Building package"
     )
 
@@ -64,7 +69,7 @@ def build_package() -> bool:
 def check_package() -> bool:
     """Check the package with twine."""
     return run_command(
-        "python -m twine check dist/*",
+        [sys.executable, "-m", "twine", "check", *_dist_files()],
         "Checking package"
     )
 
@@ -77,7 +82,7 @@ def upload_test_pypi() -> bool:
         return True
     
     return run_command(
-        "python -m twine upload --repository testpypi dist/*",
+        [sys.executable, "-m", "twine", "upload", "--repository", "testpypi", *_dist_files()],
         "Uploading to Test PyPI"
     )
 
@@ -98,12 +103,15 @@ def upload_production() -> bool:
         return True
     
     return run_command(
-        "python -m twine upload dist/*",
+        [sys.executable, "-m", "twine", "upload", *_dist_files()],
         "Uploading to Production PyPI"
     )
 
 
 def main():
+    # The status lines use check marks; a Windows console in a legacy code page would raise on them.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="Publish aiogit to PyPI")
     parser.add_argument(
         '--test',

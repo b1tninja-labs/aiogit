@@ -8,7 +8,7 @@ from __future__ import annotations
 import os
 from collections.abc import Sequence
 
-from ..base import CredentialSource
+from ..base import CredentialSource, normalize_token
 
 
 class EnvVarSource(CredentialSource):
@@ -26,7 +26,7 @@ class EnvVarSource(CredentialSource):
 
     def get_token(self, hostname: str = "github.com") -> str | None:
         for env_var in self.env_vars:
-            token = os.environ.get(env_var)
+            token = normalize_token(os.environ.get(env_var))
             if token:
                 return token
         return None
