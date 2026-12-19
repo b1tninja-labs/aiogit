@@ -359,8 +359,12 @@ def _apply_delta(base: bytes, delta: bytes) -> bytes:
     pos = 0
 
     # Source size, then target size (both variable-length).
-    _src_size, pos = _read_varint(delta, pos)
+    src_size, pos = _read_varint(delta, pos)
     target_size, pos = _read_varint(delta, pos)
+    if src_size != len(base):
+        raise CorruptDataError(
+            f"delta was made against a {src_size}-byte base but the base is {len(base)} bytes"
+        )
 
     out = bytearray()
     while pos < len(delta):
@@ -399,7 +403,11 @@ def _apply_delta(base: bytes, delta: bytes) -> bytes:
             pos += cmd
         # cmd == 0 is reserved.
 
-    return bytes(out[:target_size])
+    if len(out) != target_size:
+        raise CorruptDataError(
+            f"delta produces {len(out)} bytes but declares a target of {target_size}"
+        )
+    return bytes(out)
 
 
 def _read_varint(data: bytes, pos: int) -> tuple[int, int]:
@@ -582,13 +590,8 @@ def missing_delta_bases(pack_data: bytes) -> list[bytes]:
     which OIDs to ask for.
     """
     entries = _walk_pack_entries(pack_data)
-    present: set[bytes] = set()
-
-    for entry in entries:
-        if entry.obj_type in (OBJ_OFS_DELTA, OBJ_REF_DELTA):
-            continue
-        kind = _git_type(entry.obj_type)
-        present.add(_hash_object(kind, entry.data))
+    # A delta in the pack is a base too, once it resolves: a REF_DELTA chain names each link by oid.
+    present = set(ObjectSet.from_packs([pack_data]).objects)
 
     return [
         entry.base_oid

@@ -123,7 +123,7 @@ def _offline_guard(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPat
 # --------------------------------------------------------------------------
 
 COMMIT, TREE, BLOB = 1, 2, 3
-OFS_DELTA = 6
+OFS_DELTA, REF_DELTA = 6, 7
 _KIND_NAME = {COMMIT: b"commit", TREE: b"tree", BLOB: b"blob"}
 
 
@@ -198,6 +198,11 @@ class FakeRepo:
         # blobs a commit-rooted fetch leaves out (but a fetch that wants them by oid returns),
         # the behaviour of a shallow fetch that omits blobs its trees still name
         self.withheld: set[str] = set()
+        # a server that honours thin-pack: a blob whose delta base the client holds goes out as a REF_DELTA
+        # and the base is left out of the pack
+        self.thin = False
+        # emit REF_DELTA, rather than OFS_DELTA, for a base that is in the pack
+        self.ref_deltas = False
         self._parents: dict[str, list[str]] = {}
 
     @property
@@ -280,24 +285,8 @@ class FakeRepo:
             pos = nul + 1 + self.oid_len
         return out
 
-    def select(
-        self,
-        wants: list[str],
-        *,
-        depth: int | None = None,
-        blobless: bool = False,
-        have: set[str] = frozenset(),  # type: ignore[assignment]
-        client_shallow: set[str] = frozenset(),  # type: ignore[assignment]
-    ) -> tuple[list[str], list[str]]:
-        """The oids a fetch sends, commits then trees then blobs, and the shallow boundary commits.
-
-        A ``have`` commit means the client holds everything it reaches (its ancestors, trees and blobs), except
-        beyond the commits the client listed as shallow, whose parents it lacks.
-        """
-        commits: list[str] = []
-        trees: list[str] = []
-        blobs: list[str] = []
-        shallow: list[str] = []
+    def held(self, have: set[str], client_shallow: set[str] = frozenset()) -> set[str]:  # type: ignore[assignment]
+        """Every oid a client that lists ``have`` already holds (see :meth:`select`)."""
         seen: set[str] = set(have)
         pending = [h for h in have if h in self.objects and self.objects[h][0] == COMMIT]
         while pending:
@@ -319,6 +308,27 @@ class FakeRepo:
                     if parent not in seen:
                         seen.add(parent)
                         pending.append(parent)
+        return seen
+
+    def select(
+        self,
+        wants: list[str],
+        *,
+        depth: int | None = None,
+        blobless: bool = False,
+        have: set[str] = frozenset(),  # type: ignore[assignment]
+        client_shallow: set[str] = frozenset(),  # type: ignore[assignment]
+    ) -> tuple[list[str], list[str]]:
+        """The oids a fetch sends, commits then trees then blobs, and the shallow boundary commits.
+
+        A ``have`` commit means the client holds everything it reaches (its ancestors, trees and blobs), except
+        beyond the commits the client listed as shallow, whose parents it lacks.
+        """
+        commits: list[str] = []
+        trees: list[str] = []
+        blobs: list[str] = []
+        shallow: list[str] = []
+        seen = self.held(have, client_shallow)
         rooted_in_commit = any(self.objects[w][0] == COMMIT for w in wants)
 
         def add_tree(oid: str) -> None:
@@ -356,32 +366,69 @@ class FakeRepo:
             kind = self.objects[w][0]
             if kind == TREE:
                 add_tree(w)
-            elif kind == BLOB and w not in seen:
+            elif kind == BLOB and w not in blobs:
                 seen.add(w)
                 blobs.append(w)
         return commits + trees + blobs, shallow
 
-    def pack(self, oids: list[str]) -> bytes:
-        """A version-2 pack of ``oids``; a blob with a recorded delta base goes out as an OFS_DELTA when its
-        base is in the pack too."""
+    def pack(self, oids: list[str], *, held: set[str] = frozenset()) -> bytes:  # type: ignore[assignment]
+        """A version-2 pack of ``oids``; a blob with a recorded delta base goes out as an OFS_DELTA (a
+        REF_DELTA when ``ref_deltas``) when its base is in the pack too. With ``thin`` set, a blob whose base
+        is in ``held`` (what the client has) goes out as a REF_DELTA and the base is not sent."""
         chosen = set(oids)
         ordered = [o for o in oids if self.delta_base.get(o) not in chosen]
         ordered += [o for o in oids if self.delta_base.get(o) in chosen]
-        out = bytearray(b"PACK" + struct.pack(">II", 2, len(ordered)))
-        offsets: dict[str, int] = {}
+        entries: list[tuple[str, str | None]] = []  # (oid, delta base or None)
+        position = {o: i for i, o in enumerate(ordered)}
         for oid in ordered:
-            kind, body = self.objects[oid]
-            offsets[oid] = len(out)
             base = self.delta_base.get(oid)
-            if base in chosen and base in offsets:
-                delta = _make_delta(self.objects[base][1], body)
-                out += _entry_header(OFS_DELTA, len(delta))
-                out += _ofs_encode(offsets[oid] - offsets[base])
-                out += zlib.compress(delta)
+            if base in chosen and position[base] < position[oid]:
+                entries.append((oid, base))
+            elif self.thin and base is not None and base in held and base not in chosen:
+                entries.append((oid, base))
             else:
-                out += _entry_header(kind, len(body)) + zlib.compress(body)
-        out += hashlib.new(self.algo, bytes(out)).digest()
-        return bytes(out)
+                entries.append((oid, None))
+        return assemble_pack([self._entry(oid, base, ordered) for oid, base in entries], self.algo)
+
+    def _entry(self, oid: str, base: str | None, ordered: list[str]) -> PackEntry:
+        kind, body = self.objects[oid]
+        if base is None:
+            return PackEntry(kind, body, oid)
+        delta = _make_delta(self.objects[base][1], body)
+        in_pack = base in ordered
+        if in_pack and not self.ref_deltas:
+            return PackEntry(OFS_DELTA, delta, oid, base=base)
+        return PackEntry(REF_DELTA, delta, oid, base=base)
+
+
+@dataclass
+class PackEntry:
+    """One entry for :func:`assemble_pack`: a whole object, or a delta (``kind`` OFS_DELTA or REF_DELTA)
+    against the object ``base`` names, which is the oid, or for an OFS_DELTA the oid of an earlier entry."""
+
+    kind: int
+    payload: bytes
+    oid: str = ""
+    base: str | None = None
+
+
+def assemble_pack(entries: list[PackEntry], algo: str = "sha1") -> bytes:
+    """A version-2 pack of ``entries`` in order. An OFS_DELTA's ``base`` must name an earlier entry's ``oid``;
+    a REF_DELTA's is written as the oid, whether or not the pack holds it."""
+    out = bytearray(b"PACK" + struct.pack(">II", 2, len(entries)))
+    offsets: dict[str, int] = {}
+    for entry in entries:
+        offsets[entry.oid] = len(out)
+        out += _entry_header(entry.kind, len(entry.payload))
+        if entry.kind == OFS_DELTA:
+            assert entry.base is not None
+            out += _ofs_encode(offsets[entry.oid] - offsets[entry.base])
+        elif entry.kind == REF_DELTA:
+            assert entry.base is not None
+            out += bytes.fromhex(entry.base)
+        out += zlib.compress(entry.payload)
+    out += hashlib.new(algo, bytes(out)).digest()
+    return bytes(out)
 
 
 def build_hello_world() -> FakeRepo:
@@ -585,7 +632,7 @@ class FakeGitServer:
                 + DELIM
             )
         out += _pkt(b"packfile\n")
-        pack = repo.pack(oids)
+        pack = repo.pack(oids, held=repo.held(have, client_shallow) if have else set())
         for start in range(0, len(pack), 8000):
             out += _pkt(b"\x01" + pack[start : start + 8000])
         return web.Response(body=out + FLUSH, content_type=ctype)
