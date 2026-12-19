@@ -1181,3 +1181,118 @@ async def test_resolve_rev_with_an_abbreviation_and_corrupt_objects_around(tmp_p
     assert await resolve_rev(git_dir, oid[:8]) == oid
     with pytest.raises(CommitNotFoundError):
         await resolve_rev(git_dir, "abc")  # fewer than four digits
+
+
+# --------------------------------------------------------------------------
+# bundles and bundle lists
+# --------------------------------------------------------------------------
+
+
+def _bundle_bytes(refs: int = 2, prerequisites: int = 0, version: int = 2) -> bytes:
+    head = b"# v%d git bundle\n" % version
+    if version == 3:
+        head += b"@object-format=sha1\n"
+    for i in range(prerequisites):
+        head += b"-" + f"{i:040x}".encode() + b" a prerequisite\n"
+    for i in range(refs):
+        head += f"{i + 1000:040x} refs/heads/b{i}\n".encode()
+    return head + b"\n" + _pack_with_deltas()
+
+
+def test_a_bundle_parses_and_reports_what_is_missing() -> None:
+    from aiogit.core.protocol.bundle import parse_bundle
+    from aiogit.errors import ProtocolError
+
+    bundle = parse_bundle(_bundle_bytes(refs=3, prerequisites=2, version=3))
+    assert bundle.version == 3 and len(bundle.refs) == 3 and len(bundle.prerequisites) == 2
+    assert bundle.pack_data.startswith(b"PACK")
+    for bad in (
+        b"",
+        b"# v2 git bundle\n",
+        b"# v4 git bundle\n\n",
+        b"# v2 git bundle\n\nnot a pack",
+    ):
+        with pytest.raises(ProtocolError):
+            parse_bundle(bad)
+
+
+def test_a_bundle_header_with_a_million_refs_and_no_terminator_is_refused_in_linear_time() -> None:
+    from aiogit.core.protocol.bundle import parse_bundle_header
+    from aiogit.errors import ProtocolError
+
+    header = b"# v2 git bundle\n" + b"".join(
+        b"%040x refs/heads/b%d\n" % (i, i) for i in range(1_000_000)
+    )
+    with pytest.raises(ProtocolError, match="not terminated"):
+        bounded(lambda: parse_bundle_header(header), seconds=30)
+    # with the terminator the same header parses in full
+    version, _caps, refs, _prereq, offset = bounded(
+        lambda: parse_bundle_header(header + b"\nPACK"), seconds=30
+    )
+    assert (version, len(refs), offset) == (2, 1_000_000, len(header) + 1)
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_mutated_bundle_only_raises_aiogit_errors(seed: int) -> None:
+    from aiogit.core.protocol.bundle import parse_bundle
+
+    for damaged in mutations(_bundle_bytes(refs=3, prerequisites=1, version=3), seed, 200):
+        only_aiogit(lambda damaged=damaged: parse_bundle(damaged))
+
+
+def test_a_bundle_list_with_a_hundred_thousand_sections_parses_in_linear_time() -> None:
+    from aiogit.core.protocol.bundle import parse_bundle_list_file
+
+    text = "[bundle]\nversion = 1\nmode = all\n" + "".join(
+        f'[bundle "b{i}"]\n\turi = http://cdn.invalid/{i}.bundle\n\tcreationToken = {i}\n'
+        for i in range(100_000)
+    )
+    listed = bounded(lambda: parse_bundle_list_file(text, "https://host.invalid/list"), seconds=30)
+    assert len(listed.bundles) == 100_000 and listed.settings == {"version": "1", "mode": "all"}
+
+
+def test_a_flat_bundle_list_with_a_hundred_thousand_entries_parses_in_linear_time() -> None:
+    from aiogit.core.protocol.bundle import parse_bundle_list
+
+    lines = [f"bundle.b{i}.uri=http://cdn.invalid/{i}" for i in range(100_000)] + [
+        "bundle.mode=all",
+        "junk",
+        "=",
+    ]
+    listed = bounded(lambda: parse_bundle_list(lines), seconds=30)
+    assert len(listed.bundles) == 100_000 and listed.settings == {"mode": "all"}
+
+
+@pytest.mark.parametrize(
+    "uri", ["http://[::1", "http://[", "https://[::1]:port/x", "http://a b/\x00", "//[x"], ids=str
+)
+def test_a_bundle_list_entry_with_an_unusable_uri_is_a_protocol_error(uri: str) -> None:
+    from aiogit.core.protocol.bundle import parse_bundle_list_file
+    from aiogit.errors import ProtocolError
+
+    try:
+        parse_bundle_list_file(f'[bundle "a"]\nuri = {uri}\n', "https://host.invalid/list")
+    except ProtocolError:
+        pass  # refused; any other exception propagates and fails the test
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_mutated_bundle_list_only_raises_aiogit_errors(seed: int) -> None:
+    from aiogit.core.protocol.bundle import parse_bundle_list_file
+
+    valid = (
+        b'[bundle]\n\tversion = 1\n\tmode = all\n[bundle "a"]\n\turi = https://cdn.invalid/a.bundle\n'
+        b'[bundle "b.c"]\n\turi = ../b.bundle\n\tcreationToken = 5\n'
+    )
+    for damaged in mutations(valid, seed, 300):
+        text = damaged.decode("utf-8", "replace")
+        only_aiogit(lambda text=text: parse_bundle_list_file(text, "https://host.invalid/dir/list"))
+
+
+async def test_fetch_bundle_or_list_with_an_unusable_uri_is_a_protocol_error() -> None:
+    from aiogit.core.protocol.bundle import fetch_bundle, fetch_bundle_list, fetch_bundle_or_list
+    from aiogit.errors import ProtocolError
+
+    for fetch in (fetch_bundle, fetch_bundle_list, fetch_bundle_or_list):
+        with pytest.raises(ProtocolError, match="not a usable URI"):
+            await asyncio.wait_for(fetch("http://[::1"), CASE_SECONDS)

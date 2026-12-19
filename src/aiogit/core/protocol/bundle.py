@@ -13,7 +13,7 @@ sent only to that host: a bundle on another host is fetched without it.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from urllib.parse import urljoin, urlparse
+from urllib.parse import ParseResult, urljoin, urlparse
 
 import aiohttp
 
@@ -81,6 +81,14 @@ class Bundle:
     def filter(self) -> str | None:
         """The partial-clone filter the bundle was made with (``@filter``, v3), or ``None`` for a full bundle."""
         return self.capabilities.get("filter") or None
+
+
+def _parse_uri(uri: str) -> ParseResult:
+    """``urlparse(uri)``, with the ``ValueError`` it raises for ``http://[::1`` turned into :class:`ProtocolError`."""
+    try:
+        return urlparse(uri)
+    except ValueError as exc:
+        raise ProtocolError(f"{uri[:200]!r} is not a usable URI ({exc})", url=uri[:200]) from None
 
 
 def parse_bundle_list(lines: list[str]) -> BundleList:
@@ -193,7 +201,12 @@ def parse_bundle_list_file(text: str, base_uri: str) -> BundleList:
         if section == "":
             result.settings[key] = value
         elif key == "uri":
-            entries[section].uri = urljoin(base_uri, value)
+            try:
+                entries[section].uri = urljoin(base_uri, value)
+            except ValueError as exc:
+                raise ProtocolError(
+                    f"the bundle list names {value[:200]!r}, which is not a usable URI ({exc})"
+                ) from None
         else:
             entries[section].extra[key] = value
     result.bundles = [entries[i] for i in order if entries[i].uri]
@@ -213,7 +226,7 @@ async def fetch_bundle_list(
     The server's ``bundle-uri`` answer may point at one of these instead of at a bundle. Entries whose ``uri`` is
     itself a list are not followed here; the caller decides.
     """
-    parsed = urlparse(uri)
+    parsed = _parse_uri(uri)
     if parsed.scheme not in ("http", "https"):
         raise UnsupportedSchemeError(
             f"bundle list URI scheme {parsed.scheme!r} is not supported", url=uri
@@ -309,7 +322,7 @@ async def fetch_bundle(
     ``repo_url``. The result's ``received_bytes`` is the exact size of the file.
     """
     bound = _tighter(max_bytes, max_bundle_bytes)
-    parsed = urlparse(uri)
+    parsed = _parse_uri(uri)
     if parsed.scheme not in ("http", "https"):
         raise UnsupportedSchemeError(
             f"bundle URI scheme {parsed.scheme!r} is not supported; only http and https", url=uri
@@ -382,7 +395,7 @@ async def fetch_bundle_or_list(
     :class:`DeclinedBundle` is returned. The token goes to the repository's host only. ``received_bytes`` on the
     result is exact.
     """
-    parsed = urlparse(uri)
+    parsed = _parse_uri(uri)
     if parsed.scheme not in ("http", "https"):
         raise UnsupportedSchemeError(
             f"bundle URI scheme {parsed.scheme!r} is not supported; only http and https", url=uri
