@@ -13,10 +13,12 @@ aiogit ls-remote URL [--timeout S] [--token T] [--no-auto-token] [--max-bytes N]
                         [--max-redirects N] [--allow-cross-host-redirects] [--read-timeout S]
 aiogit clone URL [DEST] [--depth N] [--filter SPEC] [--no-checkout] [--max-bytes N] [--no-require-filter]
                         [--remote-name NAME] [--branch NAME]... [--tags] [-q] [--timeout S]
-                        [--token T] [--no-auto-token]
+                        [--token T] [--no-auto-token] [--max-inflated-bytes N] [--max-redirects N]
+                        [--allow-cross-host-redirects] [--read-timeout S]
 aiogit fetch URL [DEST] [--depth N] [--no-checkout] [--max-bytes N] [--no-require-filter]
                         [--remote-name NAME] [--branch NAME]... [--tags] [--prune] [-q] [--timeout S]
-                        [--token T] [--no-auto-token]
+                        [--token T] [--no-auto-token] [--max-inflated-bytes N] [--max-redirects N]
+                        [--allow-cross-host-redirects] [--read-timeout S]
 aiogit clone-many FILE --dest DIR [--depth N] [--concurrency N] [--timeout S] [--max-bytes N] [--no-require-filter]
                         [--max-inflated-bytes N] [--max-redirects N] [--allow-cross-host-redirects] [--read-timeout S]
 aiogit info [REPO]
@@ -58,7 +60,7 @@ Chosen from `AiogitError.kind` by `aiogit.cli._EXIT_BY_KIND`; a test fails if a 
 | 7 | protocol / fetch (`protocol`, `fetch`, `empty-pack`, `thin-pack`) |
 | 8 | filter not supported (`filter-unsupported`) |
 | 9 | size limit (`size-limit`) |
-| 10 | local repository (`not-a-repository`, `object-not-found`, `commit-not-found`, `corrupt-data`, `worktree-conflict`) |
+| 10 | local repository (`not-a-repository`, `object-not-found`, `commit-not-found`, `corrupt-data`, `worktree-conflict`, `local-repository`) |
 | 11 | `verify` found a problem |
 | 12 | `verify` needs `git` and it is not on `PATH` |
 | 13 | `clone-many`: some repositories failed |

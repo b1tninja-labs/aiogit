@@ -256,6 +256,34 @@ python verify_large.py           # clone git/git, check with real git (network)
 `verify_large.py` is the more meaningful of the two: it does not trust
 aiogit's own consistency, it asks `git` whether the result is sound (it clones from GitHub, so it needs the network).
 
+What the offline suite pins, beyond the happy path:
+
+- **Crash safety** (`core/repository/atomic.py`; `tests/test_crash_safety.py`, `test_stale_temps.py`,
+  `test_replace_retry.py`, `test_tag_record_lock.py`). Every write is a temporary file renamed over its target, or git's
+  `<file>.lock` protocol for refs, `HEAD`, `index`, `shallow`, `config` and the tag record. The Nth `open`, `write` or
+  `replace` is made to fail for every N and the repository must stay one `git fsck` accepts, with no `.tmp` or `.lock`
+  left. A leftover `.lock` is reported with its age and never deleted; a `.tmp` file this module named, a day old, is
+  swept at the start of clone, fetch and bundle application. A Windows rename refused because another process holds the
+  file is retried, then reported as `LocalRepositoryError`; POSIX syncs the directory after the rename.
+- **HTTP policy** (`HttpPolicy`, `core/transport/guarded.py`; `tests/test_http_guards.py`, `test_bundle_guards.py`):
+  at most 5 redirects, none to another host or from https to http unless allowed, `Authorization` never sent to another
+  origin, a compressed body capped after decoding, an optional read timeout.
+- **Bounded reads** (`core/repository/boundedread.py`; `tests/test_bounded_reads.py`, `test_resource_limits.py`): `HEAD`,
+  loose refs, `packed-refs`, `shallow`, `config`, `index` and the tag record are read with a ceiling, and a file over it
+  is `CorruptDataError`.
+- **Object format** (`core/objects/format.py`; `tests/test_sha256.py`): SHA-1 and SHA-256 repositories, read from
+  `.git/config`, never mixed within one operation.
+- **Bundle guards** (`tests/test_bundle_guards.py`, `test_bundle_uri.py`, `test_bundle_apply.py`): header lines and
+  count, list lines and size, a header line that never ends is refused while it streams, relative URIs resolve against the
+  final URL, and a failed write falls back to a plain clone when asked.
+
+The limits are opt-in unless a default is named: the total pack bytes (`max_bytes`), one request's pack
+(`max_pack_bytes`, default off), what a pack inflates to (`max_inflated_bytes`, default off), a bundle (`max_bundle_bytes`,
+default off) and the `HttpPolicy` knobs that relax the redirect rules. The guards on ref advertisements (1,000,000 refs,
+256 MiB, 16 KiB a line), bundle headers (1,000,000 lines, 16 KiB a line), local text files and decompressed HTTP bodies
+(2 GiB) are on by default. Pack data is not capped by default: a pack may be tens of gigabytes. The empty-advertisement
+guard of `prune` is on by default and `prune_empty=True` lifts it.
+
 ## Testing
 
 The default run is offline: `python -m pytest` contacts no real host. Tests that need a remote clone, fetch

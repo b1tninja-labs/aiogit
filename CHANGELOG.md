@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `LocalRepositoryError` (`aiogit.errors`, `kind = "local-repository"`, exit code 10): a rename or write of a local file
+  failed. Raised by `atomic.py` when Windows refuses a rename after retries (see Changed) and by `clone_with_bundle`
+  when an `OSError` interrupts writing a bundle.
+- `prune_empty: bool = False` (keyword-only) on `clone` and `clone_or_raise`, as on `fetch`: a clone into a directory
+  that already holds remote-tracking branches (or, with `tags`, recorded tags) of `remote_name` refuses, with
+  `ServerError`, to prune against an advertisement with no branches.
+- `aiogit.core.repository.atomic.sweep_stale_temps`, `TEMP_NAME`, `STALE_TEMP_SECONDS` (one day) and
+  `REPLACE_BACKOFF_SECONDS`: clone, fetch and `apply_bundle` start by removing the `.<name>.<pid>.<8 hex>.tmp` files
+  a killed process left in `.git` that are older than a day. Nothing else is removed, never a `.lock`. Temporary
+  files of the working tree are not swept.
 - `max_inflated_bytes: int | None = None` (keyword-only) on `apply_bundle` and `clone_with_bundle`: the per-pack
   inflation cap now reaches the bundle's pack, the repository's own packs read to complete a thin one
   (`missing_delta_bases`, `ObjectSet.from_packs`), the incremental fetch and the fill rounds. `clone_with_bundle`
@@ -85,6 +95,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `LockHeldError` says how long ago the `.lock` was last modified, so a lock hours old is recognisably a dead
+  process's. It is still never deleted.
+- On Windows a rename (`os.replace`) refused with `PermissionError`, because another process holds the file open, is
+  retried after 0.05, 0.1, 0.2, 0.4 and 0.8 seconds and then raised as `LocalRepositoryError` naming the file. On POSIX
+  the parent directory is fsynced after each rename (not for the working tree, which is written without fsync).
+- A bundle list's relative `uri` resolves against the URL the list was served from after redirects
+  (`fetch_bundle_list`, `fetch_bundle_or_list`), not the URL first asked for.
 - Behaviour change: `CredentialConfig(sources=[...])` with a string that is not `"env"`, `"gh_cli"` or `"keyring"`
   (`"ghcli"`, say) is now a `ConfigurationError` naming the valid names, raised when the `CredentialManager` is
   built. It used to be dropped silently, so a typo left a manager with no source and no token and no message. A
@@ -100,9 +117,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ObjectSet` applies to the repository's own packs; off by default, because a repository this library cloned may
   hold packs of tens of gigabytes. `clone`, `fetch` and `clone_with_bundle` pass their own `max_inflated_bytes` to
   the extractors of their fill rounds.
+- A `CredentialConfig` source that is neither a name nor a `CredentialSource` raises `ConfigurationError` (an
+  `AiogitError`) instead of `ValueError`, and the message names the type rather than the value.
 
 ### Fixed
 
+- The record of fetched tags (`.git/aiogit/remote-tags/<remote>`) was read, changed and written back without a lock, so
+  two processes fetching into one repository could each lose the other's tags (and `prune` then treat them as a
+  person's own). The whole read-modify-write is under `<record>.lock`; a held lock stops the second with
+  `LockHeldError`.
+- `clone` with `prune` into a directory that already held remote-tracking branches had no empty-advertisement guard
+  (see `prune_empty` above).
+- A bundle download whose header line never ends (no newline) was buffered whole before being refused; it is refused
+  as soon as the unfinished line passes 16 KiB (`fetch_bundle`, `fetch_bundle_or_list`).
+- `clone_with_bundle(fallback_to_fetch=True)` did not fall back when an `OSError` (disk full, permission) interrupted
+  writing a bundle; the error is now a `LocalRepositoryError` and takes the same path as any other bundle failure.
 - `GhCliSource`: the `timeout` could be outlived. `subprocess.run` kills only the direct child and then waits for
   its pipes to close, so a grandchild that held them (a wrapper script, an auth helper `gh` started) kept the
   caller waiting well past it. `gh auth token` and `gh --version` now run under `Popen` with
@@ -191,10 +220,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--help` as a URL or as a directory to delete (`verify_progress.py` removed an existing destination) and ran on
   import; they now have an argument parser, find `src/` relative to the file, and `verify_progress.py` refuses a
   destination that exists.
-
-### Changed
-- A `CredentialConfig` source that is neither a name nor a `CredentialSource` raises `ConfigurationError` (an
-  `AiogitError`) instead of `ValueError`, and the message names the type rather than the value.
 
 ## [0.3.0] - 2026-12-19
 

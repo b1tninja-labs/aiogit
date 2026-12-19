@@ -17,14 +17,18 @@ src/aiogit/
 │
 ├── core/                  the git protocol; works with any smart-HTTP git server
 │   ├── transport/
-│   │   └── http.py        GitHTTPClient (HTTP smart protocol; session reuse)
+│   │   ├── http.py        GitHTTPClient (HTTP smart protocol; session reuse)
+│   │   └── guarded.py     HttpPolicy, guarded_request: redirect, decompression and read-timeout limits for every request
 │   ├── protocol/
 │   │   ├── pkt_line.py    PktLineReader / PktLineWriter
 │   │   ├── upload_pack.py GitProtocolV2Client: capabilities, ls-refs, fetch, bundle-uri; RemoteRef, FetchResult
 │   │   └── bundle.py      bundle-uri: list_bundles, fetch_bundle, bundle list files, v2/v3 bundle headers
 │   ├── objects/
-│   │   └── pack.py        PackFile, PackIndex, PackObject (OFS and REF delta resolution)
+│   │   ├── pack.py        PackFile, PackIndex, PackObject (OFS and REF delta resolution)
+│   │   └── format.py      object format (sha1 or sha256): read from .git/config, hex and raw lengths, hashing
 │   └── repository/
+│       ├── atomic.py      crash-safe writes: atomic_write_bytes, locked_write_bytes, ref_lock, sweep_stale_temps
+│       ├── boundedread.py reads of small text files in .git with a ceiling (HEAD, refs, config, index, tag record)
 │       ├── fetch.py       fetch_pack, fetch_pack_set, NativePackStore, build_pack_index, thin-pack helpers
 │       ├── checkout.py    ObjectExtractor, WorkingDirectoryChecker, write_index, read_index, checkout
 │       ├── refs.py        list_refs, resolve_rev (HEAD, branches, tags, packed-refs, abbreviated ids)
@@ -85,6 +89,35 @@ the same one is used for every request of it.
   refused), `mode=all` in `creationToken` order, `mode=any` one bundle. `apply_bundle` refuses a bundle of another
   object format with `ProtocolError`, and raises `BundlePrerequisiteError` when the repository lacks a prerequisite.
   Afterwards the remaining history comes from a normal fetch with the bundle tips as `have` lines.
+- **Crash safety (`core/repository/atomic.py`).** A file is never seen half-written. `atomic_write_bytes` writes
+  `.<name>.<pid>.<8 hex>.tmp` beside the target, fsyncs it and renames it over the target (the parent directory is
+  fsynced afterwards on POSIX); `locked_write_bytes` and `ref_lock` take git's `<file>.lock` with `O_EXCL` for refs,
+  `HEAD`, `packed-refs`, `index`, `shallow`, `config` and the tag record (`.git/aiogit/remote-tags/<remote>`, whose whole
+  read-modify-write is under its lock). A held `.lock` raises `LockHeldError` with its age and is never deleted. Order
+  follows git: objects (`.pack`, then `.idx`) before the refs that name them. `sweep_stale_temps` removes this
+  module's own `.tmp` names older than a day at the start of clone, fetch and `apply_bundle`, and nothing else. On
+  Windows a rename refused with `PermissionError` is retried briefly, then `LocalRepositoryError` names the file.
+  `tests/test_crash_safety.py` fails every write in turn.
+- **HTTP policy (`core/transport/guarded.py`).** Every request, including bundle downloads, goes through
+  `guarded_request` under an `HttpPolicy`: 5 redirects, none cross-host or https to http unless allowed (bundle
+  downloads always allow cross-host, since a bundle may live on a CDN), `Authorization` only to the repository's
+  origin, `gzip`/`deflate` bodies capped after decoding (2 GiB), optional `read_timeout`.
+- **Bounded local reads (`core/repository/boundedread.py`).** A repository directory is untrusted input. `HEAD` and
+  loose refs (4 KiB), `config` (16 MiB), `index` (1 GiB, 10 million entries), `packed-refs` and `shallow` (64 MiB) and
+  the tag record (256 MiB) are read through `read_bounded_*`; over the limit is `CorruptDataError`, not memory.
+- **Object format (`core/objects/format.py`).** Every hash, raw id and hex length takes its algorithm from the
+  repository (`extensions.objectformat`), and mixing sha1 and sha256 in one operation is refused.
+- **Bundle guards.** A header is at most 1,000,000 lines of 16 KiB each, and a line that has not ended after 16 KiB
+  stops the download while it streams; a list is bounded in text, lines and line length; a relative `uri` resolves
+  against the list's final URL; one level of nested lists; an `http` URI for an `https` repository is refused. A write
+  that fails while applying a bundle is a `LocalRepositoryError` and, with `fallback_to_fetch=True` into a directory the
+  call created, becomes a plain clone.
+- **Limits and what is opt-in.** On by default: ref advertisement (1,000,000 refs, 256 MiB, 16 KiB a line), bundle
+  headers and lists, local text-file reads, decoded HTTP bodies, redirects, the `prune` empty-advertisement guard
+  (`prune_empty=True` lifts it, in `fetch` and `clone`). Off unless asked: `max_bytes` (total pack bytes),
+  `max_pack_bytes` (one request), `max_inflated_bytes` (per pack), `max_bundle_bytes`/`max_download_bytes`, a
+  `read_timeout`, cross-host or insecure redirects. Pack data is uncapped by default because a pack may be tens of
+  gigabytes.
 - **A rejected token does not lock out public repositories.** On 401/403 with a token, `GitHTTPClient`
   (`core/transport/http.py`) retries the request unauthenticated. GitHub answers a nonexistent repository with 401, which is folded into `RepositoryNotFound`.
 
@@ -105,6 +138,7 @@ AiogitError
   SizeLimitError              (kind "size-limit")
   ObjectNotFoundError   -> CommitNotFoundError, BundlePrerequisiteError
   NotARepositoryError
+  LocalRepositoryError        (kind "local-repository": a rename or write of a local file failed)
   CorruptDataError
   WorktreeConflictError       (kind "worktree-conflict")
 ```
@@ -115,7 +149,11 @@ chunk does not carry on past a spent budget or a silently unfiltered pack.
 ## Tests
 
 `python -m pytest` is offline. `tests/conftest.py` serves a small repository over the smart HTTP protocol on loopback
-(`git_server`) and refuses every other connection, so a stray network call fails instead of passing. Tests marked
+(`git_server`) and refuses every other connection, so a stray network call fails instead of passing. Crash safety
+is tested by failing the Nth `open`, `write` or `replace` of `atomic.py` for every N (`tests/test_crash_safety.py`,
+`test_stale_temps.py`, `test_replace_retry.py`, `test_tag_record_lock.py`); the HTTP policy, bounded reads, object
+format and bundle guards each have their own file (`test_http_guards.py`, `test_bounded_reads.py`, `test_sha256.py`,
+`test_bundle_guards.py`). Tests marked
 `network` need `--network`. Checks against the real `git` binary (`fsck`, `status`, `git clone` of the fixture) run
 when `git` is on the path. `tests/packfab.py` builds small packs in memory without git.
 
