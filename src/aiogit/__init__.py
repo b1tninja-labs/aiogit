@@ -34,6 +34,14 @@ from .core.repository.fetch import (
     missing_delta_bases,
     pack_checksum,
 )
+from .core.protocol.bundle import (
+    Bundle,
+    BundleInfo,
+    BundleList,
+    fetch_bundle,
+    list_bundles,
+    parse_bundle,
+)
 from .core.transport.http import GitHTTPClient
 from .log import Commit, rev_list
 
@@ -91,6 +99,12 @@ from .progress import (
 __version__ = "0.2.0"
 
 __all__ = [
+    "Bundle",
+    "BundleInfo",
+    "BundleList",
+    "fetch_bundle",
+    "list_bundles",
+    "parse_bundle",
     "PHASE_CHECKOUT",
     "PHASE_DISCOVER",
     "PHASE_DONE",

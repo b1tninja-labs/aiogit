@@ -1,0 +1,220 @@
+"""Protocol-v2 ``bundle-uri``: ask a server where it keeps pre-built bundles, and read one.
+
+A server that advertises ``bundle-uri`` can name bundle files (usually on a CDN) that hold most of its history, so a
+clone downloads them instead of making the server build a pack. This module does the two halves a caller needs:
+
+* :func:`list_bundles` sends the ``bundle-uri`` command and returns the advertised :class:`BundleInfo` entries;
+* :func:`fetch_bundle` downloads one, bounded by ``max_bytes``, and parses it into refs, prerequisites and the pack.
+
+Nothing here decides *which* bundle to use or applies it to a repository. The credential of the repository host is
+sent only to that host: a bundle on another host is fetched without it.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from urllib.parse import urlparse
+
+import aiohttp
+
+from ...errors import (
+    ProtocolError,
+    SizeLimitError,
+    UnsupportedSchemeError,
+    translate,
+)
+from .pkt_line import FLUSH_PKT, PktLineReader, PktLineResult, encode_pkt
+from .upload_pack import AGENT, GitProtocolV2Client
+
+_BUNDLE_V2 = b"# v2 git bundle\n"
+_BUNDLE_V3 = b"# v3 git bundle\n"
+_CHUNK = 64 * 1024
+
+
+@dataclass
+class BundleInfo:
+    """One advertised bundle: its id, where to download it, and any other ``bundle.<id>.<key>`` values."""
+
+    id: str
+    uri: str
+    extra: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class BundleList:
+    """The server's answer: the list-level settings (``version``, ``mode``, ``heuristic``) and the bundles."""
+
+    settings: dict[str, str] = field(default_factory=dict)
+    bundles: list[BundleInfo] = field(default_factory=list)
+
+
+@dataclass
+class Bundle:
+    """A parsed bundle file."""
+
+    version: int
+    capabilities: dict[str, str]
+    refs: dict[str, str]  # ref name -> object id
+    prerequisites: list[str]  # object ids the receiver must already have
+    pack_data: bytes
+
+
+def parse_bundle_list(lines: list[str]) -> BundleList:
+    """Turn ``key=value`` lines (``bundle.version=1``, ``bundle.<id>.uri=...``) into a :class:`BundleList`.
+
+    A bundle without a ``uri`` is dropped: there is nothing to download.
+    """
+    result = BundleList()
+    entries: dict[str, BundleInfo] = {}
+    order: list[str] = []
+    for line in lines:
+        key, sep, value = line.partition("=")
+        if not sep or not key.startswith("bundle."):
+            continue
+        rest = key[len("bundle.") :]
+        if "." not in rest:
+            result.settings[rest] = value
+            continue
+        # an id may itself contain dots; the last component is the key
+        bundle_id, _, name = rest.rpartition(".")
+        entry = entries.get(bundle_id)
+        if entry is None:
+            entry = entries[bundle_id] = BundleInfo(bundle_id, "")
+            order.append(bundle_id)
+        if name == "uri":
+            entry.uri = value
+        else:
+            entry.extra[name] = value
+    result.bundles = [entries[i] for i in order if entries[i].uri]
+    return result
+
+
+def parse_bundle_header(data: bytes) -> tuple[int, dict[str, str], dict[str, str], list[str], int]:
+    """Parse a bundle's text header: ``(version, capabilities, refs, prerequisites, offset_of_the_pack)``.
+
+    Raises :class:`ProtocolError` if the signature is not a v2 or v3 bundle or the header never ends.
+    """
+    if data.startswith(_BUNDLE_V2):
+        version, pos = 2, len(_BUNDLE_V2)
+    elif data.startswith(_BUNDLE_V3):
+        version, pos = 3, len(_BUNDLE_V3)
+    else:
+        raise ProtocolError(
+            "not a git bundle (no '# v2 git bundle' or '# v3 git bundle' signature)"
+        )
+    capabilities: dict[str, str] = {}
+    refs: dict[str, str] = {}
+    prerequisites: list[str] = []
+    while True:
+        end = data.find(b"\n", pos)
+        if end < 0:
+            raise ProtocolError("the bundle header is not terminated by a blank line")
+        line = data[pos:end].decode("utf-8", "replace")
+        pos = end + 1
+        if line == "":
+            return version, capabilities, refs, prerequisites, pos
+        if line.startswith("@"):
+            key, _, value = line[1:].partition("=")
+            capabilities[key] = value
+        elif line.startswith("-"):
+            prerequisites.append(line[1:].split(" ", 1)[0])
+        else:
+            oid, _, name = line.partition(" ")
+            refs[name] = oid
+
+
+def parse_bundle(data: bytes) -> Bundle:
+    """Parse a whole bundle file already in memory."""
+    version, capabilities, refs, prerequisites, offset = parse_bundle_header(data)
+    pack = data[offset:]
+    if not pack.startswith(b"PACK"):
+        raise ProtocolError("the bundle has no pack after its header")
+    return Bundle(version, capabilities, refs, prerequisites, pack)
+
+
+async def list_bundles(client: GitProtocolV2Client) -> BundleList:
+    """Send the ``bundle-uri`` command and return what the server lists.
+
+    An empty :class:`BundleList` means the server advertises the command but names no bundle. A server that does not
+    advertise ``bundle-uri`` at all raises :class:`ProtocolError` before anything is requested.
+    """
+    caps = await client.discover_capabilities()
+    if "bundle-uri" not in caps:
+        raise ProtocolError("the server does not advertise bundle-uri", url=client.repo_url)
+    body = encode_pkt(b"command=bundle-uri\n") + encode_pkt(f"agent={AGENT}\n".encode())
+    if caps.get("object-format") == "sha1":
+        body += encode_pkt(b"object-format=sha1\n")
+    body += b"0001" + FLUSH_PKT
+    url = client._upload_pack_url()
+    lines: list[str] = []
+    try:
+        async with aiohttp.ClientSession() as session:
+            headers = {
+                "Content-Type": "application/x-git-upload-pack-request",
+                "Accept": "application/x-git-upload-pack-result",
+                "Git-Protocol": "version=2",
+                "User-Agent": AGENT,
+                **client._auth_headers(),
+            }
+            async with session.post(
+                url, data=body, headers=headers, timeout=aiohttp.ClientTimeout(total=client.timeout)
+            ) as resp:
+                if resp.status != 200:
+                    raise ProtocolError(
+                        f"bundle-uri request answered HTTP {resp.status}",
+                        url=url,
+                        status=resp.status,
+                    )
+                reader = PktLineReader(resp.content)
+                while True:
+                    res = await reader.read()
+                    if res is PktLineResult.DATA:
+                        lines.append(reader.last_payload.decode("utf-8", "replace").rstrip("\n"))
+                    elif res in (PktLineResult.FLUSH, PktLineResult.EOF):
+                        break
+    except Exception as exc:
+        raise translate(exc, url=url) from exc
+    return parse_bundle_list(lines)
+
+
+async def fetch_bundle(
+    uri: str,
+    *,
+    max_bytes: int | None = None,
+    timeout: int = 300,
+    token: str | None = None,
+    repo_url: str | None = None,
+) -> Bundle:
+    """Download one bundle and parse it. Only ``https`` (or ``http``) URIs are accepted.
+
+    ``max_bytes`` bounds the download: the stream is aborted with :class:`SizeLimitError` as soon as the bytes
+    received pass it. ``token`` is sent only when ``uri`` is on the same host as ``repo_url``.
+    """
+    parsed = urlparse(uri)
+    if parsed.scheme not in ("http", "https"):
+        raise UnsupportedSchemeError(
+            f"bundle URI scheme {parsed.scheme!r} is not supported; only http and https", url=uri
+        )
+    headers = {"User-Agent": AGENT}
+    if token and repo_url and urlparse(repo_url).netloc == parsed.netloc:
+        headers["Authorization"] = f"Bearer {token}"
+    received = bytearray()
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(
+                uri, headers=headers, timeout=aiohttp.ClientTimeout(total=timeout)
+            ) as resp:
+                if resp.status != 200:
+                    raise ProtocolError(
+                        f"the bundle answered HTTP {resp.status}", url=uri, status=resp.status
+                    )
+                async for chunk in resp.content.iter_chunked(_CHUNK):
+                    received.extend(chunk)
+                    if max_bytes is not None and len(received) > max_bytes:
+                        raise SizeLimitError(
+                            f"the bundle is larger than the {max_bytes} bytes allowed; the download was aborted",
+                            url=uri,
+                        )
+    except Exception as exc:
+        raise translate(exc, url=uri) from exc
+    return parse_bundle(bytes(received))
