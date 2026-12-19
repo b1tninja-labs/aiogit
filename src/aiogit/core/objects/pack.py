@@ -5,20 +5,20 @@ Implements parsing of git pack files (.pack) and pack indexes (.idx).
 
 from __future__ import annotations
 
-import hashlib
 import struct
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
 from ...errors import CorruptDataError
+from .format import hash_object, raw_len, read_object_format
 
 
 @dataclass
 class PackObject:
     """A single object in a pack file."""
 
-    oid: str  # Object ID (SHA-1 hash)
+    oid: str  # Object ID (hex: the repository's hash, SHA-1 or SHA-256)
     type: int  # Object type (1=commit, 2=tree, 3=blob, 4=tag, 6=ofs-delta, 7=ref-delta)
     size: int  # Uncompressed size
     offset: int  # Offset in pack file
@@ -26,10 +26,16 @@ class PackObject:
 
 
 class PackIndex:
-    """Parse and query a git pack index file (.idx)."""
+    """Parse and query a git pack index file (.idx).
 
-    def __init__(self, idx_path: Path):
+    ``algo`` is the repository's object format (names are 20 bytes for ``sha1``, 32 for ``sha256``); by default
+    it is read from the config of the repository the index sits in (``<git dir>/objects/pack/``), else ``sha1``.
+    """
+
+    def __init__(self, idx_path: Path, algo: str | None = None):
         self.idx_path = idx_path
+        self.algo = algo or read_object_format(idx_path.parent.parent.parent)
+        self._width = raw_len(self.algo)
         self._data = idx_path.read_bytes()
         self._parse()
 
@@ -53,17 +59,17 @@ class PackIndex:
 
         self.num_objects = self.fanout[255]
 
-        # Object names (SHA-1 hashes, 20 bytes each)
+        # Object names (raw object ids)
         self.oids = []
         names_offset = 8 + 256 * 4
         for i in range(self.num_objects):
-            offset = names_offset + i * 20
-            oid_bytes = self._data[offset : offset + 20]
+            offset = names_offset + i * self._width
+            oid_bytes = self._data[offset : offset + self._width]
             self.oids.append(oid_bytes.hex())
 
         # CRC32 table
         self.crc32s = []
-        crc_offset = names_offset + self.num_objects * 20
+        crc_offset = names_offset + self.num_objects * self._width
         for i in range(self.num_objects):
             offset = crc_offset + i * 4
             crc = struct.unpack(">I", self._data[offset : offset + 4])[0]
@@ -93,7 +99,7 @@ class PackIndex:
             # Read until we run out or hit the trailer
             for i in range(self.num_objects - len(self.offsets)):
                 offset = large_offset_start + i * 8
-                if offset + 8 > len(self._data) - 40:  # Leave room for trailer
+                if offset + 8 > len(self._data) - 2 * self._width:  # Leave room for trailer
                     break
                 large_offset = struct.unpack(">Q", self._data[offset : offset + 8])[0]
                 self.large_offsets.append(large_offset)
@@ -129,8 +135,9 @@ class PackFile:
     OBJ_OFS_DELTA = 6
     OBJ_REF_DELTA = 7
 
-    def __init__(self, pack_path: Path, idx_path: Path | None = None):
+    def __init__(self, pack_path: Path, idx_path: Path | None = None, algo: str | None = None):
         self.pack_path = pack_path
+        self.algo = algo or read_object_format(pack_path.parent.parent.parent)
         self.idx_path = idx_path or pack_path.with_suffix(".idx")
         self._data = pack_path.read_bytes()
 
@@ -138,7 +145,7 @@ class PackFile:
         self._parse_header()
 
         # Parse index if available
-        self.index = PackIndex(self.idx_path) if self.idx_path.exists() else None
+        self.index = PackIndex(self.idx_path, self.algo) if self.idx_path.exists() else None
 
     def _parse_header(self):
         """Parse pack file header."""
@@ -190,8 +197,8 @@ class PackFile:
 
         # For delta objects, read base object reference
         if obj_type == self.OBJ_REF_DELTA:
-            # Skip the base OID (20 bytes) - we don't use it yet
-            pos += 20
+            # Skip the base OID - we don't use it yet
+            pos += raw_len(self.algo)
         elif obj_type == self.OBJ_OFS_DELTA:
             # Read negative offset
             byte = self._data[pos]
@@ -220,8 +227,7 @@ class PackFile:
 
         if obj_type in type_names:
             type_name = type_names[obj_type]
-            header = f"{type_name.decode()} {len(data)}\0".encode()
-            oid = hashlib.sha1(header + data).hexdigest()
+            oid = hash_object(self.algo, type_name, data).hex()
         else:
             # Delta objects - we'd need to reconstruct to get OID
             oid = ""

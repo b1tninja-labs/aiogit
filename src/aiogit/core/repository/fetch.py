@@ -26,6 +26,7 @@ from ...errors import (
     ThinPackError,
 )
 from ...progress import PHASE_FETCH, PHASE_FILL, ProgressTracker
+from ..objects.format import DEFAULT_FORMAT, hash_object, raw_len, read_object_format
 from ..protocol.upload_pack import FetchResult, GitProtocolV2Client
 
 # How many missing delta bases to request per follow-up round. Small on
@@ -53,8 +54,8 @@ __all__ = [
 ]
 
 
-def _sha1(data: bytes) -> bytes:
-    return hashlib.sha1(data).digest()
+def _digest(algo: str, data: bytes) -> bytes:
+    return hashlib.new(algo, data).digest()
 
 
 @dataclass
@@ -84,14 +85,16 @@ class ObjectSet:
     resolved: dict[tuple[int, int], tuple[int, bytes]]
     # oid -> (obj_type, body), for every object reachable here
     objects: dict[bytes, tuple[int, bytes]]
+    # the object format the packs are in: it sets the size of a raw oid and the hash that names an object
+    algo: str = DEFAULT_FORMAT
 
     @classmethod
-    def from_packs(cls, packs: list[bytes]) -> ObjectSet:
-        set_ = cls(resolved={}, objects={})
+    def from_packs(cls, packs: list[bytes], algo: str = DEFAULT_FORMAT) -> ObjectSet:
+        set_ = cls(resolved={}, objects={}, algo=algo)
 
         # Walk each pack once and keep the entries, so repeated passes do not
         # re-decompress the whole pack each time.
-        all_entries: list[list[_PackEntry]] = [_walk_pack_entries(pack) for pack in packs]
+        all_entries: list[list[_PackEntry]] = [_walk_pack_entries(pack, algo) for pack in packs]
 
         # Seed with complete objects: entries that are not deltas.
         for pi, entries in enumerate(all_entries):
@@ -134,7 +137,9 @@ class ObjectSet:
         # An OID names exactly one object, so whichever reconstruction produced
         # it is authoritative. setdefault keeps the first, which is fine because
         # resolution now happens in dependency order.
-        self.objects.setdefault(_hash_object(_git_type(obj_type), body), (obj_type, body))
+        self.objects.setdefault(
+            _hash_object(_git_type(obj_type), body, self.algo), (obj_type, body)
+        )
 
     def base_for(self, pi: int, entry: _PackEntry) -> tuple[int, bytes] | None:
         """Look up the base object an entry deltas against."""
@@ -151,7 +156,9 @@ class ObjectSet:
     def blocked(self, pi: int, pack: bytes) -> list[_PackEntry]:
         """Entries whose base could not be reconstructed."""
         return [
-            entry for entry in _walk_pack_entries(pack) if (pi, entry.offset) not in self.resolved
+            entry
+            for entry in _walk_pack_entries(pack, self.algo)
+            if (pi, entry.offset) not in self.resolved
         ]
 
 
@@ -159,6 +166,8 @@ def build_pack_index(
     pack_data: bytes,
     object_set: ObjectSet | None = None,
     pack_index: int = 0,
+    *,
+    algo: str | None = None,
 ) -> bytes:
     """Build a pack index (``.idx`` v2) for ``pack_data``.
 
@@ -169,14 +178,17 @@ def build_pack_index(
     is one of several that arrived together; a thin fetch spreads deltas across
     packs, and resolving a pack in isolation leaves most of its entries
     unresolvable. Without the set, only this pack's own entries are used.
+
+    ``algo`` is the object format of the pack (``sha1`` or ``sha256``); by default the set's, else ``sha1``.
     """
-    entries = _walk_pack_entries(pack_data)
+    algo = algo or (object_set.algo if object_set is not None else DEFAULT_FORMAT)
+    entries = _walk_pack_entries(pack_data, algo)
 
     if not entries:
         raise CorruptDataError("pack contains no entries")
 
     if object_set is None:
-        object_set = ObjectSet.from_packs([pack_data])
+        object_set = ObjectSet.from_packs([pack_data], algo)
 
     blocked = object_set.blocked(pack_index, pack_data)
     if blocked:
@@ -186,10 +198,10 @@ def build_pack_index(
             f"{entry.offset} has a base that could not be reconstructed"
         )
 
-    indexed: list[tuple[bytes, int, int]] = []  # (oid20, crc32, offset)
+    indexed: list[tuple[bytes, int, int]] = []  # (raw oid, crc32, offset)
     for entry in entries:
         obj_type, body = object_set.resolved[(pack_index, entry.offset)]
-        oid = _hash_object(_git_type(obj_type), body)
+        oid = _hash_object(_git_type(obj_type), body, algo)
 
         # Git's per-entry CRC covers the entry header through the end of its
         # compressed data -- exactly pack[offset:end].
@@ -201,7 +213,7 @@ def build_pack_index(
 
     indexed.sort(key=lambda row: row[0])
 
-    return _encode_idx(indexed, pack_data)
+    return _encode_idx(indexed, pack_data, algo)
 
 
 def _resolve_order(entries: list[_PackEntry]) -> list[_PackEntry]:
@@ -230,12 +242,11 @@ def _git_type(obj_type: int) -> bytes:
         raise CorruptDataError(f"unknown pack object type {obj_type}") from None
 
 
-def _hash_object(kind: bytes, body: bytes) -> bytes:
-    header = kind + b" " + str(len(body)).encode() + b"\x00"
-    return _sha1(header + body)
+def _hash_object(kind: bytes, body: bytes, algo: str = DEFAULT_FORMAT) -> bytes:
+    return hash_object(algo, kind, body)
 
 
-def _walk_pack_entries(pack_data: bytes) -> list[_PackEntry]:
+def _walk_pack_entries(pack_data: bytes, algo: str = DEFAULT_FORMAT) -> list[_PackEntry]:
     """Walk pack entries.
 
     Returns a list of :class:`_PackEntry` where ``end`` is the exclusive end
@@ -278,8 +289,9 @@ def _walk_pack_entries(pack_data: bytes) -> list[_PackEntry]:
             neg, pos = _read_ofs_delta_offset(pack_data, pos)
             base_offset = start - neg
         elif obj_type == OBJ_REF_DELTA:
-            base_oid = pack_data[pos : pos + 20]
-            pos += 20
+            width = raw_len(algo)
+            base_oid = pack_data[pos : pos + width]
+            pos += width
 
         body, pos = _read_deflated(pack_data, pos)
         entries.append(
@@ -422,7 +434,9 @@ def _read_varint(data: bytes, pos: int) -> tuple[int, int]:
         shift += 7
 
 
-def _encode_idx(indexed: list[tuple[bytes, int, int]], pack_data: bytes) -> bytes:
+def _encode_idx(
+    indexed: list[tuple[bytes, int, int]], pack_data: bytes, algo: str = DEFAULT_FORMAT
+) -> bytes:
     """Encode a v2 pack index from sorted ``(oid, crc, offset)`` rows."""
     idx = bytearray()
 
@@ -458,31 +472,33 @@ def _encode_idx(indexed: list[tuple[bytes, int, int]], pack_data: bytes) -> byte
     for off in large:
         idx.extend(struct.pack(">Q", off))
 
-    # Trailer: the pack's SHA-1, then the index's own SHA-1 over everything
+    # Trailer: the pack's checksum, then the index's own over everything
     # above. Note that a pack's checksum covers everything *except* its own
-    # trailing 20 bytes -- those bytes are the checksum, so hashing the whole
+    # trailing hash -- those bytes are the checksum, so hashing the whole
     # file yields a different value and git rejects the index outright.
-    idx.extend(pack_checksum(pack_data))
-    idx.extend(_sha1(bytes(idx)))
+    idx.extend(pack_checksum(pack_data, algo))
+    idx.extend(_digest(algo, bytes(idx)))
 
     return bytes(idx)
 
 
-def pack_checksum(pack_data: bytes) -> bytes:
+def pack_checksum(pack_data: bytes, algo: str = DEFAULT_FORMAT) -> bytes:
     """Return the checksum git associates with ``pack_data``.
 
-    This is the SHA-1 of the pack with its trailing 20 bytes excluded, which
-    is also the digest that appears in the ``pack-<digest>.pack`` filename.
+    This is the hash (SHA-1, or SHA-256 for a ``sha256`` repository) of the pack with its trailing hash
+    excluded, which is also the digest that appears in the ``pack-<digest>.pack`` filename.
     """
-    return _sha1(pack_data[:-20])
+    return _digest(algo, pack_data[: -raw_len(algo)])
 
 
 class NativePackStore:
     """Writes fetched packs and their indexes into a repository."""
 
-    def __init__(self, pack_dir: Path):
+    def __init__(self, pack_dir: Path, algo: str | None = None):
         self.pack_dir = pack_dir
         pack_dir.mkdir(parents=True, exist_ok=True)
+        # the repository's object format: given, else read from the config of the repository ``pack_dir`` is in
+        self.algo = algo or read_object_format(pack_dir.parent.parent)
 
     def save(
         self,
@@ -509,16 +525,16 @@ class NativePackStore:
 
         # Write every pack before indexing any of them.
         for pack in all_packs:
-            digest = pack_checksum(pack).hex()
+            digest = pack_checksum(pack, self.algo).hex()
             (self.pack_dir / f"pack-{digest}.pack").write_bytes(pack)
 
         # Resolve deltas across the whole set at once.
-        object_set = ObjectSet.from_packs(all_packs)
+        object_set = ObjectSet.from_packs(all_packs, self.algo)
 
         results: list[tuple[Path, Path]] = []
         for pi, pack in enumerate(all_packs):
-            digest = pack_checksum(pack).hex()
-            idx_data = build_pack_index(pack, object_set=object_set, pack_index=pi)
+            digest = pack_checksum(pack, self.algo).hex()
+            idx_data = build_pack_index(pack, object_set=object_set, pack_index=pi, algo=self.algo)
             idx_path = self.pack_dir / f"pack-{digest}.idx"
             idx_path.write_bytes(idx_data)
             results.append((self.pack_dir / f"pack-{digest}.pack", idx_path))
@@ -581,7 +597,7 @@ async def fetch_pack(
     return result
 
 
-def missing_delta_bases(pack_data: bytes) -> list[bytes]:
+def missing_delta_bases(pack_data: bytes, algo: str = DEFAULT_FORMAT) -> list[bytes]:
     """Return OIDs of REF_DELTA bases that this pack does not contain.
 
     A server answering a shallow request may send a *thin* pack: deltas whose
@@ -589,9 +605,9 @@ def missing_delta_bases(pack_data: bytes) -> list[bytes]:
     turned into index rows without their bases, so the caller needs to know
     which OIDs to ask for.
     """
-    entries = _walk_pack_entries(pack_data)
+    entries = _walk_pack_entries(pack_data, algo)
     # A delta in the pack is a base too, once it resolves: a REF_DELTA chain names each link by oid.
-    present = set(ObjectSet.from_packs([pack_data]).objects)
+    present = set(ObjectSet.from_packs([pack_data], algo).objects)
 
     return [
         entry.base_oid
@@ -607,6 +623,7 @@ def store_loose_objects(
     packs: list[bytes],
     only: set[str] | None = None,
     alongside: list[bytes] | None = None,
+    algo: str | None = None,
 ) -> int:
     """Write objects from ``packs`` as loose objects.
 
@@ -624,11 +641,13 @@ def store_loose_objects(
             shows up in ``git fsck`` as dangling.
         alongside: Packs already on disk. A follow-up pack may delta against
             them, so they must be in scope when it is resolved.
+        algo: The repository's object format; by default read from the config next to ``objects_dir``.
 
     Returns:
         The number of objects written.
     """
     wanted = {oid.lower() for oid in only} if only is not None else None
+    algo = algo or read_object_format(objects_dir.parent)
 
     written = 0
     # Resolve the follow-up packs together with everything already held. A
@@ -636,14 +655,14 @@ def store_loose_objects(
     # resolving it in isolation produces a body that hashes to something else
     # entirely -- which git then reports as a corrupt object.
     try:
-        combined = ObjectSet.from_packs([*(alongside or []), *packs])
+        combined = ObjectSet.from_packs([*(alongside or []), *packs], algo)
     except FetchError:
         return 0
 
     # Objects the existing packs already provide must not be rewritten as loose:
     # a loose copy can differ from the packed one if the delta resolved against
     # the wrong base, and git would then see two objects with one name.
-    existing = ObjectSet.from_packs(list(alongside)) if alongside else None
+    existing = ObjectSet.from_packs(list(alongside), algo) if alongside else None
 
     for oid, (obj_type, body) in combined.objects.items():
         hexoid = oid.hex()
@@ -652,7 +671,7 @@ def store_loose_objects(
         if existing is not None and oid in existing.objects:
             continue
 
-        # Loose objects live at <first two hex chars>/<remaining 38>. Slicing
+        # Loose objects live at <first two hex chars>/<the remaining 38 (64 for sha256)>. Slicing
         # the raw bytes and hexing each half would give 4 characters for the
         # directory, which git never looks in.
         path = objects_dir / hexoid[:2] / hexoid[2:]
@@ -731,6 +750,7 @@ async def fetch_missing_blobs(
 
     packs: list[bytes] = []
     seen: set[bytes] = set()
+    algo = await client.object_format()
 
     for start in range(0, len(missing), batch):
         chunk = missing[start : start + batch]
@@ -747,7 +767,7 @@ async def fetch_missing_blobs(
         if not result.pack_data:
             continue
 
-        digest = pack_checksum(result.pack_data)
+        digest = pack_checksum(result.pack_data, algo)
         if digest in seen:
             continue
         seen.add(digest)
@@ -822,6 +842,7 @@ async def fetch_pack_set(
             session=session,
         )
 
+    algo = await client.object_format()
     result = await client.fetch(
         want_oids=want_oids,
         deepen=depth,
@@ -835,7 +856,7 @@ async def fetch_pack_set(
 
     packs = [result.pack_data]
     asked = {oid.lower() for oid in want_oids}
-    seen = {pack_checksum(result.pack_data)}
+    seen = {pack_checksum(result.pack_data, algo)}
 
     for round_no in range(1, max_rounds + 1):
         # Collect bases missing from any pack we hold, deduplicated and minus
@@ -843,7 +864,7 @@ async def fetch_pack_set(
         pending: list[str] = []
         queued: set[str] = set()
         for pack in packs:
-            for oid in missing_delta_bases(pack):
+            for oid in missing_delta_bases(pack, algo):
                 hexoid = oid.hex()
                 if hexoid in asked or hexoid in queued:
                     continue
@@ -868,7 +889,9 @@ async def fetch_pack_set(
         # Wants are batched, because a large want list makes the server cover
         # only part of it -- verified against GitHub, where a bulk request
         # delivered 43 of 91 objects but a single-object request delivered it.
-        owned = sorted(oid.hex() for oid, (_t, _b) in ObjectSet.from_packs(packs).objects.items())
+        owned = sorted(
+            oid.hex() for oid, (_t, _b) in ObjectSet.from_packs(packs, algo).objects.items()
+        )
 
         for start in range(0, len(pending), _FOLLOW_UP_BATCH):
             batch = pending[start : start + _FOLLOW_UP_BATCH]
@@ -883,7 +906,7 @@ async def fetch_pack_set(
             if not follow_up.pack_data:
                 continue
 
-            digest = pack_checksum(follow_up.pack_data)
+            digest = pack_checksum(follow_up.pack_data, algo)
             if digest in seen:
                 continue
             seen.add(digest)

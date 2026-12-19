@@ -23,6 +23,7 @@ from urllib.parse import urlparse
 import aiohttp
 
 from .auth.credentials import CredentialManager
+from .core.objects.format import check_format, read_object_format, require_same_format
 from .core.repository.checkout import ObjectExtractor
 from .core.repository.bundle_apply import _complete_thin_pack
 from .core.repository.fetch import (
@@ -45,7 +46,7 @@ from .core.repository.incremental import (
     select_remote_refs,
     update_shallow,
 )
-from .core.repository.refs import list_refs
+from .core.repository.refs import delete_ref, list_refs
 from .core.protocol.upload_pack import GitProtocolV2Client
 from .core.transport.http import GitHTTPClient
 from .errors import (
@@ -105,6 +106,9 @@ class NativeGitResult:
     # Set by fetch: tags that were not moved because the repository already has that name at another object
     # (a tag is never overwritten), as ``{ref name: oid the remote has}``.
     refs_rejected: dict[str, str] = field(default_factory=dict)
+    # Set by clone and fetch when ``prune`` was asked for: the refs that were removed because the remote no
+    # longer has them (``refs/remotes/<remote_name>/<branch>``, and with ``tags`` the tags that came from it).
+    pruned: list[str] = field(default_factory=list)
 
     def raise_for_error(self) -> None:
         """Re-raise the caught exception, if there was one.
@@ -221,9 +225,18 @@ def _resolve_token(repo_url: str, token: str | None, auto_resolve_token: bool) -
 
 
 async def _init_repo_layout(
-    dest: pathlib.Path, repo_url: str, remote_name: str = "origin"
+    dest: pathlib.Path,
+    repo_url: str,
+    remote_name: str = "origin",
+    *,
+    object_format: str = "sha1",
 ) -> pathlib.Path:
-    """Create the directory structure of a git repository."""
+    """Create the directory structure of a git repository.
+
+    ``object_format`` is the hash algorithm of the remote's repository. A ``sha256`` repository is recorded
+    as git records it: ``core.repositoryformatversion = 1`` and ``extensions.objectformat = sha256``.
+    """
+    check_format(object_format)
     dest.mkdir(parents=True, exist_ok=True)
     git_dir = dest / ".git"
     git_dir.mkdir(exist_ok=True)
@@ -239,9 +252,10 @@ async def _init_repo_layout(
     # 100755 file as modified even though the content matches exactly.
     filemode = "false" if os.name == "nt" else "true"
 
+    sha256 = object_format == "sha256"
     (git_dir / "config").write_text(
         "[core]\n"
-        "\trepositoryformatversion = 0\n"
+        f"\trepositoryformatversion = {1 if sha256 else 0}\n"
         f"\tfilemode = {filemode}\n"
         "\tbare = false\n"
         "\tlogallrefupdates = true\n"
@@ -249,6 +263,7 @@ async def _init_repo_layout(
         f'[remote "{remote_name}"]\n'
         f"\turl = {repo_url}\n"
         f"\tfetch = +refs/heads/*:refs/remotes/{remote_name}/*\n"
+        + ("[extensions]\n\tobjectformat = sha256\n" if sha256 else "")
     )
     _write_ref(git_dir / "HEAD", "ref: refs/heads/master")
 
@@ -336,7 +351,7 @@ async def _fill_missing_and_checkout(
                 rounds=round_no,
             )
 
-        have = _object_set_for(packs)
+        have = _object_set_for(packs, read_object_format(git_dir))
         extra = await fetch_missing_blobs(
             repo_url,
             needed=extractor.missing_blobs,
@@ -372,11 +387,9 @@ async def _fill_missing_and_checkout(
     return len(await extractor.list_objects())
 
 
-def _object_set_for(packs: list[bytes]):
-    """Build the object set for a list of packs."""
-    from .core.repository.fetch import ObjectSet
-
-    return ObjectSet.from_packs(packs) if packs else ObjectSet.from_packs([])
+def _object_set_for(packs: list[bytes], algo: str = "sha1") -> ObjectSet:
+    """Build the object set for a list of packs in the repository's object format."""
+    return ObjectSet.from_packs(packs, algo)
 
 
 def _clear_pack_dir(git_dir: pathlib.Path) -> None:
@@ -449,6 +462,84 @@ async def _plan_clone_refs(
     return _RefPlan(wants, chosen_branches, chosen_tags, primary, chosen_branches[primary])
 
 
+def _tag_record_path(git_dir: pathlib.Path, remote_name: str) -> pathlib.Path:
+    return git_dir / "aiogit" / "remote-tags" / remote_name
+
+
+def _read_tag_record(git_dir: pathlib.Path, remote_name: str) -> dict[str, str]:
+    """The tags fetched from ``remote_name`` and not since touched: ``{refs/tags/<tag>: oid it was written at}``.
+
+    A tag ref carries no record of where it came from, so ``prune`` could not tell the remote's tags from the
+    ones a person made. This file, written when a fetch or clone stores tags, is that record.
+    """
+    try:
+        text = _tag_record_path(git_dir, remote_name).read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    out: dict[str, str] = {}
+    for line in text.splitlines():
+        oid, _, ref = line.partition(" ")
+        if oid and ref.startswith("refs/tags/"):
+            out[ref] = oid
+    return out
+
+
+def _write_tag_record(git_dir: pathlib.Path, remote_name: str, record: dict[str, str]) -> None:
+    path = _tag_record_path(git_dir, remote_name)
+    if not record:
+        path.unlink(missing_ok=True)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes("".join(f"{oid} {ref}\n" for ref, oid in sorted(record.items())).encode())
+
+
+def _record_tags(
+    git_dir: pathlib.Path, remote_name: str, written: dict[str, str], before: dict[str, str]
+) -> None:
+    """Remember tags this fetch wrote, unless the repository already had the name (it may be a person's own)."""
+    record = _read_tag_record(git_dir, remote_name)
+    changed = False
+    for ref, oid in written.items():
+        if ref not in before or ref in record:
+            if record.get(ref) != oid:
+                record[ref] = oid
+                changed = True
+    if changed:
+        _write_tag_record(git_dir, remote_name, record)
+
+
+def _prune_remote_refs(
+    git_dir: pathlib.Path, remote_name: str, advertised: dict[str, str], tags: bool
+) -> list[str]:
+    """Remove what the remote no longer has; return the removed ref names, sorted.
+
+    ``refs/remotes/<remote_name>/<branch>`` goes when ``refs/heads/<branch>`` is not in ``advertised`` (the
+    remote's whole ref advertisement, not only the branches this fetch asked for). The symbolic
+    ``refs/remotes/<remote_name>/HEAD`` is left. With ``tags``, a tag goes when it was fetched from this remote
+    (see :func:`_read_tag_record`), the remote no longer has it and it still has the object it was fetched at;
+    a tag a person made, moved or re-pointed is never removed. Local branches are never touched.
+    """
+    pruned: list[str] = []
+    prefix = f"refs/remotes/{remote_name}/"
+    for ref in list_refs(git_dir, (prefix,)):
+        branch = ref[len(prefix) :]
+        if branch == "HEAD" or f"refs/heads/{branch}" in advertised:
+            continue
+        if delete_ref(git_dir, ref, keep_dir=prefix.rstrip("/")):
+            pruned.append(ref)
+    if tags:
+        record = _read_tag_record(git_dir, remote_name)
+        local = list_refs(git_dir, ("refs/tags/",))
+        for ref, oid in list(record.items()):
+            if ref in advertised:
+                continue
+            if local.get(ref) == oid and delete_ref(git_dir, ref):
+                pruned.append(ref)
+            del record[ref]
+        _write_tag_record(git_dir, remote_name, record)
+    return sorted(pruned)
+
+
 def _write_clone_refs(git_dir: pathlib.Path, remote_name: str, plan: _RefPlan) -> dict[str, str]:
     """Write the local branch, ``HEAD``, the remote-tracking branches and the tags of a clone."""
     updated: dict[str, str] = {}
@@ -483,6 +574,7 @@ async def clone(
     remote_name: str = "origin",
     branches: str | Sequence[str] | None = None,
     tags: bool = False,
+    prune: bool = False,
 ) -> NativeGitResult:
     """Clone a repository: fetch a pack, write the working tree.
 
@@ -507,6 +599,9 @@ async def clone(
             and globs fetches those branches. The branch the working tree follows is the HEAD branch when it
             is among them, else ``main``, ``master`` or the first by name.
         tags: Also fetch every tag (annotated tags with their tag objects) into ``refs/tags``.
+        prune: Remove ``refs/remotes/<remote_name>/*`` refs the remote does not have, as :func:`fetch_or_raise`
+            does. Only matters when ``dest`` already holds remote-tracking refs from an earlier clone; the
+            removed refs are in ``NativeGitResult.pruned``.
 
     Returns:
         :class:`NativeGitResult` describing what happened. On failure,
@@ -548,7 +643,9 @@ async def clone(
 
         plan = await _plan_clone_refs(client, refs, branch, head_oid, branches, tags)
         head_oid = plan.primary_oid
-        git_dir = await _init_repo_layout(dest, repo_url, remote_name)
+        git_dir = await _init_repo_layout(
+            dest, repo_url, remote_name, object_format=await client.object_format()
+        )
 
         # A shallow fetch of a large repository comes back thin: the server
         # sends deltas whose bases it withholds, in several packs. Chase those
@@ -570,7 +667,12 @@ async def clone(
         # Ref files hold a bare OID followed by a single LF. git warns on a
         # missing LF, and on any trailing content after it -- so write bytes
         # directly rather than text, which would translate \n on Windows.
+        pruned = _prune_remote_refs(git_dir, remote_name, refs, tags) if prune else []
         updated = _write_clone_refs(git_dir, remote_name, plan)
+        if tags:
+            _record_tags(
+                git_dir, remote_name, {f"refs/tags/{n}": o for n, o in plan.tags.items()}, {}
+            )
 
         # Writing the packs happens inside the fill step, which owns the pack
         # directory so that every rewrite leaves one coherent set.
@@ -604,6 +706,7 @@ async def clone(
             pack_size=len(result.pack_data),
             object_count=object_count,
             refs_updated=updated,
+            pruned=pruned,
         )
 
     except AiogitError as exc:
@@ -630,6 +733,7 @@ async def clone_or_raise(
     remote_name: str = "origin",
     branches: str | Sequence[str] | None = None,
     tags: bool = False,
+    prune: bool = False,
 ) -> NativeGitResult:
     """Like :func:`clone`, but raises :class:`AiogitError` instead.
 
@@ -651,7 +755,7 @@ async def clone_or_raise(
             all, counting every request of the clone.
         require_filter: If True (default), a ``filter_spec`` the server does not advertise raises
             :class:`FilterNotSupportedError` before any pack is requested; False fetches in full instead.
-        remote_name, branches, tags: As for :func:`clone`.
+        remote_name, branches, tags, prune: As for :func:`clone`.
 
     Raises:
         AiogitError: On any failure.
@@ -681,7 +785,9 @@ async def clone_or_raise(
         )
         plan = await _plan_clone_refs(client, refs, branch, head_oid, branches, tags)
         head_oid = plan.primary_oid
-        git_dir = await _init_repo_layout(dest, repo_url, remote_name)
+        git_dir = await _init_repo_layout(
+            dest, repo_url, remote_name, object_format=await client.object_format()
+        )
         packs, result = await fetch_pack_set(
             repo_url,
             want_oids=plan.wants,
@@ -696,7 +802,12 @@ async def clone_or_raise(
         if result.shallow_oids:
             (git_dir / "shallow").write_text("\n".join(result.shallow_oids) + "\n")
 
+        pruned = _prune_remote_refs(git_dir, remote_name, refs, tags) if prune else []
         updated = _write_clone_refs(git_dir, remote_name, plan)
+        if tags:
+            _record_tags(
+                git_dir, remote_name, {f"refs/tags/{n}": o for n, o in plan.tags.items()}, {}
+            )
 
         object_count = 0
         if checkout:
@@ -728,6 +839,7 @@ async def clone_or_raise(
         pack_size=len(result.pack_data),
         object_count=object_count,
         refs_updated=updated,
+        pruned=pruned,
     )
 
 
@@ -747,6 +859,7 @@ async def fetch(
     remote_name: str = "origin",
     branches: str | Sequence[str] | None = None,
     tags: bool = False,
+    prune: bool = False,
 ) -> NativeGitResult:
     """Fetch the remote HEAD (or the ``branches`` and ``tags`` asked for) into an existing repository.
 
@@ -764,7 +877,7 @@ async def fetch(
             from available sources when token is None.
         max_bytes: Abort with :class:`SizeLimitError` once more than this many pack bytes have arrived.
         require_filter: Raise :class:`FilterNotSupportedError` instead of dropping an unadvertised filter.
-        remote_name, branches, tags: See :func:`fetch_or_raise`.
+        remote_name, branches, tags, prune: See :func:`fetch_or_raise`.
     """
     try:
         git_dir = dest / ".git"
@@ -786,6 +899,7 @@ async def fetch(
             remote_name=remote_name,
             branches=branches,
             tags=tags,
+            prune=prune,
         )
 
     except AiogitError as exc:
@@ -810,6 +924,7 @@ async def fetch_or_raise(
     remote_name: str = "origin",
     branches: str | Sequence[str] | None = None,
     tags: bool = False,
+    prune: bool = False,
 ) -> NativeGitResult:
     """Like :func:`fetch`, but raises :class:`AiogitError` instead.
 
@@ -851,6 +966,11 @@ async def fetch_or_raise(
         tags: ``True`` also fetches every tag into ``refs/tags/<tag>``. An annotated tag is followed to its
             commit and the tag object is stored. A tag the repository already has at another object is left as
             it is and reported in ``refs_rejected``; ``refs_updated`` lists every ref that was written.
+        prune: ``True`` first removes the ``refs/remotes/<remote_name>/<branch>`` refs whose branch the remote no
+            longer advertises (whatever ``branches`` selects; ``refs/remotes/<remote_name>/HEAD`` stays), and with
+            ``tags`` the tags that an earlier fetch with ``tags`` stored from this remote and the remote has since
+            dropped. Local branches, other remotes and tags a person made or moved are never touched, and nothing is
+            pruned when the fetch fails. The refs removed are listed in ``NativeGitResult.pruned``.
 
     Returns:
         The result; ``pack_size`` is the bytes received and ``object_count`` the objects that arrived (the
@@ -892,6 +1012,12 @@ async def fetch_or_raise(
             max_bytes=max_bytes,
             require_filter=require_filter,
             session=session,
+        )
+        # One repository has one hash algorithm for good: refuse a server of the other before anything moves.
+        require_same_format(
+            read_object_format(git_dir),
+            await client.object_format(),
+            what=f"the server at {repo_url}",
         )
         if patterns is None and not tags:
             # The remote HEAD alone, as always: one tip, and the branch it is (if any) names the tracking ref.
@@ -937,7 +1063,10 @@ async def fetch_or_raise(
                         url=repo_url,
                     )
 
-        # From here every object the new tips need is on disk: move the refs.
+        # From here every object the new tips need is on disk: prune what the remote dropped (first, so that a
+        # branch turned into a directory, or the reverse, does not stand in the way of the new ref), then move
+        # the refs.
+        pruned = _prune_remote_refs(git_dir, remote_name, refs, tags) if prune else []
         for name, oid in chosen_branches.items():
             ref = f"refs/remotes/{remote_name}/{name}"
             _write_ref(git_dir / ref, oid)
@@ -950,6 +1079,13 @@ async def fetch_or_raise(
                 continue
             _write_ref(git_dir / ref, oid)
             refs_updated[ref] = oid
+        if tags:
+            _record_tags(
+                git_dir,
+                remote_name,
+                {r: o for r, o in refs_updated.items() if r.startswith("refs/tags/")},
+                existing_tags,
+            )
         if wants:
             _write_fetch_head(
                 git_dir, primary_oid, primary_branch, repo_url, chosen_branches, chosen_tags
@@ -981,6 +1117,7 @@ async def fetch_or_raise(
         up_to_date=up_to_date,
         refs_updated=refs_updated,
         refs_rejected=refs_rejected,
+        pruned=pruned,
     )
 
 
