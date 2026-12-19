@@ -13,7 +13,7 @@ sent only to that host: a bundle on another host is fetched without it.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import aiohttp
 
@@ -130,6 +130,93 @@ def parse_bundle(data: bytes) -> Bundle:
     if not pack.startswith(b"PACK"):
         raise ProtocolError("the bundle has no pack after its header")
     return Bundle(version, capabilities, refs, prerequisites, pack)
+
+
+def parse_bundle_list_file(text: str, base_uri: str) -> BundleList:
+    """Parse a *bundle list* file (git-config syntax, as served at a ``bundle-uri``) into a :class:`BundleList`.
+
+    ``[bundle]`` holds the list settings (``version``, ``mode``, ``heuristic``); each ``[bundle "<id>"]`` section holds
+    a ``uri`` and optional keys such as ``creationToken``. A relative ``uri`` is resolved against ``base_uri``.
+    """
+    result = BundleList()
+    entries: dict[str, BundleInfo] = {}
+    order: list[str] = []
+    section: str | None = None  # None = outside any section, "" = [bundle], else the id
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            head = line[1:-1].strip()
+            if head == "bundle":
+                section = ""
+            elif (
+                head.startswith("bundle ")
+                and head[7:].strip().startswith('"')
+                and head.endswith('"')
+            ):
+                section = head[7:].strip()[1:-1]
+                if section not in entries:
+                    entries[section] = BundleInfo(section, "")
+                    order.append(section)
+            else:
+                section = None
+            continue
+        key, sep, value = line.partition("=")
+        if not sep or section is None:
+            continue
+        key, value = key.strip(), value.strip().strip('"')
+        if section == "":
+            result.settings[key] = value
+        elif key == "uri":
+            entries[section].uri = urljoin(base_uri, value)
+        else:
+            entries[section].extra[key] = value
+    result.bundles = [entries[i] for i in order if entries[i].uri]
+    return result
+
+
+async def fetch_bundle_list(
+    uri: str,
+    *,
+    max_bytes: int = 1_000_000,
+    timeout: int = 60,
+    token: str | None = None,
+    repo_url: str | None = None,
+) -> BundleList:
+    """Download a bundle list file (small text; capped by ``max_bytes``) and parse it.
+
+    The server's ``bundle-uri`` answer may point at one of these instead of at a bundle. Entries whose ``uri`` is
+    itself a list are not followed here; the caller decides.
+    """
+    parsed = urlparse(uri)
+    if parsed.scheme not in ("http", "https"):
+        raise UnsupportedSchemeError(
+            f"bundle list URI scheme {parsed.scheme!r} is not supported", url=uri
+        )
+    headers = {"User-Agent": AGENT}
+    if token and repo_url and urlparse(repo_url).netloc == parsed.netloc:
+        headers["Authorization"] = f"Bearer {token}"
+    received = bytearray()
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(
+                uri, headers=headers, timeout=aiohttp.ClientTimeout(total=timeout)
+            ) as resp:
+                if resp.status != 200:
+                    raise ProtocolError(
+                        f"the bundle list answered HTTP {resp.status}", url=uri, status=resp.status
+                    )
+                async for chunk in resp.content.iter_chunked(_CHUNK):
+                    received.extend(chunk)
+                    if len(received) > max_bytes:
+                        raise SizeLimitError(
+                            f"the bundle list is larger than the {max_bytes} bytes allowed; aborted",
+                            url=uri,
+                        )
+    except Exception as exc:
+        raise translate(exc, url=uri) from exc
+    return parse_bundle_list_file(received.decode("utf-8", "replace"), uri)
 
 
 async def list_bundles(client: GitProtocolV2Client) -> BundleList:

@@ -39,6 +39,7 @@ from .core.protocol.bundle import (
     BundleInfo,
     BundleList,
     fetch_bundle,
+    fetch_bundle_list,
     list_bundles,
     parse_bundle,
 )
@@ -112,6 +113,7 @@ __all__ = [
     "apply_bundle",
     "clone_with_bundle",
     "fetch_bundle",
+    "fetch_bundle_list",
     "list_bundles",
     "parse_bundle",
     "PHASE_CHECKOUT",

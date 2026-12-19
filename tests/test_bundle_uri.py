@@ -159,3 +159,56 @@ async def test_the_repository_token_goes_only_to_the_repository_host() -> None:
     finally:
         await server.close()
     assert site.auth == ["Bearer secret", None, None]
+
+
+_LIST = """[bundle]
+\tversion = 1
+\tmode = all
+\theuristic = creationToken
+
+[bundle "100"]
+\turi = 100.bundle
+\tcreationToken = 100
+
+[bundle "200"]
+\turi = https://other.example/200.bundle
+\tcreationToken = 200
+
+[other]
+\turi = ignored
+
+[bundle "nouri"]
+\tcreationToken = 3
+"""
+
+
+def test_a_bundle_list_file_gives_settings_and_bundles_with_relative_uris_resolved() -> None:
+    from aiogit.core.protocol.bundle import parse_bundle_list_file
+
+    parsed = parse_bundle_list_file(_LIST, "https://cdn.example/a/b/bundle-list")
+    assert parsed.settings == {"version": "1", "mode": "all", "heuristic": "creationToken"}
+    assert [(b.id, b.uri) for b in parsed.bundles] == [
+        ("100", "https://cdn.example/a/b/100.bundle"),
+        ("200", "https://other.example/200.bundle"),
+    ]
+    assert parsed.bundles[0].extra == {"creationToken": "100"}
+
+
+async def test_fetch_bundle_list_downloads_parses_and_is_capped() -> None:
+    from aiogit import fetch_bundle_list
+
+    async def handler(request: web.Request) -> web.Response:
+        return web.Response(text=_LIST)
+
+    app = web.Application()
+    app.router.add_get("/l/bundle-list", handler)
+    server = TestServer(app)
+    await server.start_server()
+    url = f"http://{server.host}:{server.port}/l/bundle-list"
+    try:
+        listed = await fetch_bundle_list(url)
+        assert listed.bundles[0].uri == f"http://{server.host}:{server.port}/l/100.bundle"
+        with pytest.raises(SizeLimitError):
+            await fetch_bundle_list(url, max_bytes=50)
+    finally:
+        await server.close()
