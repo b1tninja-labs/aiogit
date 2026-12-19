@@ -342,3 +342,31 @@ async def test_prune_with_tags_still_drops_every_tag_of_a_server_that_has_branch
         git_server.url(NAME), dest, timeout=60, branches="*", tags=True, prune=True
     )
     assert sorted(result.pruned) == ["refs/tags/v0.1", "refs/tags/v1.0"]
+
+
+async def test_clone_with_prune_refuses_an_empty_advertisement_like_fetch(
+    git_server, tmp_path
+) -> None:  # noqa: ANN001
+    """A clone into a directory that already holds remote-tracking refs can prune, so it needs the same guard."""
+    from aiogit.errors import AiogitError
+
+    dest = tmp_path / "c"
+    await _cloned(git_server, dest, tags=True)
+    branches = _remote_refs(dest)
+    tags = list_refs(dest / ".git", ("refs/tags/",))
+    server = await _empty_server()
+    try:
+        url = f"http://{server.host}:{server.port}/r.git"
+        with pytest.raises(AiogitError, match="prune_empty=True"):
+            await clone_or_raise(url, dest, timeout=60, branches="*", prune=True)
+        result = await clone(url, dest, timeout=60, branches="*", prune=True)
+        assert not result.success and "prune_empty=True" in (result.error or "")
+        assert _remote_refs(dest) == branches
+        # tags only: no branch left, the recorded tags are what is at risk
+        for ref in branches:
+            (dest / ".git" / ref).unlink()
+        with pytest.raises(AiogitError, match="no branches and no tags.*prune_empty=True"):
+            await clone_or_raise(url, dest, timeout=60, branches="*", tags=True, prune=True)
+        assert list_refs(dest / ".git", ("refs/tags/",)) == tags
+    finally:
+        await server.close()

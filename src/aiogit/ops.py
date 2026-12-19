@@ -14,6 +14,7 @@ a subprocess-based implementation that no longer exists.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import pathlib
 from collections.abc import Sequence
@@ -24,7 +25,7 @@ import aiohttp
 
 from .auth.credentials import CredentialManager
 from .core.objects.format import check_format, read_object_format, require_same_format
-from .core.repository.atomic import atomic_write_bytes, locked_write_bytes
+from .core.repository.atomic import atomic_write_bytes, locked_write_bytes, ref_lock
 from .core.repository.checkout import ObjectExtractor
 from .core.repository.bundle_apply import _complete_thin_pack
 from .core.repository.fetch import (
@@ -564,19 +565,32 @@ def _write_tag_record(git_dir: pathlib.Path, remote_name: str, record: dict[str,
     )
 
 
+def _tag_record_lock(
+    git_dir: pathlib.Path, remote_name: str
+) -> contextlib.AbstractContextManager[None]:
+    """Hold ``<record>.lock`` (git's lock protocol) across a whole read-modify-write of the tag record.
+
+    Two processes fetching into one repository would otherwise each read the record, add their tags and write
+    it back, the second write losing the first's tags. A lock that is already held raises :class:`LockHeldError`
+    naming it; nothing is changed then.
+    """
+    return ref_lock(_tag_record_path(git_dir, remote_name))
+
+
 def _record_tags(
     git_dir: pathlib.Path, remote_name: str, written: dict[str, str], before: dict[str, str]
 ) -> None:
     """Remember tags this fetch wrote, unless the repository already had the name (it may be a person's own)."""
-    record = _read_tag_record(git_dir, remote_name)
-    changed = False
-    for ref, oid in written.items():
-        if ref not in before or ref in record:
-            if record.get(ref) != oid:
-                record[ref] = oid
-                changed = True
-    if changed:
-        _write_tag_record(git_dir, remote_name, record)
+    with _tag_record_lock(git_dir, remote_name):
+        record = _read_tag_record(git_dir, remote_name)
+        changed = False
+        for ref, oid in written.items():
+            if ref not in before or ref in record:
+                if record.get(ref) != oid:
+                    record[ref] = oid
+                    changed = True
+        if changed:
+            _write_tag_record(git_dir, remote_name, record)
 
 
 def _refuse_empty_prune(
@@ -636,15 +650,16 @@ def _prune_remote_refs(
         if delete_ref(git_dir, ref, keep_dir=prefix.rstrip("/")):
             pruned.append(ref)
     if tags:
-        record = _read_tag_record(git_dir, remote_name)
-        local = list_refs(git_dir, ("refs/tags/",))
-        for ref, oid in list(record.items()):
-            if ref in advertised:
-                continue
-            if local.get(ref) == oid and delete_ref(git_dir, ref):
-                pruned.append(ref)
-            del record[ref]
-        _write_tag_record(git_dir, remote_name, record)
+        with _tag_record_lock(git_dir, remote_name):
+            record = _read_tag_record(git_dir, remote_name)
+            local = list_refs(git_dir, ("refs/tags/",))
+            for ref, oid in list(record.items()):
+                if ref in advertised:
+                    continue
+                if local.get(ref) == oid and delete_ref(git_dir, ref):
+                    pruned.append(ref)
+                del record[ref]
+            _write_tag_record(git_dir, remote_name, record)
     return sorted(pruned)
 
 
@@ -683,6 +698,7 @@ async def clone(
     branches: str | Sequence[str] | None = None,
     tags: bool = False,
     prune: bool = False,
+    prune_empty: bool = False,
     max_pack_bytes: int | None = DEFAULT_MAX_PACK_BYTES,
     max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES,
     policy: HttpPolicy | None = None,
@@ -714,6 +730,9 @@ async def clone(
         prune: Remove ``refs/remotes/<remote_name>/*`` refs the remote does not have, as :func:`fetch_or_raise`
             does. Only matters when ``dest`` already holds remote-tracking refs from an earlier clone; the
             removed refs are in ``NativeGitResult.pruned``.
+        prune_empty: With ``prune``, a server that advertises no branches (and, with ``tags``, no tags) while
+            ``dest`` holds remote-tracking branches (or recorded tags) of ``remote_name`` is refused, so a failing
+            server cannot empty them; ``True`` allows it, as for :func:`fetch_or_raise`.
         max_pack_bytes: The most one fetch request buffers as pack data; off by default (a pack may be tens of
             gigabytes). :class:`SizeLimitError` past it. ``max_bytes`` is the total over the whole clone.
         max_inflated_bytes: Per pack, the most it may inflate to and, separately, its deltas reconstruct;
@@ -739,6 +758,8 @@ async def clone(
         refs = await ls_remote_or_raise(
             repo_url, timeout, token=token, auto_resolve_token=False, policy=policy
         )
+        if prune and not prune_empty:
+            _refuse_empty_prune(dest / ".git", remote_name, refs, repo_url, tags)
     except AiogitError as exc:
         return _failure(exc, url=repo_url)
 
@@ -866,6 +887,7 @@ async def clone_or_raise(
     branches: str | Sequence[str] | None = None,
     tags: bool = False,
     prune: bool = False,
+    prune_empty: bool = False,
     max_pack_bytes: int | None = DEFAULT_MAX_PACK_BYTES,
     max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES,
     policy: HttpPolicy | None = None,
@@ -891,7 +913,7 @@ async def clone_or_raise(
             all, counting every request of the clone.
         require_filter: If True (default), a ``filter_spec`` the server does not advertise raises
             :class:`FilterNotSupportedError` before any pack is requested; False fetches in full instead.
-        remote_name, branches, tags, prune: As for :func:`clone`.
+        remote_name, branches, tags, prune, prune_empty: As for :func:`clone`.
         max_pack_bytes, max_inflated_bytes, policy: As for :func:`clone`.
 
     Raises:
@@ -907,6 +929,8 @@ async def clone_or_raise(
         repo_url, timeout, token=token, auto_resolve_token=False, policy=policy
     )
     tracker.discovered(len(refs))
+    if prune and not prune_empty:
+        _refuse_empty_prune(dest / ".git", remote_name, refs, repo_url, tags)
 
     branch, head_oid = _pick_branch(refs)
     if not head_oid and branches is None:
