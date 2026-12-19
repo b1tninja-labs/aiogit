@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `tools/bench_scale.py`: an offline benchmark of index load and lookup, checkout of 100k files, `rev_list` over
+  100k commits, `collect_haves` and delta-heavy reads and saves, reporting wall time and peak memory of each in a
+  subprocess of its own.
 - `max_inflated_bytes: int | None = None` (keyword-only) on `apply_bundle` and `clone_with_bundle`: the per-pack
   inflation cap now reaches the bundle's pack, the repository's own packs read to complete a thin one
   (`missing_delta_bases`, `ObjectSet.from_packs`), the incremental fetch and the fill rounds. `clone_with_bundle`
