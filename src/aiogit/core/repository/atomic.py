@@ -11,6 +11,11 @@ Two ways of getting there, both ending in :func:`os.replace` (atomic on POSIX an
   a git or aiogit process is mid-update or was killed mid-update; it is never deleted on a guess, the writer
   stops with :class:`LockHeldError` naming it.
 
+After the rename the parent directory is fsynced on POSIX (so the new name survives a power cut; Windows has no
+such call and skips it). On Windows a rename refused with :class:`PermissionError` because another process has
+the target open is retried a few times with a short backoff (:data:`REPLACE_BACKOFF_SECONDS`) and then raised as
+:class:`~aiogit.errors.LocalRepositoryError` naming the file; any other error is raised at once.
+
 A temporary or lock file is removed again whenever the write fails, including on ``KeyboardInterrupt`` and
 task cancellation. A process killed outright can still leave one. A leftover ``.lock`` is reported by name, with
 its age, on the next run rather than overwritten or deleted (that is what git does too). A leftover temporary
@@ -32,12 +37,13 @@ import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
-from ...errors import AiogitError
+from ...errors import AiogitError, LocalRepositoryError
 
 __all__ = [
     "LockHeldError",
     "atomic_symlink",
     "atomic_write_bytes",
+    "REPLACE_BACKOFF_SECONDS",
     "STALE_TEMP_SECONDS",
     "TEMP_NAME",
     "locked_write_bytes",
@@ -57,6 +63,56 @@ class LockHeldError(AiogitError):
     """``<file>.lock`` exists, so another process is updating ``<file>`` or died doing it."""
 
     kind = "lock-held"
+
+
+#: Windows refuses to rename over a file another process has open (an antivirus scan, a ``git`` reading a pack).
+#: That ends by itself, so a rename refused with :class:`PermissionError` is retried after each of these waits
+#: (in seconds) before it is reported. POSIX has no such refusal and no retry.
+REPLACE_BACKOFF_SECONDS = (0.05, 0.1, 0.2, 0.4, 0.8)
+
+_WINDOWS = os.name == "nt"
+
+
+def _fsync_dir(directory: Path) -> None:
+    """Flush ``directory``'s entry for a rename to disk (POSIX; Windows cannot open a directory this way)."""
+    if _WINDOWS:
+        return
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        _fsync_path(fd)
+    finally:
+        os.close(fd)
+
+
+def _replace(src: Path, dst: Path, *, fsync: bool = True) -> None:
+    """``os.replace(src, dst)``, then (POSIX) fsync the parent directory so the rename survives a power cut.
+
+    On Windows a :class:`PermissionError` is retried after each wait in :data:`REPLACE_BACKOFF_SECONDS`; if it
+    persists, :class:`~aiogit.errors.LocalRepositoryError` names ``dst``.
+    """
+    waits = iter(REPLACE_BACKOFF_SECONDS if _WINDOWS else ())
+    while True:
+        try:
+            os.replace(src, dst)
+            break
+        except PermissionError as exc:
+            wait = next(waits, None)
+            if not _WINDOWS:
+                raise
+            if wait is None:
+                raise LocalRepositoryError(
+                    f"cannot replace {dst}: Windows refused the rename after "
+                    f"{len(REPLACE_BACKOFF_SECONDS) + 1} attempts ({exc}), so another process "
+                    "(git, an editor, a virus scanner) probably has it open. hint: close it and run again; "
+                    "nothing was changed",
+                    cause=exc,
+                ) from exc
+            time.sleep(wait)
+    if fsync:
+        _fsync_dir(dst.parent)
 
 
 def _age_text(seconds: float) -> str:
@@ -120,7 +176,7 @@ def atomic_write_bytes(
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     try:
         _write_new(tmp, data, fsync=fsync, exclusive=True, before_replace=before_replace)
-        os.replace(tmp, path)
+        _replace(tmp, path, fsync=fsync)
     except BaseException:
         with contextlib.suppress(OSError):
             tmp.unlink()
@@ -141,7 +197,7 @@ def atomic_symlink(path: Path | str, target: str) -> bool:
     except (OSError, NotImplementedError):
         return False
     try:
-        os.replace(tmp, path)
+        _replace(tmp, path)
     except BaseException:
         with contextlib.suppress(OSError):
             tmp.unlink()
@@ -182,7 +238,7 @@ def locked_write_bytes(path: Path | str, data: bytes, *, fsync: bool = True) -> 
     lock = _take(path)
     try:
         _write_new(lock, data, fsync=fsync, exclusive=False, before_replace=None)
-        os.replace(lock, path)
+        _replace(lock, path, fsync=fsync)
     except BaseException:
         with contextlib.suppress(OSError):
             lock.unlink()

@@ -62,6 +62,7 @@ from .errors import (
     EmptyPackError,
     FetchError,
     FilterNotSupportedError,
+    LocalRepositoryError,
     NotARepositoryError,
     ObjectNotFoundError,
     ProtocolError,
@@ -145,6 +146,7 @@ __all__ = [
     "KeyringSource",
     "NativeGitResult",
     "NativePackStore",
+    "LocalRepositoryError",
     "NotARepositoryError",
     # Objects
     "ObjectExtractor",

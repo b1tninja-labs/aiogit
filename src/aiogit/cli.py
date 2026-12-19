@@ -64,6 +64,7 @@ _EXIT_BY_KIND: dict[str, int] = {
     "filter-unsupported": EXIT_FILTER_UNSUPPORTED,
     "size-limit": EXIT_SIZE_LIMIT,
     "not-a-repository": EXIT_LOCAL,
+    "local-repository": EXIT_LOCAL,
     "object-not-found": EXIT_LOCAL,
     "commit-not-found": EXIT_LOCAL,
     "corrupt-data": EXIT_LOCAL,

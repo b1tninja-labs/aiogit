@@ -260,6 +260,15 @@ class CorruptDataError(AiogitError):
     kind = "corrupt-data"
 
 
+class LocalRepositoryError(AiogitError):
+    """The local repository or its files could not be written: a rename refused, a disk write that failed.
+
+    The message names the file and says what to try. Never raised for a failure of the network.
+    """
+
+    kind = "local-repository"
+
+
 class WorktreeConflictError(AiogitError):
     """A checkout would overwrite or delete a file the repository does not track, or one with local edits.
 
@@ -342,6 +351,7 @@ __all__ = [
     "CorruptDataError",
     "EmptyPackError",
     "FetchError",
+    "LocalRepositoryError",
     "NotARepositoryError",
     "ObjectNotFoundError",
     "ProtocolError",
