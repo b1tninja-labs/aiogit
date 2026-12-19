@@ -182,3 +182,54 @@ async def test_a_spent_budget_is_not_swallowed_by_the_blob_fetch_that_skips_fail
             )
     finally:
         await server.close()
+
+
+async def _clone_refs(monkeypatch: pytest.MonkeyPatch) -> None:
+    from aiogit import ops
+
+    async def refs(*args: object, **kwargs: object) -> dict[str, str]:
+        return {"HEAD": OID, "refs/heads/main": OID}
+
+    monkeypatch.setattr(ops, "ls_remote_or_raise", refs)
+
+
+async def test_clone_reports_an_unadvertised_filter_by_kind_and_requests_no_pack(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aiogit import ops
+
+    await _clone_refs(monkeypatch)
+    remote = _Remote("shallow", [b"PACK" + b"x" * 100])
+    server = await _serve(remote)
+    try:
+        result = await ops.clone(
+            _url(server), tmp_path / "c", filter_spec="blob:none", checkout=False
+        )
+        assert not result.success and result.error_kind == "filter-unsupported"
+        assert isinstance(result.error_cause, FilterNotSupportedError)
+        with pytest.raises(FilterNotSupportedError):
+            await ops.clone_or_raise(
+                _url(server), tmp_path / "d", filter_spec="blob:none", checkout=False
+            )
+        blobless = await ops.blobless_clone(_url(server), tmp_path / "e")
+        assert blobless.error_kind == "filter-unsupported"
+    finally:
+        await server.close()
+    assert remote.requests == []
+
+
+async def test_clone_reports_a_spent_byte_cap_by_kind_and_stops_the_transfer(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aiogit import ops
+
+    await _clone_refs(monkeypatch)
+    remote = _Remote("shallow filter", [b"x" * 1000 for _ in range(10)])
+    server = await _serve(remote)
+    try:
+        result = await ops.clone(_url(server), tmp_path / "c", checkout=False, max_bytes=2500)
+        assert not result.success and result.error_kind == "size-limit"
+        with pytest.raises(SizeLimitError):
+            await ops.clone_or_raise(_url(server), tmp_path / "d", checkout=False, max_bytes=2500)
+    finally:
+        await server.close()
