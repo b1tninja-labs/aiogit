@@ -1,0 +1,164 @@
+"""A thin pack: a REF_DELTA whose base the client holds and the server left out of the pack.
+
+``conftest.FakeRepo`` with ``thin = True`` plays a server that honours ``thin-pack``: when the request carries
+``have`` lines it deltas a changed blob against the blob in the client's commit and does not send that blob.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import os
+import pathlib
+import shutil
+import subprocess
+
+import pytest
+from conftest import FakeRepo
+
+from aiogit import clone, fetch_or_raise
+from aiogit.core.protocol.upload_pack import FetchResult, GitProtocolV2Client
+from aiogit.core.repository.fetch import NativePackStore, missing_delta_bases
+
+NAME = "thin/blob"
+BIG = b"".join(
+    f"row {i:04d}: some moderately long line of repeated text\n".encode() for i in range(120)
+)
+BIG2 = BIG + b"appended in the second commit\n"
+
+
+def _oid(data: bytes) -> str:
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def _build(*, thin: bool = True, ref_deltas: bool = False) -> tuple[FakeRepo, str, str]:
+    repo = FakeRepo()
+    repo.thin, repo.ref_deltas = thin, ref_deltas
+    big = repo.blob(BIG)
+    c1 = repo.commit(repo.snapshot({"big.txt": big, "small": b"s\n"}), [], "one", 1_300_000_000)
+    repo.set_branch("main", c1)
+    c2 = repo.commit(
+        repo.snapshot({"big.txt": repo.blob(BIG2, delta_against=big), "small": b"s\n"}),
+        [c1],
+        "two",
+        1_300_000_100,
+    )
+    return repo, c1, c2
+
+
+def _git(*args: str, cwd: pathlib.Path) -> subprocess.CompletedProcess[str]:
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")
+    }
+    return subprocess.run(["git", *args], capture_output=True, text=True, cwd=cwd, env=env)
+
+
+async def _fsck(dest: pathlib.Path) -> None:
+    if shutil.which("git") is None:
+        return
+    out = await asyncio.to_thread(_git, "fsck", "--full", "--strict", cwd=dest)
+    assert out.returncode == 0, out.stdout + out.stderr
+
+
+def _record_packs(monkeypatch: pytest.MonkeyPatch) -> list[bytes]:
+    real = GitProtocolV2Client.fetch
+    seen: list[bytes] = []
+
+    async def recording(self: GitProtocolV2Client, *a: object, **kw: object) -> FetchResult:
+        result = await real(self, *a, **kw)  # type: ignore[arg-type]
+        seen.append(result.pack_data)
+        return result
+
+    monkeypatch.setattr(GitProtocolV2Client, "fetch", recording)
+    return seen
+
+
+# --------------------------------------------------------------------------
+# The fixture's thin pack, end to end
+# --------------------------------------------------------------------------
+
+
+async def test_a_thin_pack_is_completed_from_local_objects(
+    git_server, tmp_path, monkeypatch
+) -> None:
+    repo, c1, c2 = _build()
+    git_server.repos[NAME] = repo
+    dest = tmp_path / "w"
+    repo.refs["refs/heads/main"] = c1
+    assert (await clone(git_server.url(NAME), dest, timeout=60)).success
+    repo.set_branch("main", c2)
+    fetches = len(git_server.requests_for("fetch"))
+    packs = _record_packs(monkeypatch)
+
+    result = await fetch_or_raise(git_server.url(NAME), dest, timeout=60)
+
+    assert result.success and result.commit_oid == c2
+    assert len(git_server.requests_for("fetch")) == fetches + 1, "no follow-up round for the base"
+    (sent,) = packs
+    assert missing_delta_bases(sent) == [bytes.fromhex(_oid(BIG))], "the pack is genuinely thin"
+    assert (dest / "big.txt").read_bytes() == BIG2
+    assert (dest / ".git" / "refs" / "remotes" / "origin" / "main").read_text().strip() == c2
+    await _fsck(dest)
+
+
+async def test_the_completed_pack_holds_the_new_blob_in_the_object_database(
+    git_server, tmp_path
+) -> None:
+    from aiogit.core.repository.checkout import ObjectExtractor
+
+    repo, c1, c2 = _build()
+    git_server.repos[NAME] = repo
+    repo.refs["refs/heads/main"] = c1
+    dest = tmp_path / "w"
+    assert (await clone(git_server.url(NAME), dest, timeout=60)).success
+    repo.set_branch("main", c2)
+    await fetch_or_raise(git_server.url(NAME), dest, timeout=60)
+
+    assert await ObjectExtractor(dest / ".git").extract_object(_oid(BIG2)) is not None
+
+
+async def test_a_server_that_does_not_thin_sends_the_base_as_well(git_server, tmp_path) -> None:
+    repo, c1, c2 = _build(thin=False)
+    git_server.repos[NAME] = repo
+    repo.refs["refs/heads/main"] = c1
+    dest = tmp_path / "w"
+    assert (await clone(git_server.url(NAME), dest, timeout=60)).success
+    repo.set_branch("main", c2)
+
+    assert (await fetch_or_raise(git_server.url(NAME), dest, timeout=60)).success
+    assert (dest / "big.txt").read_bytes() == BIG2
+    await _fsck(dest)
+
+
+async def test_a_clone_from_a_ref_delta_server_is_complete(git_server, tmp_path) -> None:
+    repo, _c1, c2 = _build(ref_deltas=True)
+    git_server.repos[NAME] = repo
+    repo.set_branch("main", c2)
+    dest = tmp_path / "w"
+
+    assert (await clone(git_server.url(NAME), dest, timeout=60)).success
+    assert (dest / "big.txt").read_bytes() == BIG2
+    await _fsck(dest)
+
+
+async def test_a_base_missing_locally_falls_back_to_a_full_fetch(git_server, tmp_path) -> None:
+    repo, c1, c2 = _build()
+    git_server.repos[NAME] = repo
+    repo.refs["refs/heads/main"] = c1
+    dest = tmp_path / "w"
+    assert (await clone(git_server.url(NAME), dest, timeout=60)).success
+    # replace the clone's pack with one that has everything but the big blob: the server still believes we have it
+    pack_dir = dest / ".git" / "objects" / "pack"
+    for old in pack_dir.iterdir():
+        old.unlink()
+    big = _oid(BIG)
+    NativePackStore(pack_dir).save(repo.pack([o for o in repo.select([c1])[0] if o != big]))
+    repo.set_branch("main", c2)
+
+    result = await fetch_or_raise(git_server.url(NAME), dest, timeout=60)
+
+    assert result.success and result.commit_oid == c2
+    assert (dest / "big.txt").read_bytes() == BIG2
+    assert (dest / ".git" / "refs" / "remotes" / "origin" / "main").read_text().strip() == c2
