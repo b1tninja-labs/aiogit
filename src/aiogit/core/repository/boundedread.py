@@ -12,6 +12,9 @@ from pathlib import Path
 from ...errors import CorruptDataError
 
 __all__ = [
+    "MAX_CONFIG_BYTES",
+    "MAX_INDEX_BYTES",
+    "MAX_INDEX_ENTRIES",
     "MAX_PACKED_REFS_BYTES",
     "MAX_REF_FILE_BYTES",
     "MAX_SHALLOW_BYTES",
@@ -22,6 +25,11 @@ __all__ = [
 
 # ``HEAD`` and a loose ref: an object id or ``ref: <name>``; a ref name is at most a path (4096 bytes) long.
 MAX_REF_FILE_BYTES = 4096
+# ``.git/config``: a few hundred bytes, tens of kilobytes with many remotes and branches.
+MAX_CONFIG_BYTES = 16 * 1024**2
+# ``.git/index``: 62 bytes and a path per tracked file; 1 GiB is some 10 million files, past any real repository.
+MAX_INDEX_BYTES = 1024**3
+MAX_INDEX_ENTRIES = 10_000_000
 MAX_PACKED_REFS_BYTES = 64 * 1024**2
 MAX_SHALLOW_BYTES = 64 * 1024**2
 # The record of the tags a fetch stored from a remote (``.git/aiogit/remote-tags/<remote>``): a line per tag, written

@@ -30,7 +30,7 @@ from .core.repository.boundedread import (
 )
 from .core.repository.checkout import ObjectExtractor, WorkingDirectoryChecker
 from .core.transport.guarded import HttpPolicy
-from .errors import AiogitError, NotARepositoryError
+from .errors import AiogitError, CorruptDataError, NotARepositoryError
 from .progress import PHASE_DONE, Progress
 
 EXIT_OK = 0
@@ -491,12 +491,23 @@ async def _cmd_fetch(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     return EXIT_OK
 
 
+# The URL file of ``clone-many``: a line per repository. 16 MiB and 100,000 URLs are far past any list a person
+# writes; a file over either is not read (or not used) and is :class:`CorruptDataError`.
+MAX_URL_FILE_BYTES = 16 * 1024**2
+MAX_URL_FILE_URLS = 100_000
+
+
 def _read_urls(path: pathlib.Path) -> list[str]:
     urls = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in read_bounded_text(path, MAX_URL_FILE_BYTES).splitlines():
         line = line.split("#", 1)[0].strip()
         if line:
             urls.append(line)
+            if len(urls) > MAX_URL_FILE_URLS:
+                raise CorruptDataError(
+                    f"{path.name} lists more than the {MAX_URL_FILE_URLS} URLs clone-many accepts. "
+                    "hint: split the file and run clone-many on each part"
+                )
     return urls
 
 
@@ -506,6 +517,8 @@ async def _cmd_clone_many(args: argparse.Namespace, out: TextIO, err: TextIO) ->
     except OSError as exc:
         print(f"aiogit: error: cannot read {args.file}: {exc.strerror or exc}", file=err)
         return EXIT_USAGE
+    except AiogitError as exc:
+        return _report(exc, err)
     if not urls:
         print(f"aiogit: error: no URLs in {args.file}", file=err)
         return EXIT_USAGE

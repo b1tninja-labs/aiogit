@@ -83,6 +83,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--loopback` on `verify_large.py`, `verify_progress.py` and `verify_with_git.py`, and `examples/offline_clone.py`: the
   same checks against the test suite's local git server, with no network. `tests/test_scripts.py` runs them.
 
+### Changed
+
+- Local reads that had no limit now have one; a file over it is `CorruptDataError` and is not read. `.git/config`
+  (`read_object_format`): 16 MiB. `.git/index` (`read_index`): 1 GiB and 10 million entries (a missing, unreadable
+  or malformed index is still `None`; one over a limit raises, so a checkout never proceeds as if nothing were
+  tracked). The loose objects `clone_with_bundle` and `apply_bundle` read to complete a thin pack are inflated only
+  to the size their header declares, and a header that declares more than its file could inflate to
+  (about 1100 times the file) is `CorruptDataError`, as is the same lie in `ObjectExtractor`'s loose and packed
+  objects. The `clone-many` URL file: 16 MiB and 100,000 URLs.
+- `ObjectExtractor(git_dir, algo=None, *, max_inflated_bytes=None)`: the new keyword is the per-pack cap its
+  `ObjectSet` applies to the repository's own packs; off by default, because a repository this library cloned may
+  hold packs of tens of gigabytes. `clone`, `fetch` and `clone_with_bundle` pass their own `max_inflated_bytes` to
+  the extractors of their fill rounds.
+
 ### Fixed
 
 - `parse_bundle_header` (and `parse_bundle`, `fetch_bundle`, `fetch_bundle_or_list`) read a bundle's text header

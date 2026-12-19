@@ -44,6 +44,7 @@ from ..protocol.upload_pack import GitProtocolV2Client
 from ..transport.guarded import HttpPolicy
 from .atomic import locked_write_bytes, ref_lock
 from .fetch import (
+    _MAX_INFLATE_RATIO,
     DEFAULT_MAX_INFLATED_BYTES,
     NativePackStore,
     ObjectSet,
@@ -101,18 +102,49 @@ def _pack_oids(pack_dir: pathlib.Path, algo: str | None = None) -> set[str]:
     return oids
 
 
-def _read_loose(objects_dir: pathlib.Path, oid: str) -> tuple[int, bytes] | None:
+def _read_loose(
+    objects_dir: pathlib.Path,
+    oid: str,
+    *,
+    max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES,
+) -> tuple[int, bytes] | None:
+    """The type number and body of a loose object, or ``None`` when it is absent or not a usable object.
+
+    Inflation stops at the size the object's header declares, so a stream that holds more is unusable, not
+    expanded. A header that declares more than the file could inflate to (:class:`CorruptDataError`) or more than
+    ``max_inflated_bytes`` (:class:`~aiogit.errors.SizeLimitError`) is refused before anything is inflated.
+    """
     path = objects_dir / oid[:2] / oid[2:]
     if not path.is_file():
         return None
     try:
-        raw = zlib.decompress(path.read_bytes())
+        compressed = path.read_bytes()
+        inflater = zlib.decompressobj()
+        head = inflater.decompress(compressed, 64)
     except (OSError, zlib.error):
         return None
-    nul = raw.find(b"\0")
-    kind, _, _size = raw[:nul].partition(b" ")
+    nul = head.find(b"\0")
+    kind, _, size_text = head[: max(nul, 0)].partition(b" ")
     number = _TYPE_NUMBER.get(kind)
-    return None if number is None else (number, raw[nul + 1 :])
+    if nul == -1 or number is None or not size_text.isdigit():
+        return None
+    declared = int(size_text)
+    if declared > len(compressed) * _MAX_INFLATE_RATIO:
+        raise CorruptDataError(
+            f"the loose object {oid} declares {declared} bytes but its file holds only {len(compressed)}; "
+            f"no stream that small inflates to that. hint: remove {path}"
+        )
+    if max_inflated_bytes is not None and declared > max_inflated_bytes:
+        raise SizeLimitError(
+            f"the loose object {oid} declares {declared} bytes, over the {max_inflated_bytes} allowed. "
+            "hint: pass a larger max_inflated_bytes, or None"
+        )
+    body = head[nul + 1 :]
+    try:
+        body += inflater.decompress(inflater.unconsumed_tail, max(declared - len(body), 0) + 1)
+    except zlib.error:
+        return None
+    return (number, body) if len(body) == declared and inflater.eof else None
 
 
 def _encode_entry(obj_type: int, body: bytes) -> bytes:
@@ -164,7 +196,9 @@ def _complete_thin_pack(
     appended = bytearray()
     missing: list[str] = []
     for oid in wanted:
-        found = _read_loose(objects_dir, oid) or in_packs.get(bytes.fromhex(oid))
+        found = _read_loose(
+            objects_dir, oid, max_inflated_bytes=max_inflated_bytes
+        ) or in_packs.get(bytes.fromhex(oid))
         if found is None:
             missing.append(oid)
             continue

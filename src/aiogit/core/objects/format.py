@@ -13,6 +13,7 @@ import re
 from pathlib import Path
 
 from ...errors import ConfigurationError, ProtocolError
+from ..repository.boundedread import MAX_CONFIG_BYTES, read_bounded_text
 
 __all__ = [
     "ALGORITHMS",
@@ -79,10 +80,11 @@ def empty_blob_oid(algo: str) -> str:
 def read_object_format(git_dir: Path | str) -> str:
     """The object format recorded in ``git_dir/config`` (``extensions.objectformat``), ``sha1`` when absent.
 
-    Raises :class:`ConfigurationError` for a format this library does not know.
+    Raises :class:`ConfigurationError` for a format this library does not know, and
+    :class:`~aiogit.errors.CorruptDataError` for a ``config`` over 16 MiB, which is not read.
     """
     try:
-        text = (Path(git_dir) / "config").read_text(encoding="utf-8", errors="replace")
+        text = read_bounded_text(Path(git_dir) / "config", MAX_CONFIG_BYTES)
     except OSError:
         return DEFAULT_FORMAT
     match = _KEY.search(text)

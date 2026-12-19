@@ -19,7 +19,12 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from ...errors import CommitNotFoundError, CorruptDataError, WorktreeConflictError
+from ...errors import (
+    CommitNotFoundError,
+    CorruptDataError,
+    SizeLimitError,
+    WorktreeConflictError,
+)
 from ..objects.format import (
     ALGORITHMS,
     DEFAULT_FORMAT,
@@ -31,7 +36,8 @@ from ..objects.format import (
     require_same_format,
 )
 from .atomic import atomic_symlink, atomic_write_bytes, locked_write_bytes
-from .fetch import ObjectSet
+from .boundedread import MAX_INDEX_BYTES, MAX_INDEX_ENTRIES, read_bounded_bytes
+from .fetch import _MAX_INFLATE_RATIO, DEFAULT_MAX_INFLATED_BYTES, ObjectSet
 
 # Git tree modes.
 #
@@ -114,10 +120,24 @@ class ObjectExtractor:
 
     The repository's object format (``extensions.objectformat`` in its config, else ``sha1``) sets the size of
     the object ids in trees and packs; pass ``algo`` to override it.
+
+    The repository's own packs are read whole and resolved in memory. ``max_inflated_bytes`` is the per-pack cap on
+    the bytes a pack inflates to and its deltas reconstruct (:meth:`ObjectSet.from_packs`); it is ``None``, off,
+    because a repository this library cloned may legitimately hold packs of tens of gigabytes, and a caller who
+    reads a repository it did not make should set it. Whatever it is, a pack entry that declares more bytes than its
+    remaining compressed bytes could ever inflate to, and a loose object that does the same, are
+    :class:`~aiogit.errors.CorruptDataError` before anything is inflated.
     """
 
-    def __init__(self, git_dir: Path, algo: str | None = None):
+    def __init__(
+        self,
+        git_dir: Path,
+        algo: str | None = None,
+        *,
+        max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES,
+    ):
         self.git_dir = git_dir
+        self.max_inflated_bytes = max_inflated_bytes
         self.algo = algo or read_object_format(git_dir)
         self.objects_dir = git_dir / "objects"
         self.pack_dir = self.objects_dir / "pack"
@@ -145,20 +165,37 @@ class ObjectExtractor:
         path = self.objects_dir / oid[:2] / oid[2:]
         if not path.exists():
             return None
+        lie: CorruptDataError | SizeLimitError | None = None
         try:
             # The header names the body's size, so inflate the header first and then no more than that: a
             # deflate bomb stored as a loose object stops at what it declares.
             inflater = zlib.decompressobj()
-            head = inflater.decompress(path.read_bytes(), 64)
+            raw = path.read_bytes()
+            head = inflater.decompress(raw, 64)
             # Split at the first NUL: everything before it is "<type> <length>".
             nul = head.find(b"\0")
             if nul == -1:
                 return head if inflater.eof else None
             declared = int(head[:nul].split(b" ")[1])
-            body = head[nul + 1 :]
-            body += inflater.decompress(inflater.unconsumed_tail, max(declared - len(body), 0) + 1)
+            if declared > len(raw) * _MAX_INFLATE_RATIO:
+                lie = CorruptDataError(
+                    f"the loose object {oid} declares {declared} bytes but its file holds only {len(raw)}; "
+                    f"no stream that small inflates to that. hint: remove {path}"
+                )
+            elif self.max_inflated_bytes is not None and declared > self.max_inflated_bytes:
+                lie = SizeLimitError(
+                    f"the loose object {oid} declares {declared} bytes, over the {self.max_inflated_bytes} "
+                    "allowed. hint: pass a larger max_inflated_bytes, or None"
+                )
+            if lie is None:
+                body = head[nul + 1 :]
+                body += inflater.decompress(
+                    inflater.unconsumed_tail, max(declared - len(body), 0) + 1
+                )
         except Exception:
             return None
+        if lie is not None:
+            raise lie
         return body if len(body) <= declared else None
 
     def _pack_sets(self) -> list[ObjectSet]:
@@ -187,7 +224,7 @@ class ObjectExtractor:
             self._pack_cache = []
             return self._pack_cache
 
-        merged = ObjectSet.from_packs(packs, self.algo)
+        merged = ObjectSet.from_packs(packs, self.algo, max_inflated_bytes=self.max_inflated_bytes)
         self._pack_cache = [merged]
         return self._pack_cache
 
@@ -811,7 +848,7 @@ def read_index(git_dir: Path, algo: str | None = None) -> dict[str, TreeEntry] |
     algo = algo or read_object_format(git_dir)
     width = raw_len(algo)
     try:
-        data = (Path(git_dir) / "index").read_bytes()
+        data = read_bounded_bytes(Path(git_dir) / "index", MAX_INDEX_BYTES, what=".git/index")
     except OSError:
         return None
     if (
@@ -823,6 +860,13 @@ def read_index(git_dir: Path, algo: str | None = None) -> dict[str, TreeEntry] |
     version, count = struct.unpack(">II", data[4:12])
     if version not in (2, 3):
         return None
+    # A count the file is too short to hold is a truncated index (``None``, below); only an index that really
+    # holds more entries than the limit is refused.
+    if count > MAX_INDEX_ENTRIES and count * (42 + width + 6) <= len(data):
+        raise CorruptDataError(
+            f".git/index claims {count} entries, over the {MAX_INDEX_ENTRIES} it may hold, so it was not read. "
+            "hint: the index is not a usable git file; check or remove it"
+        )
     out: dict[str, TreeEntry] = {}
     pos = 12
     end = len(data) - width

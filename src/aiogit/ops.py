@@ -400,7 +400,7 @@ async def _fill_missing_and_checkout(
         progress.checkout_started()
 
     for round_no in range(1, rounds + 1):
-        extractor = ObjectExtractor(git_dir)
+        extractor = ObjectExtractor(git_dir, max_inflated_bytes=max_inflated_bytes)
         await extractor.checkout_commit(commit_oid, dest)
 
         if not extractor.missing_blobs:
@@ -449,7 +449,7 @@ async def _fill_missing_and_checkout(
             max_inflated_bytes=max_inflated_bytes,
         )
 
-    extractor = ObjectExtractor(git_dir)
+    extractor = ObjectExtractor(git_dir, max_inflated_bytes=max_inflated_bytes)
     return len(await extractor.list_objects())
 
 
@@ -1431,7 +1431,7 @@ async def _checkout_filling(
     """Check out ``commit_oid``, fetching as loose objects the blobs the pack left out. Returns blobs fetched."""
     fetched = 0
     for _ in range(rounds):
-        extractor = ObjectExtractor(git_dir)
+        extractor = ObjectExtractor(git_dir, max_inflated_bytes=max_inflated_bytes)
         await extractor.checkout_commit(commit_oid, dest)
         if not extractor.missing_blobs:
             break
