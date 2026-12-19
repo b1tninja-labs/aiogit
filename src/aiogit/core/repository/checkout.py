@@ -112,15 +112,20 @@ class ObjectExtractor:
         if not path.exists():
             return None
         try:
-            raw = zlib.decompress(path.read_bytes())
+            # The header names the body's size, so inflate the header first and then no more than that: a
+            # deflate bomb stored as a loose object stops at what it declares.
+            inflater = zlib.decompressobj()
+            head = inflater.decompress(path.read_bytes(), 64)
+            # Split at the first NUL: everything before it is "<type> <length>".
+            nul = head.find(b"\0")
+            if nul == -1:
+                return head if inflater.eof else None
+            declared = int(head[:nul].split(b" ")[1])
+            body = head[nul + 1 :]
+            body += inflater.decompress(inflater.unconsumed_tail, max(declared - len(body), 0) + 1)
         except Exception:
             return None
-
-        # Split at the first NUL: everything before it is "<type> <length>".
-        nul = raw.find(b"\0", 0, 64)
-        if nul == -1:
-            return raw
-        return raw[nul + 1 :]
+        return body if len(body) <= declared else None
 
     def _pack_sets(self) -> list[ObjectSet]:
         """Resolved object tables, one per pack, cached after first use.

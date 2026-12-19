@@ -739,3 +739,48 @@ async def test_extract_object_answers_none_for_a_name_that_is_not_an_object_id(
     ex = _extractor(tmp_path)
     for name in ("", "zz", "../../x", "a" * 39, "a" * 41, "g" * 40, "ab\0cd" + "a" * 35, "é" * 40):
         assert await ex.extract_object(name) is None
+
+
+async def test_a_loose_object_inflates_no_further_than_its_header_says(tmp_path: Any) -> None:
+    import tracemalloc
+    import zlib
+
+    ex = _extractor(tmp_path)
+    good = _loose(ex.git_dir, b"blob", b"hello\n")
+    assert await ex.extract_object(good) == b"hello\n"
+
+    bomb = zlib.compress(
+        b"blob 10\0" + b"\0" * (64 * 1024 * 1024), 9
+    )  # claims 10 bytes, holds 64 MiB
+    path = ex.objects_dir / "bb" / ("b" * 38)
+    path.parent.mkdir()
+    path.write_bytes(bomb)
+    tracemalloc.start()
+    try:
+        assert await asyncio.wait_for(ex.extract_object("b" * 40), CASE_SECONDS) is None
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 8 * 1024 * 1024
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [b"", b"blob", b"blob \0x", b"blob x\0body", b"blob -1\0x", b"x" * 100, b"blob 5\0abc"],
+)
+async def test_a_loose_object_with_a_bad_header_is_not_returned_as_a_crash(
+    tmp_path: Any, raw: bytes
+) -> None:
+    import zlib
+
+    ex = _extractor(tmp_path)
+    path = ex.objects_dir / "cc" / ("c" * 38)
+    path.parent.mkdir()
+    path.write_bytes(zlib.compress(raw))
+    await asyncio.wait_for(
+        ex.extract_object("c" * 40), CASE_SECONDS
+    )  # returns something or None, never raises
+    path.write_bytes(zlib.compress(raw)[:-3])
+    await asyncio.wait_for(ex.extract_object("c" * 40), CASE_SECONDS)
+    path.write_bytes(b"not zlib at all")
+    assert await ex.extract_object("c" * 40) is None
