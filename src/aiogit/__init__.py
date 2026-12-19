@@ -35,6 +35,7 @@ from .core.repository.fetch import (
     pack_checksum,
 )
 from .core.transport.http import GitHTTPClient
+from .log import Commit, rev_list
 
 # Errors
 from .errors import (
@@ -171,4 +172,6 @@ __all__ = [
     "shallow_clone",
     "translate",
     "write_index",
+    "Commit",
+    "rev_list",
 ]

@@ -34,7 +34,7 @@ See CLI.md for the full reasoning. In order:
 
 ## Later
 
-- [ ] Commit graph traversal (`rev-list` equivalent)
+- [x] Commit graph traversal (`rev-list` equivalent)
 - [ ] Incremental fetch against a local repository
 - [ ] Object writing, if authoring history ever becomes a goal
 - [ ] Connection reuse across calls; each function opens its own session
