@@ -530,3 +530,65 @@ async def test_fallback_to_fetch_does_not_hide_a_bundle_of_another_hash_format(
     )
     assert not result.success and "sha256 but the repository uses sha1" in result.error  # type: ignore[attr-defined]
     assert seen == []
+
+
+async def _clone_with_a_write_that_fails(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    precreate: bool = False,
+    **kw: object,
+) -> tuple[object, list[bool], pathlib.Path]:
+    import errno
+
+    from aiogit import ops
+    from aiogit.core.repository import bundle_apply
+
+    h = _History()
+    site = _Server(
+        h, {"a": _bundle({"refs/heads/main": h.c1_oid}, h.first_pack())}, creation={"a": 1}
+    )
+    dest = tmp_path / "w"
+    if precreate:
+        dest.mkdir(parents=True)
+    seen: list[bool] = []
+
+    async def fake_clone(repo_url: str, d: pathlib.Path, **_kw: object) -> ops.NativeGitResult:
+        seen.append(d.exists())
+        return ops.NativeGitResult(True, "plain", "", 0)
+
+    def disk_full(*_a: object, **_k: object) -> dict[str, str]:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(ops, "clone", fake_clone)
+    monkeypatch.setattr(bundle_apply, "apply_bundle", disk_full)
+    server = await _serve(site)
+    try:
+        result = await clone_with_bundle(
+            f"http://{server.host}:{server.port}/r", dest, auto_resolve_token=False, **kw
+        )
+    finally:
+        await server.close()
+    return result, seen, dest
+
+
+async def test_an_os_error_writing_a_bundle_falls_back_to_a_plain_clone_when_asked(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, seen, dest = await _clone_with_a_write_that_fails(
+        tmp_path, monkeypatch, fallback_to_fetch=True
+    )
+    assert result.success and result.output == "plain"  # type: ignore[attr-defined]
+    assert seen == [False] and not dest.exists()
+
+
+async def test_an_os_error_writing_a_bundle_fails_the_clone_as_a_local_repository_error(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, seen, _dest = await _clone_with_a_write_that_fails(tmp_path, monkeypatch)
+    assert not result.success and result.error_kind == "local-repository"  # type: ignore[attr-defined]
+    assert "No space left" in result.error and seen == []  # type: ignore[attr-defined]
+    result, seen, dest = await _clone_with_a_write_that_fails(
+        tmp_path / "other", monkeypatch, fallback_to_fetch=True, precreate=True
+    )
+    assert not result.success and result.error_kind == "local-repository" and seen == []  # type: ignore[attr-defined]

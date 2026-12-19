@@ -90,8 +90,10 @@ async def test_a_bundle_list_may_come_from_another_host_too() -> None:
     async with serve(_static(text, [])) as cdn:
         async with serve(_redirector(_url(cdn, "/l/list"), [])) as host:
             listed = await fetch_bundle_list(_url(host, "/x"))
-            # a relative uri resolves against the address that was asked for, not the one it redirected to
-            assert [b.uri for b in listed.bundles] == [_url(host, "/one.bundle")]
+            # a relative uri resolves against the address the list was served from (after the redirect)
+            assert [b.uri for b in listed.bundles] == [_url(cdn, "/l/one.bundle")]
+            either = await fetch_bundle_or_list(_url(host, "/x"))
+            assert [b.uri for b in either.bundles] == [_url(cdn, "/l/one.bundle")]  # type: ignore[union-attr]
 
 
 async def test_a_bundle_uri_on_http_for_a_repository_on_https_is_refused_before_any_request() -> (
@@ -227,3 +229,45 @@ async def test_a_downloaded_bundle_with_an_endless_ref_line_is_refused_while_par
             await fetch_bundle(_url(server, "/b"))
         with pytest.raises(SizeLimitError, match="bundle header"):
             await fetch_bundle_or_list(_url(server, "/b"))
+
+
+def _endless_header(sent: list[int], chunks: int = 300) -> web.Application:
+    """A bundle whose first header line never ends: ``sent`` counts the 64 KiB chunks the server got to write."""
+
+    async def handler(request: web.Request) -> web.StreamResponse:
+        resp = web.StreamResponse()
+        await resp.prepare(request)
+        await resp.write(b"# v2 git bundle\n")
+        try:
+            for _ in range(chunks):
+                sent.append(1)
+                await resp.write(b"a" * 65536)
+        except ConnectionError:
+            pass
+        return resp
+
+    app = web.Application()
+    app.router.add_get("/{tail:.*}", handler)
+    return app
+
+
+@pytest.mark.parametrize("call", [fetch_bundle, fetch_bundle_or_list])
+async def test_an_overlong_header_line_with_no_newline_is_refused_while_streaming(call) -> None:  # noqa: ANN001
+    sent: list[int] = []
+    async with serve(_endless_header(sent)) as host:
+        with pytest.raises(SizeLimitError, match="header"):
+            await call(_url(host, "/b"))
+    # nothing like the whole 19 MB was taken: the line limit is 16 KiB, so a few chunks are enough
+    assert len(sent) < 100
+
+
+async def test_a_header_line_just_under_the_limit_is_still_read() -> None:
+    from aiogit.core.protocol.bundle import DEFAULT_MAX_HEADER_LINE_BYTES
+
+    name = "a" * (DEFAULT_MAX_HEADER_LINE_BYTES - 100)
+    body = b"# v2 git bundle\n" + f"{OID} refs/heads/{name}\n\n".encode() + PACK
+    async with serve(_static(body, [])) as host:
+        got = await fetch_bundle(_url(host, "/b"))
+        assert list(got.refs) == [f"refs/heads/{name}"]
+        either = await fetch_bundle_or_list(_url(host, "/b"), self_contained_only=True)
+        assert getattr(either, "pack_data", None) == PACK

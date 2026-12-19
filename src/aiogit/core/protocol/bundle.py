@@ -352,6 +352,7 @@ async def fetch_bundle_list(
     if token and repo_url and urlparse(repo_url).netloc == parsed.netloc:
         headers["Authorization"] = f"Bearer {token}"
     received = bytearray()
+    final_uri = uri  # where the body came from, after any redirect
     try:
         async with aiohttp.ClientSession() as session:
             async with guarded_request(
@@ -369,9 +370,10 @@ async def fetch_bundle_list(
                             f"the bundle list is larger than the {max_bytes} bytes allowed; aborted",
                             url=uri,
                         )
+                final_uri = resp.url
     except Exception as exc:
         raise translate(exc, url=uri) from exc
-    listed = parse_bundle_list_file(received.decode("utf-8", "replace"), uri)
+    listed = parse_bundle_list_file(received.decode("utf-8", "replace"), final_uri)
     listed.received_bytes = len(received)
     return listed
 
@@ -487,6 +489,7 @@ async def fetch_bundle(
     if token and repo_url and urlparse(repo_url).netloc == parsed.netloc:
         headers["Authorization"] = f"Bearer {token}"
     received = bytearray()
+    watch = _HeaderWatch()
     try:
         async with aiohttp.ClientSession() as session:
             async with guarded_request(
@@ -504,11 +507,47 @@ async def fetch_bundle(
                             f"the bundle is larger than the {bound} bytes allowed; the download was aborted",
                             url=uri,
                         )
+                    watch.feed(received, uri)
     except Exception as exc:
         raise translate(exc, url=uri) from exc
     bundle = parse_bundle(bytes(received))
     bundle.received_bytes = len(received)
     return bundle
+
+
+class _HeaderWatch:
+    """Watches a bundle's text header arrive, so a header line that never ends is refused as it streams.
+
+    ``feed`` is called after each chunk with everything received so far. Until the blank line that ends the header
+    is seen, the bytes after the last newline are one unfinished line; past ``max_line_bytes`` the download is
+    aborted with :class:`SizeLimitError` instead of buffering the rest of the body. The search resumes where the
+    last one stopped, so a header that never ends costs time linear in its size.
+    """
+
+    def __init__(self, max_line_bytes: int | None = DEFAULT_MAX_HEADER_LINE_BYTES) -> None:
+        self.max_line_bytes = max_line_bytes
+        self.done = False
+        self.end = -1  # offset of the blank line's first newline, once found
+        self._scan_from = 0
+
+    def feed(self, received: bytearray, uri: str) -> bool:
+        """``True`` when this call found the end of the header."""
+        if self.done:
+            return False
+        end = received.find(b"\n\n", self._scan_from)
+        self._scan_from = max(len(received) - 1, 0)
+        if end >= 0:
+            self.done, self.end = True, end
+            return True
+        if self.max_line_bytes is not None:
+            unfinished = len(received) - (received.rfind(b"\n") + 1)
+            if unfinished > self.max_line_bytes:
+                raise SizeLimitError(
+                    f"a line of the bundle header is over the {self.max_line_bytes} bytes allowed and has no "
+                    "end yet; the download was aborted",
+                    url=uri,
+                )
+        return False
 
 
 def _tighter(a: int | None, b: int | None) -> int | None:
@@ -575,8 +614,8 @@ async def fetch_bundle_or_list(
         headers["Authorization"] = f"Bearer {token}"
     received = bytearray()
     kind = ""  # "", "bundle" or "list" once sniffed
-    header_checked = False
-    scan_from = 0
+    watch = _HeaderWatch()
+    final_uri = uri  # where the body came from, after any redirect
     try:
         async with aiohttp.ClientSession() as session:
             async with guarded_request(
@@ -619,16 +658,12 @@ async def fetch_bundle_or_list(
                             f"the bundle list is larger than the {max_list_bytes} bytes allowed; aborted",
                             url=uri,
                         )
-                    if kind == "bundle" and self_contained_only and not header_checked:
-                        # resume where the last chunk stopped: searching from the start made a header that
-                        # never ends cost time quadratic in its size
-                        end = received.find(b"\n\n", scan_from)
-                        scan_from = max(len(received) - 1, 0)
-                        if end >= 0:
-                            header_checked = True
-                            prerequisites = parse_bundle_header(bytes(received[: end + 2]))[3]
+                    if kind == "bundle" and not watch.done:
+                        if watch.feed(received, uri) and self_contained_only:
+                            prerequisites = parse_bundle_header(bytes(received[: watch.end + 2]))[3]
                             if prerequisites:
                                 return DeclinedBundle(uri, prerequisites, len(received))
+                final_uri = resp.url
     except Exception as exc:
         raise translate(exc, url=uri) from exc
     if not kind:
@@ -637,6 +672,6 @@ async def fetch_bundle_or_list(
         bundle = parse_bundle(bytes(received))
         bundle.received_bytes = len(received)
         return bundle
-    listed = parse_bundle_list_file(received.decode("utf-8", "replace"), uri)
+    listed = parse_bundle_list_file(received.decode("utf-8", "replace"), final_uri)
     listed.received_bytes = len(received)
     return listed

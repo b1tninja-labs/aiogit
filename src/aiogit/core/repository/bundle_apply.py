@@ -25,6 +25,7 @@ from ...errors import (
     AiogitError,
     CorruptDataError,
     EmptyPackError,
+    LocalRepositoryError,
     NotARepositoryError,
     ObjectNotFoundError,
     ProtocolError,
@@ -599,13 +600,23 @@ async def clone_with_bundle(
                 tips.update(written.values())
                 tips.update(bundle.refs.values())
                 applied += 1
-        except AiogitError as exc:
+        except (AiogitError, OSError) as caught:
+            # a write that failed (disk full, permission) is a local failure like any other bundle failure
+            exc = (
+                caught
+                if isinstance(caught, AiogitError)
+                else LocalRepositoryError(
+                    f"cannot write the bundle into {git_dir}: {caught}", cause=caught
+                )
+            )
             if not (
                 fallback_to_fetch
                 and created
                 and not isinstance(exc, SizeLimitError | BundleFormatError)
             ):
-                raise
+                if exc is caught:
+                    raise
+                raise exc from caught
             shutil.rmtree(dest, ignore_errors=True)  # only what this call created
             return await plain()
         if not applied:
