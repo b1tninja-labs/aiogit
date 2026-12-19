@@ -109,6 +109,24 @@ await clone(url, dest, auto_resolve_token=False, token=os.environ["T"]) # explic
 A rejected token never locks you out of a public repository: if GitHub answers
 401/403, aiogit retries the request unauthenticated.
 
+## Command line
+
+```bash
+aiogit ls-remote URL
+aiogit clone URL [DEST] [--depth N] [--filter blob:none] [--no-checkout] \
+    [--max-bytes N] [--no-require-filter]
+aiogit fetch URL [DEST] [--depth N] [--no-checkout]
+aiogit clone-many urls.txt --dest DIR [--depth N] [--concurrency N]
+aiogit info [REPO]
+aiogit verify [REPO]       # fsck, status, and a file-vs-blob sample, via the real git
+```
+
+Results go to stdout and progress to stderr. Exit codes follow the error `kind`
+(3 configuration, 4 transport, 5 not-found, 6 server, 7 protocol, 8 filter not
+supported, 9 size limit, 10 local repository, 11 verify failed, 13 `clone-many`
+partial); `--help` on each command lists its options. `verify` is the only
+command that runs `git`.
+
 ## Limitations
 
 Worth knowing before you start:
@@ -138,7 +156,7 @@ Requires Python 3.10+ and `aiohttp`.
 ## Documentation
 
 - `examples/README.md` — working snippets for every public function
-- `CLI.md` — the planned CLI, and the library decisions it forces
+- `CLI.md` — the CLI, and the library decisions it forced
 - `ROADMAP.md` — current status, verified against the test suite
 
 ## Tests
