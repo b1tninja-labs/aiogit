@@ -19,6 +19,8 @@ import pathlib
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
+import aiohttp
+
 from .auth.credentials import CredentialManager
 from .core.repository.checkout import ObjectExtractor
 from .core.repository.fetch import (
@@ -243,6 +245,7 @@ async def _fill_missing_and_checkout(
     progress: ProgressTracker | None = None,
     max_bytes: int | None = None,
     require_filter: bool = True,
+    session: aiohttp.ClientSession | None = None,
 ) -> int:
     """Check out a commit, fetching any objects the server never sent.
 
@@ -294,6 +297,7 @@ async def _fill_missing_and_checkout(
             progress=progress,
             max_bytes=None if max_bytes is None else max(max_bytes - spent, 0),
             require_filter=require_filter,
+            session=session,
         )
         spent += sum(len(pack) for pack in extra)
         if not extra:
@@ -386,6 +390,8 @@ async def clone(
 
     tracker.discovered(len(refs))
 
+    # One connection for the whole clone: the fetch rounds and the blob-fill rounds share it.
+    session = aiohttp.ClientSession()
     try:
         branch, head_oid = _pick_branch(refs)
         if not head_oid:
@@ -405,6 +411,7 @@ async def clone(
             progress=tracker,
             max_bytes=max_bytes,
             require_filter=require_filter,
+            session=session,
         )
 
         if result.shallow_oids:
@@ -432,6 +439,7 @@ async def clone(
                 progress=tracker,
                 max_bytes=None if max_bytes is None else max(max_bytes - sum(map(len, packs)), 0),
                 require_filter=require_filter,
+                session=session,
             )
         else:
             store = NativePackStore(git_dir / "objects" / "pack")
@@ -453,6 +461,8 @@ async def clone(
         return _failure(exc, url=repo_url)
     except Exception as exc:
         return _failure(exc, url=repo_url)
+    finally:
+        await session.close()
 
 
 async def clone_or_raise(

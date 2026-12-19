@@ -5,6 +5,8 @@ Implements the HTTP-based git smart protocol (for https:// and http:// URLs).
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from urllib.parse import urlparse
 
 import aiohttp
@@ -35,12 +37,43 @@ def _status_error(status: int, url: str, detail: str = "") -> Exception:
 class GitHTTPClient:
     """Async HTTP client for git smart protocol."""
 
-    def __init__(self, repo_url: str, timeout: int = 60, *, token: str | None = None):
+    def __init__(
+        self,
+        repo_url: str,
+        timeout: int = 60,
+        *,
+        token: str | None = None,
+        session: aiohttp.ClientSession | None = None,
+    ):
+        """``session`` shares a caller-owned session; ``async with client:`` opens one for the block; with
+        neither, each request opens its own."""
+        self._session = session
+        self._owns_session = False
         self.repo_url = repo_url.rstrip("/")
         self.timeout = timeout
         self._parsed = urlparse(repo_url)
         # Optional GitHub personal access token for private repositories.
         self.token = token
+
+    async def __aenter__(self) -> GitHTTPClient:
+        if self._session is None:
+            self._session = aiohttp.ClientSession()
+            self._owns_session = True
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        if self._owns_session and self._session is not None:
+            await self._session.close()
+            self._session = None
+            self._owns_session = False
+
+    @asynccontextmanager
+    async def _use_session(self) -> AsyncIterator[aiohttp.ClientSession]:
+        if self._session is not None:
+            yield self._session
+            return
+        async with aiohttp.ClientSession() as session:
+            yield session
 
     def _auth_headers(self) -> dict[str, str]:
         """Build authorization headers if a token is present."""
@@ -68,7 +101,7 @@ class GitHTTPClient:
         url = self._info_refs_url()
 
         try:
-            async with aiohttp.ClientSession() as session:
+            async with self._use_session() as session:
                 headers = {
                     "User-Agent": "aiogit/0.2",
                     **self._auth_headers(),
@@ -108,7 +141,7 @@ class GitHTTPClient:
         token must not lock out a repository that is world-readable.
         """
         async with (
-            aiohttp.ClientSession() as session,
+            self._use_session() as session,
             session.get(
                 url,
                 params={"service": "git-upload-pack"},

@@ -17,6 +17,8 @@ import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
+import aiohttp
+
 from ...errors import (
     CorruptDataError,
     EmptyPackError,
@@ -527,6 +529,7 @@ async def fetch_pack(
     token: str | None = None,
     max_bytes: int | None = None,
     require_filter: bool = True,
+    session: aiohttp.ClientSession | None = None,
 ) -> FetchResult:
     """Fetch a pack over protocol v2.
 
@@ -547,7 +550,12 @@ async def fetch_pack(
         AiogitError: If the transport or server failed.
     """
     client = GitProtocolV2Client(
-        repo_url, timeout=timeout, token=token, max_bytes=max_bytes, require_filter=require_filter
+        repo_url,
+        timeout=timeout,
+        token=token,
+        max_bytes=max_bytes,
+        require_filter=require_filter,
+        session=session,
     )
     result = await client.fetch(
         want_oids=want_oids,
@@ -668,6 +676,7 @@ async def fetch_missing_blobs(
     token: str | None = None,
     max_bytes: int | None = None,
     require_filter: bool = True,
+    session: aiohttp.ClientSession | None = None,
 ) -> list[bytes]:
     """Fetch objects that a shallow pack references but does not contain.
 
@@ -703,6 +712,7 @@ async def fetch_missing_blobs(
         token=token,
         max_bytes=max_bytes,
         require_filter=require_filter,
+        session=session,
     )
     missing = [oid for oid in needed if bytes.fromhex(oid) not in have.objects]
     if not missing:
@@ -753,6 +763,7 @@ async def fetch_pack_set(
     token: str | None = None,
     max_bytes: int | None = None,
     require_filter: bool = True,
+    session: aiohttp.ClientSession | None = None,
 ) -> tuple[list[bytes], FetchResult]:
     """Fetch a pack plus any follow-up packs needed to resolve thin deltas.
 
@@ -774,7 +785,24 @@ async def fetch_pack_set(
         max_rounds: Maximum follow-up rounds for thin-pack resolution.
         progress: Optional progress tracker.
         token: Optional GitHub personal access token for private repositories.
+        session: A caller-owned session to run every round over; without one the rounds share a session
+            opened (and closed) here, so a multi-round fetch is one connection and one ``info/refs`` GET.
     """
+    if session is None:
+        async with aiohttp.ClientSession() as shared:
+            return await fetch_pack_set(
+                repo_url,
+                want_oids,
+                timeout,
+                depth,
+                filter_spec,
+                max_rounds,
+                progress,
+                token=token,
+                max_bytes=max_bytes,
+                require_filter=require_filter,
+                session=shared,
+            )
     client = GitProtocolV2Client(
         repo_url,
         timeout=timeout,
@@ -782,6 +810,7 @@ async def fetch_pack_set(
         token=token,
         max_bytes=max_bytes,
         require_filter=require_filter,
+        session=session,
     )
 
     result = await client.fetch(

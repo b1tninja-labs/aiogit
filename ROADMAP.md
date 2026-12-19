@@ -37,7 +37,7 @@ See CLI.md for the full reasoning. In order:
 - [ ] Commit graph traversal (`rev-list` equivalent)
 - [ ] Incremental fetch against a local repository
 - [ ] Object writing, if authoring history ever becomes a goal
-- [ ] Connection reuse across calls; each function opens its own session
+- [x] Connection reuse: `GitProtocolV2Client` and `GitHTTPClient` take `session=` or `async with client:`; the capability advertisement is cached per client; `clone` and `fetch_pack_set` run over one session (`tests/test_connection_reuse.py`)
 
 ## Notes
 

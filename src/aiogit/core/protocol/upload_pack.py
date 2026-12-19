@@ -37,6 +37,8 @@ v2 flow over HTTP:
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
@@ -120,11 +122,20 @@ class GitProtocolV2Client:
         token: str | None = None,
         max_bytes: int | None = None,
         require_filter: bool = True,
+        session: aiohttp.ClientSession | None = None,
     ):
         """``max_bytes`` caps the pack data this client receives over all its fetches (side-band channel 1;
         exceeding it raises :class:`SizeLimitError` mid-stream). ``require_filter`` makes a filtered fetch
         against a server that does not advertise ``filter`` raise :class:`FilterNotSupportedError` before
-        anything is requested; ``False`` keeps the old behaviour of dropping the filter and fetching in full."""
+        anything is requested; ``False`` keeps the old behaviour of dropping the filter and fetching in full.
+
+        ``session`` shares a caller-owned :class:`aiohttp.ClientSession` across this client's requests (the
+        caller closes it). Without one, ``async with client:`` opens a session for the block and closes it; with
+        neither, each request opens and closes its own, as before. The capability advertisement is fetched once
+        per client and reused by every later fetch."""
+        self._session = session
+        self._owns_session = False
+        self._caps: dict[str, str] | None = None
         self.max_bytes = max_bytes
         self.require_filter = require_filter
         self.received = 0
@@ -139,6 +150,27 @@ class GitProtocolV2Client:
         self.phase = PHASE_FETCH
         # Optional GitHub personal access token for private repositories.
         self.token = token
+
+    async def __aenter__(self) -> GitProtocolV2Client:
+        if self._session is None:
+            self._session = aiohttp.ClientSession()
+            self._owns_session = True
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        if self._owns_session and self._session is not None:
+            await self._session.close()
+            self._session = None
+            self._owns_session = False
+
+    @asynccontextmanager
+    async def _use_session(self) -> AsyncIterator[aiohttp.ClientSession]:
+        """The shared session if there is one, else a fresh one for this request alone."""
+        if self._session is not None:
+            yield self._session
+            return
+        async with aiohttp.ClientSession() as session:
+            yield session
 
     def _base_path(self) -> str:
         path = self._parsed.path
@@ -163,9 +195,11 @@ class GitProtocolV2Client:
 
         Returns a mapping of capability key to value (``""`` when key-only).
         """
+        if self._caps is not None:
+            return dict(self._caps)
         url = self._info_refs_url()
         try:
-            async with aiohttp.ClientSession() as session:
+            async with self._use_session() as session:
                 headers = {
                     "Git-Protocol": "version=2",
                     "User-Agent": AGENT,
@@ -200,7 +234,8 @@ class GitProtocolV2Client:
                         # FLUSH and DELIMITER carry no capability text; keep
                         # going until the stream ends.
 
-                    return caps
+                    self._caps = caps
+                    return dict(caps)
         except FetchError:
             raise
         except Exception as exc:
@@ -323,7 +358,7 @@ class GitProtocolV2Client:
         url = self._upload_pack_url()
 
         try:
-            async with aiohttp.ClientSession() as session:
+            async with self._use_session() as session:
                 headers = {
                     "Content-Type": "application/x-git-upload-pack-request",
                     "Accept": "application/x-git-upload-pack-result",
