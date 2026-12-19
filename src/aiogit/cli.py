@@ -21,6 +21,7 @@ from collections.abc import Sequence
 from typing import TextIO
 
 from . import __version__, ops
+from .core.objects.format import read_object_format
 from .core.repository.checkout import ObjectExtractor, WorkingDirectoryChecker
 from .errors import AiogitError, NotARepositoryError
 from .progress import PHASE_DONE, Progress
@@ -496,7 +497,9 @@ def _cmd_verify_sync(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
             absent += 1
             continue
         body = path.read_bytes()
-        oid = hashlib.sha1(b"blob %d\x00" % len(body) + body).hexdigest()  # noqa: S324
+        oid = hashlib.new(
+            read_object_format(git_dir), b"blob %d\x00" % len(body) + body
+        ).hexdigest()
         if _git(["cat-file", "-e", oid], root).returncode != 0:
             mismatched += 1
     print(

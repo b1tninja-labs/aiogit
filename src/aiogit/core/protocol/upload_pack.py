@@ -205,6 +205,10 @@ class GitProtocolV2Client:
             return {"Authorization": f"Bearer {self.token}"}
         return {}
 
+    async def object_format(self) -> str:
+        """The hash algorithm of the server's repository (``object-format`` capability): ``sha1`` or ``sha256``."""
+        return (await self.discover_capabilities()).get("object-format") or "sha1"
+
     async def discover_capabilities(self) -> dict[str, str]:
         """Read the v2 capability advertisement from ``info/refs``.
 

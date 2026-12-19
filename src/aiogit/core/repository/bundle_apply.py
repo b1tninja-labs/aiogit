@@ -28,6 +28,7 @@ from ...errors import (
     ObjectNotFoundError,
     ProtocolError,
 )
+from ..objects.format import raw_len, read_object_format
 from ..objects.pack import PackIndex
 from ..protocol.bundle import (
     Bundle,
@@ -81,11 +82,11 @@ class BundlePrerequisiteError(ObjectNotFoundError):
 # ----------------------------------------------------------------------
 
 
-def _pack_oids(pack_dir: pathlib.Path) -> set[str]:
+def _pack_oids(pack_dir: pathlib.Path, algo: str | None = None) -> set[str]:
     oids: set[str] = set()
     for idx in pack_dir.glob("pack-*.idx"):
         if idx.with_suffix(".pack").exists():
-            oids.update(PackIndex(idx).oids)
+            oids.update(PackIndex(idx, algo).oids)
     return oids
 
 
@@ -116,12 +117,15 @@ def _encode_entry(obj_type: int, body: bytes) -> bytes:
     return bytes(out) + zlib.compress(body)
 
 
-def _complete_thin_pack(git_dir: pathlib.Path, pack: bytes) -> bytes:
+def _complete_thin_pack(git_dir: pathlib.Path, pack: bytes, algo: str | None = None) -> bytes:
     """Append the delta bases a pack lacks, taken from the repository, and return the self-contained pack.
 
-    Raises :class:`ObjectNotFoundError` naming the bases the repository cannot supply.
+    Raises :class:`ObjectNotFoundError` naming the bases the repository cannot supply. ``algo`` is the
+    repository's object format; by default it is read from the repository's config.
     """
-    wanted = [oid.hex() for oid in missing_delta_bases(pack)]
+    algo = algo or read_object_format(git_dir)
+    width = raw_len(algo)
+    wanted = [oid.hex() for oid in missing_delta_bases(pack, algo)]
     if not wanted:
         return pack
     objects_dir = git_dir / "objects"
@@ -131,7 +135,7 @@ def _complete_thin_pack(git_dir: pathlib.Path, pack: bytes) -> bytes:
         for p in sorted(pack_dir.glob("pack-*.pack"))
         if p.with_suffix(".idx").exists()
     ]
-    in_packs = ObjectSet.from_packs(existing).objects if existing else {}
+    in_packs = ObjectSet.from_packs(existing, algo).objects if existing else {}
     appended = bytearray()
     missing: list[str] = []
     for oid in wanted:
@@ -146,16 +150,17 @@ def _complete_thin_pack(git_dir: pathlib.Path, pack: bytes) -> bytes:
             + ", ".join(missing[:5])
         )
     count = struct.unpack(">I", pack[8:12])[0] + len(wanted)
-    body = pack[:8] + struct.pack(">I", count) + pack[12:-20] + bytes(appended)
-    return body + hashlib.sha1(body).digest()
+    body = pack[:8] + struct.pack(">I", count) + pack[12:-width] + bytes(appended)
+    return body + hashlib.new(algo, body).digest()
 
 
-def _verify_pack(pack: bytes) -> None:
-    if len(pack) < 32 or pack[:4] != b"PACK":
+def _verify_pack(pack: bytes, algo: str = "sha1") -> None:
+    width = raw_len(algo)
+    if len(pack) < 12 + width or pack[:4] != b"PACK":
         raise CorruptDataError("the bundle's pack is truncated or is not a pack")
     if struct.unpack(">I", pack[4:8])[0] not in (2, 3):
         raise CorruptDataError("the bundle's pack has an unsupported version")
-    if pack_checksum(pack) != pack[-20:]:
+    if pack_checksum(pack, algo) != pack[-width:]:
         raise CorruptDataError(
             "the bundle's pack fails its trailing checksum; it is corrupt or truncated"
         )
@@ -163,12 +168,7 @@ def _verify_pack(pack: bytes) -> None:
 
 def _repo_object_format(git_dir: pathlib.Path) -> str:
     """The repository's hash algorithm: ``extensions.objectformat`` from its config, else ``sha1``."""
-    try:
-        text = (git_dir / "config").read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return "sha1"
-    match = re.search(r"^\s*objectformat\s*=\s*(\S+)", text, re.IGNORECASE | re.MULTILINE)
-    return match.group(1).lower() if match else "sha1"
+    return read_object_format(git_dir)
 
 
 def _ref_path(git_dir: pathlib.Path, name: str, remote_name: str | None) -> pathlib.Path | None:
@@ -234,7 +234,7 @@ def apply_bundle(
             "a bundle of the other hash algorithm cannot be applied; fetch from the server instead"
         )
 
-    have = _pack_oids(pack_dir) if pack_dir.is_dir() else set()
+    have = _pack_oids(pack_dir, repo_format) if pack_dir.is_dir() else set()
     missing = [
         oid
         for oid in bundle.prerequisites
@@ -245,14 +245,14 @@ def apply_bundle(
 
     targets = {name: _ref_path(git_dir, name, remote_name) for name in bundle.refs}
 
-    _verify_pack(bundle.pack_data)
-    pack = _complete_thin_pack(git_dir, bundle.pack_data)
+    _verify_pack(bundle.pack_data, repo_format)
+    pack = _complete_thin_pack(git_dir, bundle.pack_data, repo_format)
 
     before = set(pack_dir.glob("pack-*")) if pack_dir.is_dir() else set()
-    store = NativePackStore(pack_dir)
+    store = NativePackStore(pack_dir, repo_format)
     pack_path, idx_path = store.save(pack)
     try:
-        held = set(PackIndex(idx_path).oids) | have
+        held = set(PackIndex(idx_path, repo_format).oids) | have
         absent = [
             oid
             for oid in bundle.refs.values()
@@ -473,9 +473,9 @@ async def clone_with_bundle(
         if not head_oid:
             return ops._failure(AiogitError("no HEAD ref in the advertisement"), url=repo_url)
 
-        git_dir = await ops._init_repo_layout(dest, repo_url)
+        server_format = await client.object_format()
+        git_dir = await ops._init_repo_layout(dest, repo_url, object_format=server_format)
         budget = _Budget(max_bytes)
-        server_format = (await client.discover_capabilities()).get("object-format") or "sha1"
         filters: set[str] = set()
         tips: set[str] = set()
         applied = 0

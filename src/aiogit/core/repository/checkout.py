@@ -19,6 +19,16 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ...errors import CommitNotFoundError, CorruptDataError, WorktreeConflictError
+from ..objects.format import (
+    ALGORITHMS,
+    DEFAULT_FORMAT,
+    empty_blob_oid,
+    format_of_hex,
+    hex_len,
+    raw_len,
+    read_object_format,
+    require_same_format,
+)
 from .fetch import ObjectSet
 
 # Git tree modes.
@@ -41,6 +51,8 @@ _FILE_MODES = {MODE_BLOB, MODE_EXEC, MODE_SYMLINK}
 # well-known digest -- so a tree may reference it with no pack containing it.
 # Treating it as missing leaves files absent from the working tree.
 EMPTY_BLOB_OID = "e69de29bb2d1d6434b8b5ae96ce6502e1be9d9c4"
+# The same object in a SHA-256 repository.
+EMPTY_BLOB_OID_SHA256 = empty_blob_oid("sha256")
 
 
 @dataclass
@@ -77,10 +89,15 @@ class TreeEntry:
 
 
 class ObjectExtractor:
-    """Extract git objects from pack files and lay out a working tree."""
+    """Extract git objects from pack files and lay out a working tree.
 
-    def __init__(self, git_dir: Path):
+    The repository's object format (``extensions.objectformat`` in its config, else ``sha1``) sets the size of
+    the object ids in trees and packs; pass ``algo`` to override it.
+    """
+
+    def __init__(self, git_dir: Path, algo: str | None = None):
         self.git_dir = git_dir
+        self.algo = algo or read_object_format(git_dir)
         self.objects_dir = git_dir / "objects"
         self.pack_dir = self.objects_dir / "pack"
         # Resolved object tables, built on first use and reused: resolving a
@@ -144,7 +161,7 @@ class ObjectExtractor:
             self._pack_cache = []
             return self._pack_cache
 
-        merged = ObjectSet.from_packs(packs)
+        merged = ObjectSet.from_packs(packs, self.algo)
         self._pack_cache = [merged]
         return self._pack_cache
 
@@ -165,7 +182,7 @@ class ObjectExtractor:
         # The empty blob is never stored. Git synthesises it on demand, and its
         # digest is a fixed constant, so a repository can legitimately reference
         # it without any pack containing it.
-        if oid == EMPTY_BLOB_OID:
+        if oid == empty_blob_oid(self.algo):
             return b""
 
         data = self._loose_object(oid)
@@ -203,7 +220,7 @@ class ObjectExtractor:
             if prefix.name in ("pack", "info"):
                 continue
             for body in prefix.iterdir():
-                if body.is_file() and len(body.name) == 38:
+                if body.is_file() and len(body.name) == hex_len(self.algo) - 2:
                     out.append(prefix.name + body.name)
 
         return out
@@ -224,9 +241,10 @@ class ObjectExtractor:
             header = data[pos:null].decode("utf-8", errors="replace")
             pos = null + 1
 
-            oid_bytes = data[pos : pos + 20]
-            pos += 20
-            if len(oid_bytes) != 20:
+            width = raw_len(self.algo)
+            oid_bytes = data[pos : pos + width]
+            pos += width
+            if len(oid_bytes) != width:
                 break
 
             parts = header.split(" ", 1)
@@ -275,6 +293,8 @@ class ObjectExtractor:
         Returns the entries of the commit's tree (directories included, each named by its full path), so
         callers can report what landed.
         """
+        if len(commit_oid) in (hex_len(a) for a in ALGORITHMS):
+            require_same_format(self.algo, format_of_hex(commit_oid), what=f"commit {commit_oid}")
         commit_data = await self.extract_object(commit_oid)
         if not commit_data:
             raise CommitNotFoundError(f"commit {commit_oid} not found")
@@ -428,7 +448,9 @@ def _worktree_matches(path: Path, oid: str) -> bool:
             return False
     except OSError:
         return False
-    return oid == EMPTY_BLOB_OID and not data or _blob_oid(data, oid) == oid
+    return (
+        oid in (EMPTY_BLOB_OID, EMPTY_BLOB_OID_SHA256) and not data or _blob_oid(data, oid) == oid
+    )
 
 
 def _ancestors(rel: str) -> list[str]:
@@ -620,19 +642,23 @@ def _encode_extended_flags(entry: TreeEntry, path_len: int) -> bytes:
     return b""
 
 
-def write_index(git_dir: Path, entries: Iterable[TreeEntry]) -> Path:
+def write_index(git_dir: Path, entries: Iterable[TreeEntry], algo: str | None = None) -> Path:
     """Write ``.git/index`` describing ``entries``.
+
+    Object ids and the trailing checksum are in the repository's object format: ``algo``, else
+    ``extensions.objectformat`` from ``git_dir/config``, else ``sha1``.
 
     Uses index version 2: the format git has written by default for many
     years and one that every supported git can read. Entries must be sorted
     by name (with tree prefixes ordered as git sorts them) or git will
     report the index as corrupt.
     """
+    algo = algo or read_object_format(git_dir)
     ordered = _sort_entries(entries)
 
     body = bytearray()
     for entry in ordered:
-        body.extend(_encode_index_entry(entry))
+        body.extend(_encode_index_entry(entry, algo))
 
     # The DIRC header is exactly 12 bytes: signature, version, entry count.
     # (The "expanded" timestamp is a v3 addition; adding it here shifts every
@@ -640,7 +666,7 @@ def write_index(git_dir: Path, entries: Iterable[TreeEntry]) -> Path:
     header = b"DIRC" + struct.pack(">II", 2, len(ordered))
     index = bytes(header + body)
 
-    checksum = hashlib.sha1(index).digest()
+    checksum = hashlib.new(algo, index).digest()
 
     path = git_dir / "index"
     path.write_bytes(index + checksum)
@@ -667,7 +693,7 @@ def _sort_entries(entries: Iterable[TreeEntry]) -> list[TreeEntry]:
     return sorted(entries, key=key)
 
 
-def _encode_index_entry(entry: TreeEntry) -> bytes:
+def _encode_index_entry(entry: TreeEntry, algo: str = DEFAULT_FORMAT) -> bytes:
     """Encode one index entry (version 2 layout, no extended flags)."""
     path = entry.name.encode("utf-8", errors="surrogateescape")
     path_len = len(path)
@@ -696,49 +722,62 @@ def _encode_index_entry(entry: TreeEntry) -> bytes:
     out.extend(struct.pack(">I", 0))  # uid
     out.extend(struct.pack(">I", 0))  # gid
     out.extend(struct.pack(">I", 0))  # size (git re-reads blobs on demand)
-    out.extend(bytes.fromhex(entry.oid))
+    raw = bytes.fromhex(entry.oid)
+    if len(raw) != raw_len(algo):
+        raise CorruptDataError(
+            f"{entry.name!r} has a {len(raw)}-byte object id but the repository uses {algo}"
+        )
+    out.extend(raw)
     out.extend(struct.pack(">H", flags))
     out.extend(extended)
 
     # Path plus a single NUL, then padding so the entry is a multiple of 8
-    # bytes. The fixed prefix is 62 bytes (ten 4-byte stat fields, the 20-byte
-    # OID and the 2-byte flags), plus any extended-flags bytes.
+    # bytes. The fixed prefix is 62 bytes for SHA-1 (ten 4-byte stat fields, the
+    # 20-byte OID and the 2-byte flags; 74 for SHA-256's 32-byte OID), plus any extended-flags bytes.
     out.extend(path)
     out.extend(b"\0")
 
-    entry_len = 62 + len(extended) + path_len + 1
+    entry_len = 42 + len(raw) + len(extended) + path_len + 1
     pad = (8 - (entry_len % 8)) % 8
     out.extend(b"\0" * pad)
 
     return bytes(out)
 
 
-def read_index(git_dir: Path) -> dict[str, TreeEntry] | None:
+def read_index(git_dir: Path, algo: str | None = None) -> dict[str, TreeEntry] | None:
     """The entries of ``.git/index`` as ``{path: entry}``, or ``None`` when there is no usable index.
 
-    Reads version 2 and 3 (what :func:`write_index` and git write by default) with SHA-1 object ids. A
-    version-4 index, a SHA-256 repository, a bad checksum or a truncated file gives ``None``: the caller
+    Reads version 2 and 3 (what :func:`write_index` and git write by default), with the object ids of the
+    repository's object format (``algo``, else ``extensions.objectformat`` in its config, else ``sha1``). A
+    version-4 index, a bad checksum or a truncated file gives ``None``: the caller
     then knows nothing about what was tracked and removes nothing. Extensions are skipped.
     """
+    algo = algo or read_object_format(git_dir)
+    width = raw_len(algo)
     try:
         data = (Path(git_dir) / "index").read_bytes()
     except OSError:
         return None
-    if len(data) < 32 or data[:4] != b"DIRC" or hashlib.sha1(data[:-20]).digest() != data[-20:]:
+    if (
+        len(data) < 12 + width
+        or data[:4] != b"DIRC"
+        or hashlib.new(algo, data[:-width]).digest() != data[-width:]
+    ):
         return None
     version, count = struct.unpack(">II", data[4:12])
     if version not in (2, 3):
         return None
     out: dict[str, TreeEntry] = {}
     pos = 12
-    end = len(data) - 20
+    end = len(data) - width
+    fixed = 42 + width
     for _ in range(count):
-        if pos + 62 > end:
+        if pos + fixed > end:
             return None
         mode = struct.unpack(">I", data[pos + 24 : pos + 28])[0]
-        oid = data[pos + 40 : pos + 60].hex()
-        flags = struct.unpack(">H", data[pos + 60 : pos + 62])[0]
-        cursor = pos + 62
+        oid = data[pos + 40 : pos + 40 + width].hex()
+        flags = struct.unpack(">H", data[pos + 40 + width : pos + fixed])[0]
+        cursor = pos + fixed
         if version >= 3 and flags & 0x4000:
             cursor += 2
         nul = data.find(b"\0", cursor, end)
@@ -754,7 +793,12 @@ def read_index(git_dir: Path) -> dict[str, TreeEntry] | None:
             tree_mode = MODE_EXEC if mode & 0o111 else MODE_BLOB
         out.setdefault(name, TreeEntry(name=name, mode=tree_mode, oid=oid))
         pos = pos + (
-            (62 + (cursor - pos - 62) + len(name.encode("utf-8", errors="surrogateescape")) + 8)
+            (
+                fixed
+                + (cursor - pos - fixed)
+                + len(name.encode("utf-8", errors="surrogateescape"))
+                + 8
+            )
             & ~7
         )
     return out

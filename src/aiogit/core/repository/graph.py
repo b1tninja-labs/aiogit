@@ -125,7 +125,7 @@ class CommitGraph:
             return cached
         if not _OID_RE.match(oid):
             raise CommitNotFoundError(
-                f"{oid!r} is not a full object id; resolve refs to a 40-hex id first"
+                f"{oid!r} is not a full object id; resolve refs to a full (40 or 64 hex) id first"
             )
         data = await self.extractor.extract_object(oid)
         if data is None:

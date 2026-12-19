@@ -45,6 +45,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `FETCH_HEAD` lists every fetched ref, all but the first marked `not-for-merge`.
 - `NativeGitResult.refs_updated` and `refs_rejected`; `GitProtocolV2Client.ls_refs(ref_prefixes, peel=, symrefs=)`
   and `RemoteRef`; `aiogit fetch` and `aiogit clone` take `--remote-name`, `--branch` (repeatable) and `--tags`.
+- SHA-256 repositories. The object format is a property of the repository (`extensions.objectformat` in
+  `.git/config`, default `sha1`; `aiogit.core.objects.format.read_object_format`) and of the client
+  (`GitProtocolV2Client.object_format()`, from the server's `object-format` capability). `clone` and
+  `clone_or_raise` of a SHA-256 server write `core.repositoryformatversion = 1` and `extensions.objectformat =
+  sha256`; pack parsing and indexing (`ObjectSet`, `build_pack_index`, `NativePackStore`, `pack_checksum`,
+  `missing_delta_bases`, `store_loose_objects`, `PackIndex`, `PackFile`), tree parsing, the index file
+  (`write_index`, `read_index`), thin-pack completion, `apply_bundle`, `fetch` and `rev_list` use 32-byte ids and
+  SHA-256 checksums for such a repository. Each of these takes an `algo` argument (default: read from the
+  repository, else `sha1`). A `fetch` from a server of the other hash algorithm, and a `checkout_commit` of an id of
+  the other length, raise `ProtocolError` naming both formats before anything is written.
 
 ### Fixed
 

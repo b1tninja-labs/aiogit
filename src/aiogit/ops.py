@@ -23,6 +23,7 @@ from urllib.parse import urlparse
 import aiohttp
 
 from .auth.credentials import CredentialManager
+from .core.objects.format import check_format, read_object_format, require_same_format
 from .core.repository.checkout import ObjectExtractor
 from .core.repository.bundle_apply import _complete_thin_pack
 from .core.repository.fetch import (
@@ -221,9 +222,18 @@ def _resolve_token(repo_url: str, token: str | None, auto_resolve_token: bool) -
 
 
 async def _init_repo_layout(
-    dest: pathlib.Path, repo_url: str, remote_name: str = "origin"
+    dest: pathlib.Path,
+    repo_url: str,
+    remote_name: str = "origin",
+    *,
+    object_format: str = "sha1",
 ) -> pathlib.Path:
-    """Create the directory structure of a git repository."""
+    """Create the directory structure of a git repository.
+
+    ``object_format`` is the hash algorithm of the remote's repository. A ``sha256`` repository is recorded
+    as git records it: ``core.repositoryformatversion = 1`` and ``extensions.objectformat = sha256``.
+    """
+    check_format(object_format)
     dest.mkdir(parents=True, exist_ok=True)
     git_dir = dest / ".git"
     git_dir.mkdir(exist_ok=True)
@@ -239,9 +249,10 @@ async def _init_repo_layout(
     # 100755 file as modified even though the content matches exactly.
     filemode = "false" if os.name == "nt" else "true"
 
+    sha256 = object_format == "sha256"
     (git_dir / "config").write_text(
         "[core]\n"
-        "\trepositoryformatversion = 0\n"
+        f"\trepositoryformatversion = {1 if sha256 else 0}\n"
         f"\tfilemode = {filemode}\n"
         "\tbare = false\n"
         "\tlogallrefupdates = true\n"
@@ -249,6 +260,7 @@ async def _init_repo_layout(
         f'[remote "{remote_name}"]\n'
         f"\turl = {repo_url}\n"
         f"\tfetch = +refs/heads/*:refs/remotes/{remote_name}/*\n"
+        + ("[extensions]\n\tobjectformat = sha256\n" if sha256 else "")
     )
     _write_ref(git_dir / "HEAD", "ref: refs/heads/master")
 
@@ -336,7 +348,7 @@ async def _fill_missing_and_checkout(
                 rounds=round_no,
             )
 
-        have = _object_set_for(packs)
+        have = _object_set_for(packs, read_object_format(git_dir))
         extra = await fetch_missing_blobs(
             repo_url,
             needed=extractor.missing_blobs,
@@ -372,11 +384,9 @@ async def _fill_missing_and_checkout(
     return len(await extractor.list_objects())
 
 
-def _object_set_for(packs: list[bytes]):
-    """Build the object set for a list of packs."""
-    from .core.repository.fetch import ObjectSet
-
-    return ObjectSet.from_packs(packs) if packs else ObjectSet.from_packs([])
+def _object_set_for(packs: list[bytes], algo: str = "sha1") -> ObjectSet:
+    """Build the object set for a list of packs in the repository's object format."""
+    return ObjectSet.from_packs(packs, algo)
 
 
 def _clear_pack_dir(git_dir: pathlib.Path) -> None:
@@ -548,7 +558,9 @@ async def clone(
 
         plan = await _plan_clone_refs(client, refs, branch, head_oid, branches, tags)
         head_oid = plan.primary_oid
-        git_dir = await _init_repo_layout(dest, repo_url, remote_name)
+        git_dir = await _init_repo_layout(
+            dest, repo_url, remote_name, object_format=await client.object_format()
+        )
 
         # A shallow fetch of a large repository comes back thin: the server
         # sends deltas whose bases it withholds, in several packs. Chase those
@@ -681,7 +693,9 @@ async def clone_or_raise(
         )
         plan = await _plan_clone_refs(client, refs, branch, head_oid, branches, tags)
         head_oid = plan.primary_oid
-        git_dir = await _init_repo_layout(dest, repo_url, remote_name)
+        git_dir = await _init_repo_layout(
+            dest, repo_url, remote_name, object_format=await client.object_format()
+        )
         packs, result = await fetch_pack_set(
             repo_url,
             want_oids=plan.wants,
@@ -892,6 +906,12 @@ async def fetch_or_raise(
             max_bytes=max_bytes,
             require_filter=require_filter,
             session=session,
+        )
+        # One repository has one hash algorithm for good: refuse a server of the other before anything moves.
+        require_same_format(
+            read_object_format(git_dir),
+            await client.object_format(),
+            what=f"the server at {repo_url}",
         )
         if patterns is None and not tags:
             # The remote HEAD alone, as always: one tip, and the branch it is (if any) names the tracking ref.
