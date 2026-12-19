@@ -374,6 +374,7 @@ async def test_an_extractor_cap_refuses_one_object_that_is_too_large_in_a_pack(
 async def test_no_pack_stays_mapped_after_a_read_unless_the_extractor_is_held(
     tmp_path: Path,
 ) -> None:
+    from aiogit.core.repository.atomic import atomic_write_bytes
     from aiogit.core.repository.checkout import ObjectExtractor
 
     git_dir, wanted = _repo_with_deltas(tmp_path)
@@ -383,6 +384,7 @@ async def test_no_pack_stays_mapped_after_a_read_unless_the_extractor_is_held(
     extractor = ObjectExtractor(git_dir)
     assert await extractor.extract_object(oid) == wanted[oid]
     pack.write_bytes(pack.read_bytes())  # a mapped file cannot be rewritten on Windows
+    atomic_write_bytes(pack, pack.read_bytes())  # nor replaced
     with extractor:
         assert await extractor.extract_object(other) == wanted[other]
         assert extractor._store.packs()[0].mapped.held  # type: ignore[index]
