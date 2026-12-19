@@ -56,6 +56,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `GhCliSource` raised `PermissionError` for a non-executable `gh`, `ValueError` for a hostname with a NUL and
   `UnicodeDecodeError` for output that was not UTF-8, instead of returning no token; stdin is now closed so a
   prompting `gh` cannot wait for a person.
+- A credential source could hand back a token that was whitespace, held a newline (which would split the
+  `Authorization` header) or was not printable ASCII, for instance a `gh` that printed an error to stdout. `EnvVarSource`,
+  `GhCliSource`, `KeyringSource` and `CredentialManager` now strip surrounding whitespace and ignore anything else
+  (`aiogit.auth.base.normalize_token`). A source whose `is_available()` raised made `get_token`,
+  `get_available_sources` and `get_source_info` raise; it is now unavailable.
 
 ## [0.3.0] - 2026-12-19
 

@@ -58,7 +58,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 # Import CredentialSource from base to break circular imports
-from .base import CredentialSource
+from .base import CredentialSource, normalize_token
 
 # Import sources from separate modules
 from .sources.env import EnvVarSource
@@ -149,6 +149,14 @@ class CredentialManager:
             # Unknown source name
             return None
 
+    @staticmethod
+    def _is_available(source: CredentialSource) -> bool:
+        """A source whose own availability check fails is unavailable, not fatal."""
+        try:
+            return bool(source.is_available())
+        except Exception:
+            return False
+
     def get_token(self, hostname: str = "github.com") -> str | None:
         """
         Resolve a token for the given hostname.
@@ -168,11 +176,11 @@ class CredentialManager:
 
         # Try each source
         for source in self._sources:
-            if not source.is_available():
+            if not self._is_available(source):
                 continue
 
             try:
-                token = source.get_token(hostname)
+                token = normalize_token(source.get_token(hostname))
                 if token:
                     self.last_source = source.name
 
@@ -215,7 +223,7 @@ class CredentialManager:
         Returns:
             List of source names that are currently available
         """
-        return [source.name for source in self._sources if source.is_available()]
+        return [source.name for source in self._sources if self._is_available(source)]
 
     def get_source_info(self) -> dict[str, bool]:
         """
@@ -224,7 +232,7 @@ class CredentialManager:
         Returns:
             Dictionary mapping source name to availability status
         """
-        return {source.name: source.is_available() for source in self._sources}
+        return {source.name: self._is_available(source) for source in self._sources}
 
 
 # ============================================================================

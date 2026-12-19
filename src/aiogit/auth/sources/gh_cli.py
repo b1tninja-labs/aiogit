@@ -8,7 +8,7 @@ from __future__ import annotations
 import os
 import subprocess
 
-from ..base import CredentialSource
+from ..base import CredentialSource, normalize_token
 
 
 class GhCliSource(CredentialSource):
@@ -43,7 +43,7 @@ class GhCliSource(CredentialSource):
             return None
         if result.returncode != 0:
             return None
-        return result.stdout.strip() or None
+        return normalize_token(result.stdout)
 
     def is_available(self) -> bool:
         """Check if gh is installed."""
