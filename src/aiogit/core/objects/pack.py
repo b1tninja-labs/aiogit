@@ -35,68 +35,59 @@ class PackIndex:
 
     def _parse(self):
         """Parse the pack index file."""
+        data = self._data
         # Check magic number: \377tOc
-        if self._data[:4] != b"\377tOc":
+        if data[:4] != b"\377tOc":
             raise CorruptDataError("not a valid pack index file")
+        if len(data) < 8 + 256 * 4 + 40:
+            raise CorruptDataError(
+                "truncated pack index: the header and fan-out table are cut short"
+            )
 
         # Version (should be 2)
-        version = struct.unpack(">I", self._data[4:8])[0]
+        version = struct.unpack(">I", data[4:8])[0]
         if version != 2:
             raise CorruptDataError(f"unsupported pack index version: {version}")
 
-        # Fan-out table (256 entries, 4 bytes each)
-        self.fanout = []
-        for i in range(256):
-            offset = 8 + i * 4
-            count = struct.unpack(">I", self._data[offset : offset + 4])[0]
-            self.fanout.append(count)
+        # Fan-out table (256 entries, 4 bytes each), cumulative so it can only grow
+        self.fanout = list(struct.unpack(">256I", data[8 : 8 + 256 * 4]))
+        if any(a > b for a, b in zip(self.fanout, self.fanout[1:])):
+            raise CorruptDataError("corrupt pack index: the fan-out table decreases")
 
         self.num_objects = self.fanout[255]
 
-        # Object names (SHA-1 hashes, 20 bytes each)
-        self.oids = []
+        # Names (20 bytes), CRC32s (4) and 4-byte offsets (4) per object, then the 8-byte large offsets and a
+        # 40-byte trailer. A count the file is too short for is refused before anything is allocated for it.
         names_offset = 8 + 256 * 4
-        for i in range(self.num_objects):
-            offset = names_offset + i * 20
-            oid_bytes = self._data[offset : offset + 20]
-            self.oids.append(oid_bytes.hex())
-
-        # CRC32 table
-        self.crc32s = []
         crc_offset = names_offset + self.num_objects * 20
-        for i in range(self.num_objects):
-            offset = crc_offset + i * 4
-            crc = struct.unpack(">I", self._data[offset : offset + 4])[0]
-            self.crc32s.append(crc)
-
-        # Offset table (4-byte offsets)
-        self.offsets = []
         offset_offset = crc_offset + self.num_objects * 4
+        large_start = offset_offset + self.num_objects * 4
+        if large_start + 40 > len(data):
+            raise CorruptDataError(
+                f"truncated pack index: it claims {self.num_objects} objects but holds {len(data)} bytes"
+            )
 
-        for i in range(self.num_objects):
-            offset = offset_offset + i * 4
-            offset_val = struct.unpack(">I", self._data[offset : offset + 4])[0]
+        self.oids = [
+            data[names_offset + i * 20 : names_offset + i * 20 + 20].hex()
+            for i in range(self.num_objects)
+        ]
+        self.crc32s = list(struct.unpack_from(f">{self.num_objects}I", data, crc_offset))
+        raw_offsets = struct.unpack_from(f">{self.num_objects}I", data, offset_offset)
 
-            # Check if this is a large offset (MSB set)
-            if offset_val & 0x80000000:
-                # Large offset - index into large offset table
-                pass  # Will be read from large_offsets table below
+        # An offset with the high bit set is an index into the table of 8-byte offsets after it.
+        large_count = (len(data) - 40 - large_start) // 8
+        self.large_offsets = list(struct.unpack_from(f">{large_count}Q", data, large_start))
+        self.offsets = []
+        for value in raw_offsets:
+            if value & 0x80000000:
+                slot = value & 0x7FFFFFFF
+                if slot >= large_count:
+                    raise CorruptDataError(
+                        "corrupt pack index: a large offset names a missing slot"
+                    )
+                self.offsets.append(self.large_offsets[slot])
             else:
-                self.offsets.append(offset_val)
-
-        # Large offset table (8-byte offsets)
-        self.large_offsets = []
-        if self.num_objects > 0 and (
-            self.offsets and max(self.offsets) & 0x80000000 or self.offsets[-1] & 0x80000000
-        ):
-            large_offset_start = offset_offset + self.num_objects * 4
-            # Read until we run out or hit the trailer
-            for i in range(self.num_objects - len(self.offsets)):
-                offset = large_offset_start + i * 8
-                if offset + 8 > len(self._data) - 40:  # Leave room for trailer
-                    break
-                large_offset = struct.unpack(">Q", self._data[offset : offset + 8])[0]
-                self.large_offsets.append(large_offset)
+                self.offsets.append(value)
 
     def get_oid(self, index: int) -> str:
         """Get object ID by index."""
@@ -105,14 +96,9 @@ class PackIndex:
     def get_offset(self, oid: str) -> int | None:
         """Get pack file offset for an object ID."""
         try:
-            idx = self.oids.index(oid)
-            if idx < len(self.offsets):
-                return self.offsets[idx]
-            elif self.large_offsets:
-                return self.large_offsets[idx - len(self.offsets)]
+            return self.offsets[self.oids.index(oid)]
         except ValueError:
-            pass
-        return None
+            return None
 
     def __len__(self):
         return self.num_objects
@@ -145,6 +131,8 @@ class PackFile:
         if self._data[:4] != b"PACK":
             raise CorruptDataError("not a valid pack file")
 
+        if len(self._data) < 12:
+            raise CorruptDataError("truncated pack: the header is cut short")
         self.version = struct.unpack(">I", self._data[4:8])[0]
         self.num_objects = struct.unpack(">I", self._data[8:12])[0]
 
@@ -170,43 +158,64 @@ class PackFile:
 
     def read_object(self, offset: int) -> PackObject | None:
         """Read a single object at the given offset."""
-        if offset >= len(self._data):
+        if offset < 0 or offset >= len(self._data):
             return None
 
-        pos = offset
+        try:
+            pos = offset
 
-        # Read type and size
-        byte = self._data[pos]
-        pos += 1
-
-        obj_type = (byte >> 4) & 0x07
-        size = byte & 0x0F
-
-        # Continue reading size if MSB is set
-        while byte & 0x80:
+            # Read type and size
             byte = self._data[pos]
             pos += 1
-            size = (size << 7) | (byte & 0x7F)
 
-        # For delta objects, read base object reference
-        if obj_type == self.OBJ_REF_DELTA:
-            # Skip the base OID (20 bytes) - we don't use it yet
-            pos += 20
-        elif obj_type == self.OBJ_OFS_DELTA:
-            # Read negative offset
-            byte = self._data[pos]
-            pos += 1
-            base_offset = byte & 0x7F
+            obj_type = (byte >> 4) & 0x07
+            size = byte & 0x0F
+            shift = 4
+
+            # Continue reading size if MSB is set (least significant group first)
             while byte & 0x80:
                 byte = self._data[pos]
                 pos += 1
-                base_offset = ((base_offset + 1) << 7) | (byte & 0x7F)
-            base_offset = offset - base_offset
+                size |= (byte & 0x7F) << shift
+                shift += 7
 
-        # Read compressed data
+            # For delta objects, read base object reference
+            if obj_type == self.OBJ_REF_DELTA:
+                # Skip the base OID (20 bytes) - we don't use it yet
+                pos += 20
+            elif obj_type == self.OBJ_OFS_DELTA:
+                # Read negative offset
+                byte = self._data[pos]
+                pos += 1
+                base_offset = byte & 0x7F
+                while byte & 0x80:
+                    byte = self._data[pos]
+                    pos += 1
+                    base_offset = ((base_offset + 1) << 7) | (byte & 0x7F)
+                base_offset = offset - base_offset
+        except IndexError:
+            raise CorruptDataError(
+                f"truncated pack: the entry at offset {offset} is cut short"
+            ) from None
+
+        # Read compressed data, never more than the entry's header says it holds
         decompressor = zlib.decompressobj()
         compressed_data = self._data[pos:]
-        data = decompressor.decompress(compressed_data)
+        if size > len(compressed_data) * 1100:
+            raise CorruptDataError(
+                f"the entry at offset {offset} declares {size} bytes but only "
+                f"{len(compressed_data)} compressed bytes remain"
+            )
+        try:
+            data = decompressor.decompress(compressed_data, size + 1)
+        except zlib.error as exc:
+            raise CorruptDataError(f"corrupt deflate stream at offset {offset}: {exc}") from None
+        if len(data) > size:
+            raise CorruptDataError(
+                f"the entry at offset {offset} inflates to more than the {size} bytes it declares"
+            )
+        if not decompressor.eof:
+            raise CorruptDataError(f"truncated pack: the entry at offset {offset} is cut short")
         consumed = len(compressed_data) - len(decompressor.unused_data)
         pos += consumed
 

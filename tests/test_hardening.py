@@ -11,8 +11,9 @@ from __future__ import annotations
 
 import asyncio
 import random
-import threading
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
 from typing import Any
 
 import pytest
@@ -27,24 +28,23 @@ from aiogit.errors import AiogitError, CorruptDataError
 CASE_SECONDS = 10.0
 
 
+_pool: list[ThreadPoolExecutor] = []
+
+
 def bounded(fn: Callable[[], Any], seconds: float = CASE_SECONDS) -> Any:
-    """Run ``fn`` on a daemon thread; fail (instead of hanging) when it has not finished in ``seconds``."""
-    box: dict[str, Any] = {}
+    """Run ``fn`` on a worker thread; fail (instead of hanging) when it has not finished in ``seconds``.
 
-    def target() -> None:
-        try:
-            box["value"] = fn()
-        except BaseException as exc:
-            box["error"] = exc
-
-    thread = threading.Thread(target=target, daemon=True)
-    thread.start()
-    thread.join(seconds)
-    if thread.is_alive():
+    One worker is reused across cases, as starting a thread per case is slow on Windows. A worker that never
+    returns is abandoned and the next case gets a fresh one.
+    """
+    if not _pool:
+        _pool.append(ThreadPoolExecutor(max_workers=1, thread_name_prefix="hardening"))
+    future = _pool[0].submit(fn)
+    try:
+        return future.result(timeout=seconds)
+    except FutureTimeout:
+        _pool.clear()
         pytest.fail(f"still running after {seconds}s: probable infinite loop or runaway allocation")
-    if "error" in box:
-        raise box["error"]
-    return box.get("value")
 
 
 def only_aiogit(fn: Callable[[], Any], seconds: float = CASE_SECONDS) -> Any:
@@ -539,3 +539,138 @@ def test_an_ofs_delta_pointing_outside_the_pack_never_resolves() -> None:
     for distance in (0, 12, 10**9):
         entry = _size_header(6, len(delta)) + _ofs(distance) + zlib.compress(delta)
         assert bounded(lambda: ObjectSet.from_packs([_seal([entry])])).objects == {}
+
+
+# --------------------------------------------------------------------------
+# PackIndex and PackFile
+# --------------------------------------------------------------------------
+
+
+def _write(tmp_path: Any, name: str, data: bytes) -> Any:
+    path = tmp_path / name
+    path.write_bytes(data)
+    return path
+
+
+def _valid_idx() -> bytes:
+    from aiogit.core.repository.fetch import build_pack_index
+
+    return build_pack_index(_pack_with_deltas())
+
+
+def test_a_valid_index_reads_back(tmp_path: Any) -> None:
+    from aiogit.core.objects.pack import PackIndex
+
+    index = PackIndex(_write(tmp_path, "a.idx", _valid_idx()))
+    assert len(index) == 3
+    assert all(index.get_offset(oid) is not None for oid in index.oids)
+    assert index.get_offset("0" * 40) is None
+
+
+def test_an_index_claiming_four_billion_objects_is_refused_without_looping(tmp_path: Any) -> None:
+    import struct
+
+    from aiogit.core.objects.pack import PackIndex
+
+    head = b"\xfftOc" + struct.pack(">I", 2)
+    data = head + struct.pack(">I", 2**32 - 1) * 256 + b"\0" * 40
+    with pytest.raises(CorruptDataError, match="claims"):
+        bounded(lambda: PackIndex(_write(tmp_path, "big.idx", data)))
+
+
+@pytest.mark.parametrize("length", [0, 3, 4, 7, 8, 11, 100, 1031, 1032, 1050])
+def test_a_cut_short_index_is_corrupt_data(tmp_path: Any, length: int) -> None:
+    from aiogit.core.objects.pack import PackIndex
+
+    with pytest.raises(CorruptDataError):
+        PackIndex(_write(tmp_path, "cut.idx", _valid_idx()[:length]))
+
+
+def test_an_index_whose_offsets_are_all_large_does_not_crash(tmp_path: Any) -> None:
+    import struct
+
+    from aiogit.core.objects.pack import PackIndex
+
+    data = bytearray(b"\xfftOc" + struct.pack(">I", 2))
+    fan = [0] * 255 + [1]
+    data += struct.pack(">256I", *fan) + b"\x01" * 20 + struct.pack(">I", 0)
+    data += struct.pack(">I", 0x80000000) + struct.pack(">Q", 2**33) + b"\0" * 40
+    index = PackIndex(_write(tmp_path, "large.idx", bytes(data)))
+    assert index.get_offset(index.oids[0]) == 2**33
+    data[8 + 256 * 4 + 24 : 8 + 256 * 4 + 28] = struct.pack(
+        ">I", 0x80000005
+    )  # a slot that is not there
+    with pytest.raises(CorruptDataError):
+        PackIndex(_write(tmp_path, "lost.idx", bytes(data)))
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_mutated_index_only_raises_aiogit_errors(tmp_path: Any, seed: int) -> None:
+    from aiogit.core.objects.pack import PackIndex
+
+    for n, damaged in enumerate(mutations(_valid_idx(), seed, 100)):
+        path = _write(tmp_path, f"m{n % 3}.idx", damaged)
+        only_aiogit(lambda: PackIndex(path))
+
+
+@pytest.mark.parametrize("data", [b"", b"PACK", b"PACK\0\0\0\2\0\0\0", b"NOPE" * 8])
+def test_a_cut_short_pack_header_is_corrupt_data(tmp_path: Any, data: bytes) -> None:
+    from aiogit.core.objects.pack import PackFile
+
+    with pytest.raises(CorruptDataError):
+        PackFile(_write(tmp_path, "h.pack", data))
+
+
+def test_pack_file_reads_objects_with_multi_byte_sizes(tmp_path: Any) -> None:
+    import zlib
+
+    from aiogit.core.objects.pack import PackFile
+
+    body = bytes(range(256)) * 3
+    path = _write(
+        tmp_path,
+        "big.pack",
+        _seal([_size_header(3, len(body)) + zlib.compress(body)]),
+    )
+    obj = PackFile(path).read_object(12)
+    assert obj is not None and obj.data == body and obj.size == len(body)
+
+
+def test_pack_file_read_object_refuses_what_is_cut_short_or_corrupt(tmp_path: Any) -> None:
+    import zlib
+
+    from aiogit.core.objects.pack import PackFile
+
+    good = _size_header(3, 6) + zlib.compress(b"actual")
+    pack = PackFile(_write(tmp_path, "g.pack", _seal([good])))
+    assert pack.read_object(10**6) is None
+    assert pack.read_object(-1) is None
+    for entry in (
+        _size_header(3, 6) + b"\x78\x9c\xff\xff\xff",  # corrupt stream
+        _size_header(3, 6) + zlib.compress(b"actual")[:-6],  # cut off
+        _size_header(3, 2) + zlib.compress(b"actual"),  # longer than declared
+        _size_header(3, 2**40)
+        + zlib.compress(b"actual"),  # a declared size nothing this short can reach
+        bytes([0xB0]),  # a size that never ends
+        _size_header(6, 5) + b"\x80",  # an offset that never ends
+        _size_header(7, 5) + b"\x00" * 7,  # a base id cut short
+    ):
+        # the entry is the last thing in the file, with no trailer after it
+        victim = PackFile(_write(tmp_path, "v.pack", b"PACK\0\0\0\2\0\0\0\1" + entry))
+        with pytest.raises(CorruptDataError):
+            victim.read_object(12)
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_mutated_pack_file_only_raises_aiogit_errors(tmp_path: Any, seed: int) -> None:
+    from aiogit.core.objects.pack import PackFile
+
+    for n, damaged in enumerate(mutations(_pack_with_deltas(), seed, 100)):
+        path = _write(tmp_path, f"m{n % 3}.pack", damaged)
+
+        def read_all(path: Any = path) -> None:
+            pack = PackFile(path)
+            for offset in range(12, len(damaged), 7):
+                pack.read_object(offset)
+
+        only_aiogit(read_all)
