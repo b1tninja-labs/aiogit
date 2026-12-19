@@ -973,3 +973,74 @@ def test_mutated_index_is_read_or_refused_never_a_crash(tmp_path: Any, seed: int
     for damaged in mutations(valid[:-20], seed, 200):
         (git_dir / "index").write_bytes(_resign(damaged + bytes(20)))
         bounded(lambda: read_index(git_dir))
+
+
+# --------------------------------------------------------------------------
+# commit parsing for the graph
+# --------------------------------------------------------------------------
+
+
+def _commit(extra: bytes = b"", message: bytes = b"\n\nmsg\n") -> bytes:
+    return b"tree " + OID_A.encode() + b"\n" + extra + message
+
+
+def test_parse_commit_full_reads_a_commit_and_tolerates_a_missing_blank_line() -> None:
+    from aiogit.core.repository.graph import parse_commit_full
+
+    full = _commit(
+        b"parent " + OID_B.encode() + b"\nauthor Ann <a@x> 12 +0100\ncommitter Bob <b@x> 34 -0500"
+    )
+    commit = parse_commit_full(OID_B, full)
+    assert commit.tree == OID_A and commit.parents == (OID_B,)
+    assert (
+        commit.author is not None and commit.author.timestamp == 12 and commit.author.tz == "+0100"
+    )
+    assert commit.committer is not None and commit.committer.name == "Bob"
+    bare = parse_commit_full(OID_B, b"tree " + OID_A.encode())  # no blank line, no message
+    assert bare.tree == OID_A and bare.message == "" and bare.author is None
+    with pytest.raises(CorruptDataError):
+        parse_commit_full(OID_B, b"author a <a@x> 1 +0000\n\nno tree")
+
+
+def test_a_timestamp_of_five_thousand_digits_is_not_a_value_error() -> None:
+    from aiogit.core.repository.graph import parse_commit_full
+
+    commit = parse_commit_full(OID_B, _commit(b"author a <a@x> " + b"1" * 5000 + b" +0000"))
+    assert commit.author is None  # an unreadable identity is "no identity"
+    assert (
+        parse_commit_full(OID_B, _commit(b"author a <a@x> -" + b"9" * 18 + b" +0000")).author
+        is not None
+    )
+
+
+@pytest.mark.parametrize(
+    "junk", [b"<" * 200_000, b"a <" * 70_000, b"<>" * 100_000, b"\xff" * 300_000]
+)
+def test_a_huge_identity_line_does_not_stall_the_parser(junk: bytes) -> None:
+    from aiogit.core.repository.graph import parse_commit_full
+
+    commit = bounded(
+        lambda: parse_commit_full(OID_B, _commit(b"author " + junk + b"\ncommitter " + junk))
+    )
+    assert commit.author is None and commit.committer is None
+
+
+def test_a_long_header_line_and_many_parents_parse() -> None:
+    from aiogit.core.repository.graph import parse_commit_full
+
+    parents = b"".join(b"parent " + OID_B.encode() + b"\n" for _ in range(20_000))
+    commit = bounded(
+        lambda: parse_commit_full(OID_A, _commit(parents + b"gpgsig " + b"x" * 500_000))
+    )
+    assert len(commit.parents) == 20_000
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_mutated_commit_only_raises_aiogit_errors_in_the_graph_parser(seed: int) -> None:
+    from aiogit.core.repository.graph import parse_commit_full
+
+    valid = _commit(
+        b"parent " + OID_B.encode() + b"\nauthor Ann <a@x> 12 +0100\ncommitter Bob <b@x> 34 -0500\n"
+    )
+    for damaged in mutations(valid, seed, 300):
+        only_aiogit(lambda damaged=damaged: parse_commit_full(OID_A, damaged))

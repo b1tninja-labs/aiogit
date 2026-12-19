@@ -56,11 +56,22 @@ class Commit:
         return self.committer.timestamp if self.committer else 0
 
 
+# An identity line is a name, an address and a date. The pattern backtracks, so on a line of many ``<`` it takes
+# time quadratic in the line; no real line is this long, and a longer one is read as "no identity".
+_MAX_IDENT = 4096
+# More digits than a timestamp can have: int() also refuses a string of over 4300 digits with ValueError.
+_MAX_TIMESTAMP_DIGITS = 18
+
+
 def _parse_ident(value: bytes) -> Signature | None:
+    if len(value) > _MAX_IDENT:
+        return None
     match = _IDENT_RE.match(value.decode("utf-8", "replace"))
     if not match:
         return None
     name, email, ts, tz = match.groups()
+    if len(ts.lstrip("-")) > _MAX_TIMESTAMP_DIGITS:
+        return None
     return Signature(name, email, int(ts), tz or "+0000")
 
 
