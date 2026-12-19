@@ -436,3 +436,97 @@ async def test_a_blob_none_bundle_clone_checks_out_through_the_fill_rounds(
     assert (tmp_path / "w" / "a.txt").read_bytes() == h.blob
     assert "filter blob:none" in result.output and "fetched from the server" in result.output
     assert len(site.fetches) == 1  # only the fill round asked for anything
+
+
+async def _clone_after_a_bad_second_bundle(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    bad: bytes | None = None,
+    precreate: bool = False,
+    **kw: object,
+) -> tuple[object, list[bool], _Server, pathlib.Path]:
+    from aiogit import ops
+
+    h = _History()
+    first = _bundle({"refs/heads/main": h.c1_oid}, h.first_pack())
+    if bad is None:  # a bundle whose pack fails its checksum
+        corrupt = bytearray(h.second_pack())
+        corrupt[20] ^= 0xFF
+        bad = _bundle({"refs/heads/main": h.c2_oid}, bytes(corrupt), [h.c1_oid])
+    site = _Server(h, {"a": first, "b": bad}, creation={"a": 1, "b": 2})
+    dest = tmp_path / "w"
+    if precreate:
+        dest.mkdir()
+        (dest / "keep.txt").write_text("mine")
+    seen: list[bool] = []
+
+    async def fake_clone(repo_url: str, d: pathlib.Path, **_kw: object) -> ops.NativeGitResult:
+        seen.append(d.exists())
+        return ops.NativeGitResult(True, "plain", "", 0)
+
+    monkeypatch.setattr(ops, "clone", fake_clone)
+    server = await _serve(site)
+    try:
+        result = await clone_with_bundle(
+            f"http://{server.host}:{server.port}/r", dest, auto_resolve_token=False, **kw
+        )
+    finally:
+        await server.close()
+    return result, seen, site, dest
+
+
+async def test_a_failed_bundle_fails_the_clone_unless_fallback_to_fetch_is_asked(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, seen, site, dest = await _clone_after_a_bad_second_bundle(tmp_path, monkeypatch)
+    assert not result.success and "checksum" in result.error  # type: ignore[attr-defined]
+    assert seen == [] and site.downloads == ["a", "b"]
+
+
+async def test_fallback_to_fetch_discards_the_applied_bundles_and_clones_plainly(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, seen, site, dest = await _clone_after_a_bad_second_bundle(
+        tmp_path, monkeypatch, fallback_to_fetch=True
+    )
+    assert result.success and result.output == "plain"  # type: ignore[attr-defined]
+    assert site.downloads == ["a", "b"]
+    # the first bundle had been applied; it was gone before the plain clone began
+    assert seen == [False] and not dest.exists()
+
+
+async def test_fallback_to_fetch_leaves_an_existing_destination_alone(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, seen, _site, dest = await _clone_after_a_bad_second_bundle(
+        tmp_path, monkeypatch, fallback_to_fetch=True, precreate=True
+    )
+    assert not result.success and "checksum" in result.error  # type: ignore[attr-defined]
+    assert seen == [] and (dest / "keep.txt").read_text() == "mine"
+
+
+async def test_fallback_to_fetch_does_not_hide_a_size_limit_the_caller_asked_for(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, seen, _site, _dest = await _clone_after_a_bad_second_bundle(
+        tmp_path,
+        monkeypatch,
+        bad=_bundle({"refs/heads/main": _History().c2_oid}, b"PACK" + b"\0" * 300_000),
+        fallback_to_fetch=True,
+        max_bundle_bytes=100_000,
+    )
+    assert not result.success and result.error_kind == "size-limit"  # type: ignore[attr-defined]
+    assert seen == []
+
+
+async def test_fallback_to_fetch_does_not_hide_a_bundle_of_another_hash_format(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h = _History()
+    other = _v3({"refs/heads/main": h.c1_oid}, h.first_pack(), "@object-format=sha256\n")
+    result, seen, _site, _dest = await _clone_after_a_bad_second_bundle(
+        tmp_path, monkeypatch, bad=other, fallback_to_fetch=True
+    )
+    assert not result.success and "sha256 but the repository uses sha1" in result.error  # type: ignore[attr-defined]
+    assert seen == []

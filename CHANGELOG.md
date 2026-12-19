@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `fallback_to_fetch: bool = False` and `policy: HttpPolicy | None = None` (keyword-only) on `clone_with_bundle`.
+  git treats a failed bundle as an optimisation failure; with `fallback_to_fetch=True` a bundle that cannot be
+  downloaded or applied discards the bundles applied so far and clones with `ops.clone`, but only when `dest` did
+  not exist before the call. A size limit and a bundle of another hash algorithm (`BundleFormatError`, a new
+  `ProtocolError` subclass raised where `ProtocolError` was) still fail the clone. The default keeps the error.
+  `policy` reaches the repository requests and, with cross-host redirects always allowed, the bundle downloads.
 - `prune_empty: bool = False` (keyword-only) on `fetch` and `fetch_or_raise`: with `prune`, a server that advertises
   no branches while remote-tracking branches exist is refused with `ServerError` and nothing is deleted; before, a
   failing proxy or an emptied repository made `prune` delete every `refs/remotes/<remote>/*` branch.

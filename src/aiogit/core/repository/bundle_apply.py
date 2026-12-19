@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import pathlib
 import re
+import shutil
 import struct
 import zlib
 from collections.abc import AsyncIterator
@@ -27,6 +28,7 @@ from ...errors import (
     NotARepositoryError,
     ObjectNotFoundError,
     ProtocolError,
+    SizeLimitError,
 )
 from ..objects.format import raw_len, read_object_format
 from ..objects.pack import PackIndex
@@ -39,6 +41,7 @@ from ..protocol.bundle import (
     list_bundles,
 )
 from ..protocol.upload_pack import GitProtocolV2Client
+from ..transport.guarded import HttpPolicy
 from .fetch import (
     NativePackStore,
     ObjectSet,
@@ -51,10 +54,15 @@ if TYPE_CHECKING:
     from ...ops import NativeGitResult
     from ...progress import ProgressCallback
 
-__all__ = ["BundlePrerequisiteError", "apply_bundle", "clone_with_bundle"]
+__all__ = ["BundleFormatError", "BundlePrerequisiteError", "apply_bundle", "clone_with_bundle"]
 
 _TYPE_NUMBER = {b"commit": 1, b"tree": 2, b"blob": 3, b"tag": 4}
 _REF_PART = re.compile(r"^[^\x00-\x20\x7f~^:?*\[\\]+$")
+
+
+class BundleFormatError(ProtocolError):
+    """The bundle's objects use another hash algorithm than the repository, so it cannot be applied. A
+    :class:`~aiogit.errors.ProtocolError`; ``clone_with_bundle(fallback_to_fetch=True)`` does not paper over it."""
 
 
 class BundlePrerequisiteError(ObjectNotFoundError):
@@ -229,7 +237,7 @@ def apply_bundle(
 
     repo_format = object_format or _repo_object_format(git_dir)
     if bundle.object_format != repo_format:
-        raise ProtocolError(
+        raise BundleFormatError(
             f"the bundle's objects are {bundle.object_format} but the repository uses {repo_format}; "
             "a bundle of the other hash algorithm cannot be applied; fetch from the server instead"
         )
@@ -318,6 +326,7 @@ async def _walk_bundles(
     token: str | None,
     repo_url: str,
     max_bundle_bytes: int | None = None,
+    policy: HttpPolicy | None = None,
     depth: int = 0,
     path: frozenset[str] = frozenset(),
 ) -> AsyncIterator[Bundle]:
@@ -349,6 +358,7 @@ async def _walk_bundles(
             repo_url=repo_url,
             self_contained_only=probe,
             max_bundle_bytes=max_bundle_bytes,
+            policy=policy,
         )
         budget.spend(got.received_bytes)
         if isinstance(got, DeclinedBundle):
@@ -367,6 +377,7 @@ async def _walk_bundles(
                 token=token,
                 repo_url=repo_url,
                 max_bundle_bytes=max_bundle_bytes,
+                policy=policy,
                 depth=depth + 1,
                 path=path | {info.uri},
             ):
@@ -427,6 +438,8 @@ async def clone_with_bundle(
     max_bytes: int | None = None,
     require_filter: bool = True,
     max_bundle_bytes: int | None = None,
+    policy: HttpPolicy | None = None,
+    fallback_to_fetch: bool = False,
 ) -> NativeGitResult:
     """Clone ``repo_url`` into ``dest``, downloading the bundles the server lists instead of a full pack.
 
@@ -436,6 +449,16 @@ async def clone_with_bundle(
     :class:`~aiogit.errors.SizeLimitError`. ``max_bundle_bytes`` bounds each bundle separately; a ``Content-Length``
     above the remaining budget or above it refuses the download before its body is read. What the bundles lack is fetched with their tips as ``have`` lines. A server that does not
     advertise ``bundle-uri`` or lists none gets a plain :func:`aiogit.ops.clone`.
+
+    ``policy`` is the :class:`~aiogit.core.transport.guarded.HttpPolicy` of the requests to the repository and, with
+    cross-host redirects always allowed, of the bundle downloads (see :func:`~aiogit.fetch_bundle`).
+
+    A bundle that cannot be downloaded or applied fails the clone with the error, as before. With
+    ``fallback_to_fetch=True``, as git treats a failed bundle as an optimisation failure, the bundles applied so far
+    are discarded and the clone is done by :func:`aiogit.ops.clone`, but only when ``dest`` did not exist before
+    this call (an existing directory is never emptied: the clone fails with the bundle's error). A size limit
+    (``max_bytes``, ``max_bundle_bytes``, the decoded-size cap) and a bundle of another hash algorithm than the
+    server's (:class:`BundleFormatError`) are never papered over: they fail the clone either way.
     """
     from ... import ops  # a module-level import would be circular
     from ...auth.credentials import CredentialManager
@@ -458,7 +481,7 @@ async def clone_with_bundle(
         )
 
     client = GitProtocolV2Client(
-        repo_url, timeout=timeout, token=token, require_filter=require_filter
+        repo_url, timeout=timeout, token=token, require_filter=require_filter, policy=policy
     )
     try:
         listed = await list_bundles(client)
@@ -478,28 +501,40 @@ async def clone_with_bundle(
             return ops._failure(AiogitError("no HEAD ref in the advertisement"), url=repo_url)
 
         server_format = await client.object_format()
+        created = not dest.exists()
         git_dir = await ops._init_repo_layout(dest, repo_url, object_format=server_format)
         budget = _Budget(max_bytes)
         filters: set[str] = set()
         tips: set[str] = set()
         applied = 0
-        async for bundle in _walk_bundles(
-            listed.bundles,
-            listed.settings,
-            budget,
-            timeout=timeout,
-            token=token,
-            repo_url=repo_url,
-            max_bundle_bytes=max_bundle_bytes,
-        ):
-            written = apply_bundle(
-                git_dir, bundle, remote_name="origin", object_format=server_format
-            )
-            if bundle.filter:
-                filters.add(bundle.filter)
-            tips.update(written.values())
-            tips.update(bundle.refs.values())
-            applied += 1
+        try:
+            async for bundle in _walk_bundles(
+                listed.bundles,
+                listed.settings,
+                budget,
+                timeout=timeout,
+                token=token,
+                repo_url=repo_url,
+                max_bundle_bytes=max_bundle_bytes,
+                policy=policy,
+            ):
+                written = apply_bundle(
+                    git_dir, bundle, remote_name="origin", object_format=server_format
+                )
+                if bundle.filter:
+                    filters.add(bundle.filter)
+                tips.update(written.values())
+                tips.update(bundle.refs.values())
+                applied += 1
+        except AiogitError as exc:
+            if not (
+                fallback_to_fetch
+                and created
+                and not isinstance(exc, SizeLimitError | BundleFormatError)
+            ):
+                raise
+            shutil.rmtree(dest, ignore_errors=True)  # only what this call created
+            return await plain()
         if not applied:
             return await plain()
         remaining = budget.remaining
@@ -516,6 +551,7 @@ async def clone_with_bundle(
                 token=token,
                 max_bytes=remaining,
                 require_filter=require_filter,
+                policy=policy,
             )
             try:
                 result = await fetcher.fetch(want_oids=wanted, have_oids=sorted(tips))
