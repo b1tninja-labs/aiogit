@@ -291,3 +291,54 @@ async def test_prune_with_no_remote_tracking_branches_is_not_refused_for_an_empt
         assert result.pruned == []
     finally:
         await server.close()
+
+
+async def _tags_only_clone(git_server, dest: pathlib.Path) -> None:  # noqa: ANN001
+    """A clone with fetched tags on record and no remote-tracking branch, so only the tag record is at risk."""
+    await _cloned(git_server, dest, tags=True)
+    for ref in list(_remote_refs(dest)):
+        (dest / ".git" / ref).unlink()
+    assert list_refs(dest / ".git", ("refs/tags/",))
+
+
+async def test_prune_with_tags_refuses_an_advertisement_with_no_branches_and_no_tags(
+    git_server,  # noqa: ANN001
+    tmp_path,  # noqa: ANN001
+) -> None:
+    from aiogit.errors import AiogitError
+
+    dest = tmp_path / "c"
+    await _tags_only_clone(git_server, dest)
+    tags = list_refs(dest / ".git", ("refs/tags/",))
+    server = await _empty_server()
+    try:
+        url = f"http://{server.host}:{server.port}/r.git"
+        with pytest.raises(AiogitError, match="no branches and no tags.*prune_empty=True"):
+            await fetch_or_raise(url, dest, timeout=60, branches="nomatch*", tags=True, prune=True)
+        assert list_refs(dest / ".git", ("refs/tags/",)) == tags
+        # without tags the tags are not pruned, so there is nothing to protect
+        plain = await fetch_or_raise(url, dest, timeout=60, branches="nomatch*", prune=True)
+        assert plain.pruned == []
+        # prune_empty is the same remedy
+        result = await fetch_or_raise(
+            url, dest, timeout=60, branches="nomatch*", tags=True, prune=True, prune_empty=True
+        )
+        assert sorted(result.pruned) == sorted(tags)
+        assert list_refs(dest / ".git", ("refs/tags/",)) == {}
+    finally:
+        await server.close()
+
+
+async def test_prune_with_tags_still_drops_every_tag_of_a_server_that_has_branches(
+    git_server,  # noqa: ANN001
+    tmp_path,  # noqa: ANN001
+) -> None:
+    repo = git_server.repos[NAME]
+    dest = tmp_path / "c"
+    await _cloned(git_server, dest, tags=True)
+    for ref in [r for r in repo.refs if r.startswith("refs/tags/")]:
+        del repo.refs[ref]
+    result = await fetch_or_raise(
+        git_server.url(NAME), dest, timeout=60, branches="*", tags=True, prune=True
+    )
+    assert sorted(result.pruned) == ["refs/tags/v0.1", "refs/tags/v1.0"]

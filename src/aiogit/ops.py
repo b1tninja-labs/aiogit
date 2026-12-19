@@ -531,12 +531,19 @@ def _record_tags(
 
 
 def _refuse_empty_prune(
-    git_dir: pathlib.Path, remote_name: str, advertised: dict[str, str], url: str
+    git_dir: pathlib.Path,
+    remote_name: str,
+    advertised: dict[str, str],
+    url: str,
+    tags: bool = False,
 ) -> None:
     """Refuse to prune against an advertisement with no branches while remote-tracking branches exist.
 
     A server that answers with nothing (a failing proxy, a repository mid-migration, a truncated reply) would
-    otherwise have every ``refs/remotes/<remote_name>/*`` branch deleted as "no longer advertised".
+    otherwise have every ``refs/remotes/<remote_name>/*`` branch deleted as "no longer advertised". With ``tags``
+    the same holds for the tags a fetch recorded from this remote (see :func:`_read_tag_record`): an advertisement
+    with neither branches nor tags would delete them all. A server that still has branches but no tags is not
+    refused: dropping every tag is something a remote can do.
     """
     if any(name.startswith("refs/heads/") for name in advertised):
         return
@@ -549,6 +556,15 @@ def _refuse_empty_prune(
             "prune_empty=True, or fetch without prune",
             url=url,
         )
+    if tags and not any(name.startswith("refs/tags/") for name in advertised):
+        recorded = _read_tag_record(git_dir, remote_name)
+        if recorded:
+            raise ServerError(
+                f"the server advertised no branches and no tags, so prune would delete all {len(recorded)} "
+                f"tags fetched from {remote_name!r}; nothing was changed. If the remote really is empty, "
+                "pass prune_empty=True, or fetch without prune",
+                url=url,
+            )
 
 
 def _prune_remote_refs(
@@ -1060,7 +1076,8 @@ async def fetch_or_raise(
             dropped. Local branches, other remotes and tags a person made or moved are never touched, and nothing is
             pruned when the fetch fails. The refs removed are listed in ``NativeGitResult.pruned``.
         prune_empty: With ``prune``, a server that advertises no branches while remote-tracking branches exist is
-            refused (:class:`ServerError`, nothing changed) instead of having them all deleted; ``True`` allows it.
+            refused (:class:`ServerError`, nothing changed) instead of having them all deleted; so, with ``tags``,
+            is one that advertises neither branches nor tags while fetched tags are on record. ``True`` allows it.
         max_pack_bytes: The most one fetch request buffers as pack data; off by default (a pack may be tens of
             gigabytes). :class:`SizeLimitError` past it. ``max_bytes`` is the total over the whole fetch.
         max_inflated_bytes: Per pack, the most it may inflate to and, separately, its deltas reconstruct (checked
@@ -1090,7 +1107,7 @@ async def fetch_or_raise(
     )
     tracker.discovered(len(refs))
     if prune and not prune_empty:
-        _refuse_empty_prune(git_dir, remote_name, refs, repo_url)
+        _refuse_empty_prune(git_dir, remote_name, refs, repo_url, tags)
 
     head_oid = refs.get("HEAD", "")
     if not head_oid and patterns is None:

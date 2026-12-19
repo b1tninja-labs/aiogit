@@ -41,6 +41,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `prune_empty` now guards tags too: with `prune` and `tags`, a server that advertises neither branches nor tags is
+  refused with `ServerError` (the same `prune_empty=True` remedy, nothing deleted) while tags fetched from that remote
+  are on record. Before, only remote-tracking branches were protected, so a tags-only mirror lost every recorded tag to
+  an empty answer. A server that has branches but no tags still prunes its tags.
 - A valid delta could be refused as a lie: `_apply_delta` rejected any target over 65,536 bytes per delta byte, but a
   two-byte copy instruction (`0xC0 0xFF`) copies 16,711,680 bytes, so a dozen bytes of copies may rebuild tens of
   megabytes. The bound is now what the instruction bytes can make from the base at hand (pairs of two-byte copies,
