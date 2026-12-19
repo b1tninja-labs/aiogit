@@ -525,6 +525,8 @@ async def fetch_pack(
     want_refs: list[str] | None = None,
     *,
     token: str | None = None,
+    max_bytes: int | None = None,
+    require_filter: bool = True,
 ) -> FetchResult:
     """Fetch a pack over protocol v2.
 
@@ -544,7 +546,9 @@ async def fetch_pack(
         EmptyPackError: If the response contains no pack data.
         AiogitError: If the transport or server failed.
     """
-    client = GitProtocolV2Client(repo_url, timeout=timeout, token=token)
+    client = GitProtocolV2Client(
+        repo_url, timeout=timeout, token=token, max_bytes=max_bytes, require_filter=require_filter
+    )
     result = await client.fetch(
         want_oids=want_oids,
         deepen=depth,
@@ -662,6 +666,8 @@ async def fetch_missing_blobs(
     progress: ProgressTracker | None = None,
     *,
     token: str | None = None,
+    max_bytes: int | None = None,
+    require_filter: bool = True,
 ) -> list[bytes]:
     """Fetch objects that a shallow pack references but does not contain.
 
@@ -681,6 +687,8 @@ async def fetch_missing_blobs(
         progress: Optional :class:`ProgressTracker`; bytes received are reported
             against the ``fill`` phase.
         token: Optional GitHub personal access token for private repositories.
+        max_bytes: Abort with :class:`SizeLimitError` once more than this many pack bytes have arrived.
+        require_filter: Raise :class:`FilterNotSupportedError` instead of dropping an unadvertised filter.
 
     Returns:
         Any packs the server sent in response, possibly empty. The caller
@@ -688,7 +696,14 @@ async def fetch_missing_blobs(
     """
     from ..protocol.upload_pack import GitProtocolV2Client
 
-    client = GitProtocolV2Client(repo_url, timeout=timeout, progress=progress, token=token)
+    client = GitProtocolV2Client(
+        repo_url,
+        timeout=timeout,
+        progress=progress,
+        token=token,
+        max_bytes=max_bytes,
+        require_filter=require_filter,
+    )
     missing = [oid for oid in needed if bytes.fromhex(oid) not in have.objects]
     if not missing:
         return []
@@ -736,6 +751,8 @@ async def fetch_pack_set(
     progress: ProgressTracker | None = None,
     *,
     token: str | None = None,
+    max_bytes: int | None = None,
+    require_filter: bool = True,
 ) -> tuple[list[bytes], FetchResult]:
     """Fetch a pack plus any follow-up packs needed to resolve thin deltas.
 
@@ -758,7 +775,14 @@ async def fetch_pack_set(
         progress: Optional progress tracker.
         token: Optional GitHub personal access token for private repositories.
     """
-    client = GitProtocolV2Client(repo_url, timeout=timeout, progress=progress, token=token)
+    client = GitProtocolV2Client(
+        repo_url,
+        timeout=timeout,
+        progress=progress,
+        token=token,
+        max_bytes=max_bytes,
+        require_filter=require_filter,
+    )
 
     result = await client.fetch(
         want_oids=want_oids,

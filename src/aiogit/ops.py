@@ -241,6 +241,8 @@ async def _fill_missing_and_checkout(
     filter_spec: str | None = None,
     rounds: int = 6,
     progress: ProgressTracker | None = None,
+    max_bytes: int | None = None,
+    require_filter: bool = True,
 ) -> int:
     """Check out a commit, fetching any objects the server never sent.
 
@@ -255,8 +257,12 @@ async def _fill_missing_and_checkout(
     git report those objects as corrupt, because one index resolves a delta
     another does not.
 
+    ``max_bytes`` is what the fill rounds may still receive, in all (see :func:`clone`); each round's fetch is
+    given what the earlier rounds left.
+
     Returns the number of objects available after the final round.
     """
+    spent = 0
     store = NativePackStore(git_dir / "objects" / "pack")
     store.save(packs[0], extra_packs=packs[1:])
 
@@ -286,7 +292,10 @@ async def _fill_missing_and_checkout(
             timeout=timeout,
             filter_spec=filter_spec,
             progress=progress,
+            max_bytes=None if max_bytes is None else max(max_bytes - spent, 0),
+            require_filter=require_filter,
         )
+        spent += sum(len(pack) for pack in extra)
         if not extra:
             break
 
@@ -337,6 +346,8 @@ async def clone(
     *,
     token: str | None = None,
     auto_resolve_token: bool = True,
+    max_bytes: int | None = None,
+    require_filter: bool = True,
 ) -> NativeGitResult:
     """Clone a repository: fetch a pack, write the working tree.
 
@@ -392,6 +403,8 @@ async def clone(
             depth=depth,
             filter_spec=filter_spec,
             progress=tracker,
+            max_bytes=max_bytes,
+            require_filter=require_filter,
         )
 
         if result.shallow_oids:
@@ -417,6 +430,8 @@ async def clone(
                 timeout,
                 filter_spec,
                 progress=tracker,
+                max_bytes=None if max_bytes is None else max(max_bytes - sum(map(len, packs)), 0),
+                require_filter=require_filter,
             )
         else:
             store = NativePackStore(git_dir / "objects" / "pack")
@@ -451,6 +466,8 @@ async def clone_or_raise(
     *,
     token: str | None = None,
     auto_resolve_token: bool = True,
+    max_bytes: int | None = None,
+    require_filter: bool = True,
 ) -> NativeGitResult:
     """Like :func:`clone`, but raises :class:`AiogitError` instead.
 
@@ -468,6 +485,10 @@ async def clone_or_raise(
         token: Optional GitHub personal access token for private repositories.
         auto_resolve_token: If True (default), automatically resolve a token
             from available sources when token is None.
+        max_bytes: Abort with :class:`SizeLimitError` once more than this many pack bytes have arrived in
+            all, counting every request of the clone.
+        require_filter: If True (default), a ``filter_spec`` the server does not advertise raises
+            :class:`FilterNotSupportedError` before any pack is requested; False fetches in full instead.
 
     Raises:
         AiogitError: On any failure.
@@ -492,6 +513,8 @@ async def clone_or_raise(
         depth=depth,
         filter_spec=filter_spec,
         progress=tracker,
+        max_bytes=max_bytes,
+        require_filter=require_filter,
     )
 
     if result.shallow_oids:
@@ -512,6 +535,8 @@ async def clone_or_raise(
             timeout,
             filter_spec,
             progress=tracker,
+            max_bytes=None if max_bytes is None else max(max_bytes - sum(map(len, packs)), 0),
+            require_filter=require_filter,
         )
     else:
         store = NativePackStore(git_dir / "objects" / "pack")
@@ -674,13 +699,24 @@ async def blobless_clone(
     repo_url: str,
     dest: pathlib.Path,
     timeout: int = 300,
+    *,
+    max_bytes: int | None = None,
+    require_filter: bool = True,
 ) -> NativeGitResult:
     """Clone commits and trees without file contents (``blob:none``).
 
     Useful for triage: history and structure are present, file bodies are
     not. The server must advertise the ``filter`` capability.
     """
-    return await clone(repo_url, dest, timeout=timeout, filter_spec="blob:none", checkout=False)
+    return await clone(
+        repo_url,
+        dest,
+        timeout=timeout,
+        filter_spec="blob:none",
+        checkout=False,
+        max_bytes=max_bytes,
+        require_filter=require_filter,
+    )
 
 
 async def checkout(

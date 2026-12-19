@@ -192,6 +192,30 @@ class ThinPackError(FetchError):
     kind = "thin-pack"
 
 
+class FilterNotSupportedError(AiogitError):
+    """A partial-clone filter was requested but the server does not advertise ``filter``.
+
+    Raised before any pack is requested. Without this the filter is dropped and the server sends the whole
+    pack, which is how a ``blob:none`` fetch of a large repository once transferred every blob. Pass
+    ``require_filter=False`` to accept the unfiltered pack on purpose.
+
+    Not a :class:`FetchError`, so callers that skip a failed chunk do not skip this one.
+    """
+
+    kind = "filter-unsupported"
+
+
+class SizeLimitError(AiogitError):
+    """More pack bytes arrived than the caller's ``max_bytes`` allows; the transfer was aborted.
+
+    Raised as soon as the running total of side-band pack data passes the limit, so a transfer stops near the
+    limit instead of finishing and being measured afterwards. Not a :class:`FetchError`, so a loop that skips
+    a failed chunk does not carry on past a spent budget.
+    """
+
+    kind = "size-limit"
+
+
 class ServerSideError(FetchError):
     """The server reported an error mid-fetch.
 

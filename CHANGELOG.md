@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `max_bytes` on `fetch`, `fetch_pack`, `fetch_pack_set`, `fetch_missing_blobs`, `clone`, `clone_or_raise` and
+  `blobless_clone`: pack bytes (side-band channel 1) are counted as they arrive and the transfer aborts with
+  `SizeLimitError` the moment the total passes it.
+- `FilterNotSupportedError`: a filtered fetch against a server that does not advertise `filter` now raises before any
+  pack is requested. `require_filter=False` restores the old behaviour of dropping the filter and fetching in full.
+
 ## [0.2.0] - 2026-12-15
 
 First PyPI release. Published via GitHub Actions trusted publishing.

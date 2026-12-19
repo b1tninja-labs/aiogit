@@ -45,9 +45,11 @@ import aiohttp
 from ...errors import (
     EmptyPackError,
     FetchError,
+    FilterNotSupportedError,
     RepositoryNotFound,
     ServerError,
     ServerSideError,
+    SizeLimitError,
     translate,
 )
 from ...progress import PHASE_FETCH, ProgressTracker
@@ -116,7 +118,16 @@ class GitProtocolV2Client:
         progress: ProgressTracker | None = None,
         *,
         token: str | None = None,
+        max_bytes: int | None = None,
+        require_filter: bool = True,
     ):
+        """``max_bytes`` caps the pack data this client receives over all its fetches (side-band channel 1;
+        exceeding it raises :class:`SizeLimitError` mid-stream). ``require_filter`` makes a filtered fetch
+        against a server that does not advertise ``filter`` raise :class:`FilterNotSupportedError` before
+        anything is requested; ``False`` keeps the old behaviour of dropping the filter and fetching in full."""
+        self.max_bytes = max_bytes
+        self.require_filter = require_filter
+        self.received = 0
         self.repo_url = repo_url.rstrip("/")
         self.timeout = timeout
         self._parsed = urlparse(self.repo_url)
@@ -277,9 +288,26 @@ class GitProtocolV2Client:
         deepen_since: int | None = None,
         filter_spec: str | None = None,
         want_refs: list[str] | None = None,
+        max_bytes: int | None = None,
     ) -> FetchResult:
-        """Run a v2 fetch and return the pack plus shallow info."""
+        """Run a v2 fetch and return the pack plus shallow info.
+
+        Raises :class:`FilterNotSupportedError` before the request when ``filter_spec`` is set, the server's
+        ``fetch`` features lack ``filter`` and ``require_filter`` is on. ``max_bytes``, if given, replaces the
+        client's limit; pack bytes already received by this client count against it.
+        """
+        if max_bytes is not None:
+            self.max_bytes = max_bytes
         server_caps = await self.discover_capabilities()
+        if (
+            filter_spec
+            and self.require_filter
+            and "filter" not in server_caps.get("fetch", "").split()
+        ):
+            raise FilterNotSupportedError(
+                f"the server does not advertise the 'filter' fetch feature, so {filter_spec!r} cannot be applied",
+                url=self.repo_url,
+            )
 
         body = self._encode_request(
             want_oids=want_oids,
@@ -429,6 +457,12 @@ class GitProtocolV2Client:
             data = payload[1:]
 
             if channel == 1:
+                self.received += len(data)
+                if self.max_bytes is not None and self.received > self.max_bytes:
+                    raise SizeLimitError(
+                        f"the server sent more than the {self.max_bytes} bytes allowed; the transfer was aborted",
+                        url=self.repo_url,
+                    )
                 pack.extend(data)
                 if self.progress is not None:
                     # Chunks arrive at about 8 KiB, which is the resolution the
