@@ -17,6 +17,7 @@ from pathlib import Path
 from ...errors import CommitNotFoundError, ConfigurationError, CorruptDataError, FetchError
 from .atomic import locked_write_bytes, ref_lock
 from .checkout import ObjectExtractor
+from .boundedread import MAX_REF_FILE_BYTES, read_bounded_text
 from .graph import CommitGraph, read_shallow
 from .refs import list_refs
 
@@ -117,9 +118,12 @@ def update_shallow(git_dir: Path, new: list[str], unshallow: list[str]) -> None:
 
 
 def current_branch(git_dir: Path) -> str | None:
-    """The branch ``HEAD`` names (``refs/heads/`` stripped), or ``None`` when ``HEAD`` is detached or unreadable."""
+    """The branch ``HEAD`` names (``refs/heads/`` stripped), or ``None`` when ``HEAD`` is detached or unreadable.
+
+    A ``HEAD`` over 4 KiB is :class:`CorruptDataError`, and is not read.
+    """
     try:
-        text = (Path(git_dir) / "HEAD").read_text(encoding="utf-8", errors="replace").strip()
+        text = read_bounded_text(Path(git_dir) / "HEAD", MAX_REF_FILE_BYTES).strip()
     except OSError:
         return None
     prefix = "ref: refs/heads/"

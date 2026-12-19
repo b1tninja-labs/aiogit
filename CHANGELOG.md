@@ -43,6 +43,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   update with `LockHeldError` (an `AiogitError`, `kind = "lock-held"`) naming the file, and is never deleted.
   Two fetches into one repository now end with one success and the other either succeeding or failing that way.
 
+- The opt-in limits reach the high-level API; each is keyword-only and off unless given. `max_pack_bytes`,
+  `max_inflated_bytes` and `policy: HttpPolicy | None` on `clone`, `clone_or_raise`, `fetch`, `fetch_or_raise`,
+  `blobless_clone` and `parallel_clone`; `max_pack_bytes` and `policy` on `fetch_pack_set`, `fetch_pack` and
+  `fetch_missing_blobs`; `policy` on `ls_remote` and `ls_remote_or_raise`. The policy goes to the discovery
+  request, the pack requests and the blob-fill rounds, and `max_inflated_bytes` to every pack the operation stores
+  (and, for a fetch, to the thin pack before it is completed). Pack data is still not capped by default. The CLI
+  `clone` and `fetch` take `--max-inflated-bytes`, `--max-redirects`, `--allow-cross-host-redirects` and
+  `--read-timeout` (`--max-bytes` was already there); a policy flag not given keeps the library default.
+
+- Reads that were still unbounded now are, through `aiogit.core.repository.boundedread` (new
+  `read_bounded_bytes`, `MAX_TAG_RECORD_BYTES`): `HEAD` in a fetch (`current_branch`) and in `aiogit info` (4 KiB),
+  the record of fetched tags (256 MiB), and `packed-refs` and `.git/shallow` in `aiogit info` (64 MiB); a local file
+  over its limit is `CorruptDataError` and `aiogit info` exits with the local code instead of reading it.
+  `GitHTTPClient.ls_refs` takes `max_refs`, `max_response_bytes` and `max_line_bytes` (1,000,000, 256 MiB, 16 KiB, the
+  limits of the v2 `ls_refs`; `None` lifts one) and raises `SizeLimitError` while reading. `PackIndex(max_bytes=)`
+  refuses an `.idx` over `MAX_IDX_BYTES` (2 GiB, about 70 million objects) without reading it, and
+  `PackFile(max_pack_bytes=, max_idx_bytes=)` takes the same for the pack; a pack file is still not capped by default.
+
 ### Fixed
 
 - `parse_bundle_header` (and `parse_bundle`, `fetch_bundle`, `fetch_bundle_or_list`) read a bundle's text header
@@ -64,6 +82,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deleted ref at its old value; `packed-refs` is rewritten first, as git does.
 - `clone_with_bundle` removed every existing pack before fetching the replacement, so a network failure left refs
   naming objects no pack held; the replacement is fetched and written first and the old packs removed after.
+- `prune_empty` now guards tags too: with `prune` and `tags`, a server that advertises neither branches nor tags is
+  refused with `ServerError` (the same `prune_empty=True` remedy, nothing deleted) while tags fetched from that remote
+  are on record. Before, only remote-tracking branches were protected, so a tags-only mirror lost every recorded tag to
+  an empty answer. A server that has branches but no tags still prunes its tags.
+- A valid delta could be refused as a lie: `_apply_delta` rejected any target over 65,536 bytes per delta byte, but a
+  two-byte copy instruction (`0xC0 0xFF`) copies 16,711,680 bytes, so a dozen bytes of copies may rebuild tens of
+  megabytes. The bound is now what the instruction bytes can make from the base at hand (pairs of two-byte copies,
+  one-byte copies or inserts of 127 bytes, none past the base's length), and a larger declared target is still
+  `CorruptDataError` before anything is allocated.
 - `WorkingDirectoryChecker.get_current_commit` read HEAD and the ref with the locale's encoding and followed any
   `ref:` target, so `ref: ../../x` or an absolute path read a file outside the git directory, and a non-UTF-8
   file raised `UnicodeDecodeError`. A target must now be a plain `refs/` path that stays inside the git directory,

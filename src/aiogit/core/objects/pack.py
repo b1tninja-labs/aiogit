@@ -11,7 +11,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ...errors import CorruptDataError
+from ..repository.boundedread import read_bounded_bytes
 from .format import hash_object, raw_len, read_object_format
+
+# The most a pack index (``.idx``) file may hold before it is refused unread: 2 GiB is about 70 million objects of a
+# SHA-1 repository, several times the largest repositories in use. Pack files themselves are not capped by default,
+# because a pack of tens of gigabytes is legitimate; pass ``max_pack_bytes`` to :class:`PackFile` to bound one.
+MAX_IDX_BYTES = 2 * 1024**3
 
 
 @dataclass
@@ -30,13 +36,22 @@ class PackIndex:
 
     ``algo`` is the repository's object format (names are 20 bytes for ``sha1``, 32 for ``sha256``); by default
     it is read from the config of the repository the index sits in (``<git dir>/objects/pack/``), else ``sha1``.
+
+    A file over ``max_bytes`` (:data:`MAX_IDX_BYTES`, 2 GiB; ``None`` lifts it) is :class:`CorruptDataError` and is
+    not read.
     """
 
-    def __init__(self, idx_path: Path, algo: str | None = None):
+    def __init__(
+        self, idx_path: Path, algo: str | None = None, *, max_bytes: int | None = MAX_IDX_BYTES
+    ):
         self.idx_path = idx_path
         self.algo = algo or read_object_format(idx_path.parent.parent.parent)
         self._width = raw_len(self.algo)
-        self._data = idx_path.read_bytes()
+        self._data = (
+            idx_path.read_bytes()
+            if max_bytes is None
+            else read_bounded_bytes(idx_path, max_bytes, what=idx_path.name)
+        )
         self._parse()
 
     def _parse(self):
@@ -111,7 +126,11 @@ class PackIndex:
 
 
 class PackFile:
-    """Parse a git pack file (.pack)."""
+    """Parse a git pack file (.pack).
+
+    The pack is read whole and is not capped unless ``max_pack_bytes`` is given (:class:`CorruptDataError` for a
+    larger file, which is then not read); the index beside it is capped by ``max_idx_bytes`` as in :class:`PackIndex`.
+    """
 
     # Object types
     OBJ_COMMIT = 1
@@ -121,17 +140,33 @@ class PackFile:
     OBJ_OFS_DELTA = 6
     OBJ_REF_DELTA = 7
 
-    def __init__(self, pack_path: Path, idx_path: Path | None = None, algo: str | None = None):
+    def __init__(
+        self,
+        pack_path: Path,
+        idx_path: Path | None = None,
+        algo: str | None = None,
+        *,
+        max_pack_bytes: int | None = None,
+        max_idx_bytes: int | None = MAX_IDX_BYTES,
+    ):
         self.pack_path = pack_path
         self.algo = algo or read_object_format(pack_path.parent.parent.parent)
         self.idx_path = idx_path or pack_path.with_suffix(".idx")
-        self._data = pack_path.read_bytes()
+        self._data = (
+            pack_path.read_bytes()
+            if max_pack_bytes is None
+            else read_bounded_bytes(pack_path, max_pack_bytes, what=pack_path.name)
+        )
 
         # Parse header
         self._parse_header()
 
         # Parse index if available
-        self.index = PackIndex(self.idx_path, self.algo) if self.idx_path.exists() else None
+        self.index = (
+            PackIndex(self.idx_path, self.algo, max_bytes=max_idx_bytes)
+            if self.idx_path.exists()
+            else None
+        )
 
     def _parse_header(self):
         """Parse pack file header."""

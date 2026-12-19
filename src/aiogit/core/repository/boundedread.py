@@ -15,6 +15,8 @@ __all__ = [
     "MAX_PACKED_REFS_BYTES",
     "MAX_REF_FILE_BYTES",
     "MAX_SHALLOW_BYTES",
+    "MAX_TAG_RECORD_BYTES",
+    "read_bounded_bytes",
     "read_bounded_text",
 ]
 
@@ -22,6 +24,30 @@ __all__ = [
 MAX_REF_FILE_BYTES = 4096
 MAX_PACKED_REFS_BYTES = 64 * 1024**2
 MAX_SHALLOW_BYTES = 64 * 1024**2
+# The record of the tags a fetch stored from a remote (``.git/aiogit/remote-tags/<remote>``): a line per tag, written
+# from an advertisement that may hold 1,000,000 refs of 256 MiB at most.
+MAX_TAG_RECORD_BYTES = 256 * 1024**2
+
+
+def read_bounded_bytes(path: Path, limit: int, *, what: str | None = None) -> bytes:
+    """The bytes of ``path``; :class:`CorruptDataError` if it holds over ``limit`` bytes.
+
+    The size is checked first, so a file far over the limit is refused without being read; at most
+    ``limit + 1`` bytes are read in any case, so a file that grows meanwhile cannot get past it. ``OSError``
+    propagates as it does from ``Path.read_bytes``. ``what`` names the file in the message (default: its name).
+    """
+    name = what or path.name
+    too_big = CorruptDataError(
+        f"{name} is larger than the {limit} bytes it may hold, so it was not read. "
+        f"hint: {path} is not a usable git file; check or remove it"
+    )
+    if path.stat().st_size > limit:
+        raise too_big
+    with path.open("rb") as handle:
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise too_big
+    return data
 
 
 def read_bounded_text(path: Path, limit: int, *, encoding: str = "utf-8") -> str:
