@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `max_inflated_bytes` (keyword-only, default `DEFAULT_MAX_INFLATED_BYTES` = 2 GiB, `None` lifts it) on
+  `ObjectSet.from_packs`, `build_pack_index`, `NativePackStore(...)`, `missing_delta_bases`,
+  `store_loose_objects` and `fetch_pack_set`: per pack, the bytes the entries inflate to and, separately, the
+  bytes its deltas reconstruct are capped, and a pack over either raises `SizeLimitError` before the memory is
+  spent. A few hundred bytes of doubling deltas no longer expand to gigabytes.
+
 ### Fixed
 
 - `NativePackStore.save` and `build_pack_index` verify the pack's trailing hash (SHA-1 or SHA-256 by the

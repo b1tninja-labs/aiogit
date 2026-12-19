@@ -23,6 +23,7 @@ from ...errors import (
     CorruptDataError,
     EmptyPackError,
     FetchError,
+    SizeLimitError,
     ThinPackError,
 )
 from ...progress import PHASE_FETCH, PHASE_FILL, ProgressTracker
@@ -42,6 +43,7 @@ OBJ_OFS_DELTA = 6
 OBJ_REF_DELTA = 7
 
 __all__ = [
+    "DEFAULT_MAX_INFLATED_BYTES",
     "FetchError",
     "NativePackStore",
     "ObjectSet",
@@ -53,6 +55,12 @@ __all__ = [
     "store_loose_objects",
     "verify_pack_trailer",
 ]
+
+
+# What one pack may inflate to, and what the deltas of one pack may produce, before it is refused. A server can
+# send a few kilobytes that inflate to gigabytes, or a chain of deltas that each copy the whole of the one before;
+# git itself accepts such a pack and the memory is then the caller's. Pass ``max_inflated_bytes=None`` to lift it.
+DEFAULT_MAX_INFLATED_BYTES = 2 * 1024**3
 
 
 def _digest(algo: str, data: bytes) -> bytes:
@@ -88,14 +96,32 @@ class ObjectSet:
     objects: dict[bytes, tuple[int, bytes]]
     # the object format the packs are in: it sets the size of a raw oid and the hash that names an object
     algo: str = DEFAULT_FORMAT
+    # the per-pack ceiling on inflated bytes and on delta output; ``None`` lifts it
+    max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES
 
     @classmethod
-    def from_packs(cls, packs: list[bytes], algo: str = DEFAULT_FORMAT) -> ObjectSet:
-        set_ = cls(resolved={}, objects={}, algo=algo)
+    def from_packs(
+        cls,
+        packs: list[bytes],
+        algo: str = DEFAULT_FORMAT,
+        *,
+        max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES,
+    ) -> ObjectSet:
+        """The objects the packs hold, deltas resolved.
+
+        ``max_inflated_bytes`` caps, for each pack on its own, the bytes its entries inflate to and, separately,
+        the bytes its deltas reconstruct (a chain of deltas that each copy the whole of the last grows
+        geometrically from a few kilobytes). Going over raises :class:`SizeLimitError`; no partial set is
+        returned. ``None`` lifts the cap.
+        """
+        set_ = cls(resolved={}, objects={}, algo=algo, max_inflated_bytes=max_inflated_bytes)
 
         # Walk each pack once and keep the entries, so repeated passes do not
         # re-decompress the whole pack each time.
-        all_entries: list[list[_PackEntry]] = [_walk_pack_entries(pack, algo) for pack in packs]
+        all_entries: list[list[_PackEntry]] = [
+            _walk_pack_entries(pack, algo, max_inflated_bytes=max_inflated_bytes) for pack in packs
+        ]
+        delta_output = [0] * len(packs)
 
         # Seed with complete objects: entries that are not deltas.
         for pi, entries in enumerate(all_entries):
@@ -139,7 +165,10 @@ class ObjectSet:
             if base is None:
                 continue
             base_type, base_body = base
-            oid = set_.add(pi, entry.offset, base_type, _apply_delta(base_body, entry.data))
+            room = None if max_inflated_bytes is None else max_inflated_bytes - delta_output[pi]
+            body = _apply_delta(base_body, entry.data, max_output=room)
+            delta_output[pi] += len(body)
+            oid = set_.add(pi, entry.offset, base_type, body)
             ready.extend(waiting.pop((pi, entry.offset), ()))
             ready.extend(waiting.pop(oid, ()))
 
@@ -171,7 +200,9 @@ class ObjectSet:
         """Entries whose base could not be reconstructed."""
         return [
             entry
-            for entry in _walk_pack_entries(pack, self.algo)
+            for entry in _walk_pack_entries(
+                pack, self.algo, max_inflated_bytes=self.max_inflated_bytes
+            )
             if (pi, entry.offset) not in self.resolved
         ]
 
@@ -182,6 +213,7 @@ def build_pack_index(
     pack_index: int = 0,
     *,
     algo: str | None = None,
+    max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES,
 ) -> bytes:
     """Build a pack index (``.idx`` v2) for ``pack_data``.
 
@@ -194,17 +226,19 @@ def build_pack_index(
     unresolvable. Without the set, only this pack's own entries are used.
 
     ``algo`` is the object format of the pack (``sha1`` or ``sha256``); by default the set's, else ``sha1``.
+    ``max_inflated_bytes`` is the per-pack inflation cap (see :meth:`ObjectSet.from_packs`); a given
+    ``object_set`` keeps its own for the delta output.
     """
     algo = algo or (object_set.algo if object_set is not None else DEFAULT_FORMAT)
     if pack_data[:4] == b"PACK":
         verify_pack_trailer(pack_data, algo)
-    entries = _walk_pack_entries(pack_data, algo)
+    entries = _walk_pack_entries(pack_data, algo, max_inflated_bytes=max_inflated_bytes)
 
     if not entries:
         raise CorruptDataError("pack contains no entries")
 
     if object_set is None:
-        object_set = ObjectSet.from_packs([pack_data], algo)
+        object_set = ObjectSet.from_packs([pack_data], algo, max_inflated_bytes=max_inflated_bytes)
 
     blocked = object_set.blocked(pack_index, pack_data)
     if blocked:
@@ -262,7 +296,12 @@ def _hash_object(kind: bytes, body: bytes, algo: str = DEFAULT_FORMAT) -> bytes:
     return hash_object(algo, kind, body)
 
 
-def _walk_pack_entries(pack_data: bytes, algo: str = DEFAULT_FORMAT) -> list[_PackEntry]:
+def _walk_pack_entries(
+    pack_data: bytes,
+    algo: str = DEFAULT_FORMAT,
+    *,
+    max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES,
+) -> list[_PackEntry]:
     """Walk pack entries.
 
     Returns a list of :class:`_PackEntry` where ``end`` is the exclusive end
@@ -270,6 +309,9 @@ def _walk_pack_entries(pack_data: bytes, algo: str = DEFAULT_FORMAT) -> list[_Pa
     ``pack[offset:end]``, so recording the bound while we walk is what makes a
     correct index possible -- guessing it from the next entry is not
     equivalent, because deltas and large varints shift the boundary.
+
+    The sizes the entries declare are added up as the walk goes, and the walk stops with
+    :class:`SizeLimitError` before inflating the entry that would take the total past ``max_inflated_bytes``.
     """
     if pack_data[:4] != b"PACK":
         raise CorruptDataError("not a pack file")
@@ -287,6 +329,7 @@ def _walk_pack_entries(pack_data: bytes, algo: str = DEFAULT_FORMAT) -> list[_Pa
 
     entries: list[_PackEntry] = []
     pos = 12
+    inflated = 0
 
     for _ in range(num_objects):
         start = pos
@@ -321,6 +364,18 @@ def _walk_pack_entries(pack_data: bytes, algo: str = DEFAULT_FORMAT) -> list[_Pa
                 f"truncated pack: the entry at offset {start} is cut short"
             ) from None
 
+        # A size no stream of the bytes that remain could inflate to is a lie, whatever the cap is.
+        if size > (len(pack_data) - pos) * _MAX_INFLATE_RATIO:
+            raise CorruptDataError(
+                f"a pack entry declares {size} bytes but only {len(pack_data) - pos} compressed bytes remain"
+            )
+        inflated += size
+        if max_inflated_bytes is not None and inflated > max_inflated_bytes:
+            raise SizeLimitError(
+                f"the pack inflates to more than the {max_inflated_bytes} bytes allowed "
+                f"(the entry at offset {start} would make it {inflated}); it was refused. "
+                "hint: pass a larger max_inflated_bytes, or None, to accept a pack this large"
+            )
         body, pos = _read_deflated(pack_data, pos, size)
         entries.append(
             _PackEntry(
@@ -415,8 +470,12 @@ def _read_deflated(data: bytes, pos: int, expected: int | None = None) -> tuple[
         consumed += len(chunk)
 
 
-def _apply_delta(base: bytes, delta: bytes) -> bytes:
-    """Apply a git delta to ``base`` and return the reconstructed object."""
+def _apply_delta(base: bytes, delta: bytes, *, max_output: int | None = None) -> bytes:
+    """Apply a git delta to ``base`` and return the reconstructed object.
+
+    ``max_output`` bounds the reconstructed size; a delta that declares more raises :class:`SizeLimitError`
+    before any of it is built.
+    """
     pos = 0
 
     # Source size, then target size (both variable-length).
@@ -432,6 +491,12 @@ def _apply_delta(base: bytes, delta: bytes) -> bytes:
     if target_size > len(delta) * 0x10000:
         raise CorruptDataError(
             f"a {len(delta)}-byte delta cannot produce the {target_size} bytes it declares"
+        )
+
+    if max_output is not None and target_size > max_output:
+        raise SizeLimitError(
+            f"a delta would reconstruct {target_size} bytes, over the {max_output} bytes of delta output the "
+            "pack may still produce. hint: pass a larger max_inflated_bytes, or None, to accept it"
         )
 
     out = bytearray()
@@ -584,8 +649,15 @@ def verify_pack_trailer(pack_data: bytes, algo: str = DEFAULT_FORMAT) -> None:
 class NativePackStore:
     """Writes fetched packs and their indexes into a repository."""
 
-    def __init__(self, pack_dir: Path, algo: str | None = None):
+    def __init__(
+        self,
+        pack_dir: Path,
+        algo: str | None = None,
+        *,
+        max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES,
+    ):
         self.pack_dir = pack_dir
+        self.max_inflated_bytes = max_inflated_bytes
         pack_dir.mkdir(parents=True, exist_ok=True)
         # the repository's object format: given, else read from the config of the repository ``pack_dir`` is in
         self.algo = algo or read_object_format(pack_dir.parent.parent)
@@ -624,12 +696,20 @@ class NativePackStore:
             (self.pack_dir / f"pack-{digest}.pack").write_bytes(pack)
 
         # Resolve deltas across the whole set at once.
-        object_set = ObjectSet.from_packs(all_packs, self.algo)
+        object_set = ObjectSet.from_packs(
+            all_packs, self.algo, max_inflated_bytes=self.max_inflated_bytes
+        )
 
         results: list[tuple[Path, Path]] = []
         for pi, pack in enumerate(all_packs):
             digest = pack_checksum(pack, self.algo).hex()
-            idx_data = build_pack_index(pack, object_set=object_set, pack_index=pi, algo=self.algo)
+            idx_data = build_pack_index(
+                pack,
+                object_set=object_set,
+                pack_index=pi,
+                algo=self.algo,
+                max_inflated_bytes=self.max_inflated_bytes,
+            )
             idx_path = self.pack_dir / f"pack-{digest}.idx"
             idx_path.write_bytes(idx_data)
             results.append((self.pack_dir / f"pack-{digest}.pack", idx_path))
@@ -692,7 +772,12 @@ async def fetch_pack(
     return result
 
 
-def missing_delta_bases(pack_data: bytes, algo: str = DEFAULT_FORMAT) -> list[bytes]:
+def missing_delta_bases(
+    pack_data: bytes,
+    algo: str = DEFAULT_FORMAT,
+    *,
+    max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES,
+) -> list[bytes]:
     """Return OIDs of REF_DELTA bases that this pack does not contain.
 
     A server answering a shallow request may send a *thin* pack: deltas whose
@@ -700,9 +785,11 @@ def missing_delta_bases(pack_data: bytes, algo: str = DEFAULT_FORMAT) -> list[by
     turned into index rows without their bases, so the caller needs to know
     which OIDs to ask for.
     """
-    entries = _walk_pack_entries(pack_data, algo)
+    entries = _walk_pack_entries(pack_data, algo, max_inflated_bytes=max_inflated_bytes)
     # A delta in the pack is a base too, once it resolves: a REF_DELTA chain names each link by oid.
-    present = set(ObjectSet.from_packs([pack_data], algo).objects)
+    present = set(
+        ObjectSet.from_packs([pack_data], algo, max_inflated_bytes=max_inflated_bytes).objects
+    )
 
     return [
         entry.base_oid
@@ -719,6 +806,8 @@ def store_loose_objects(
     only: set[str] | None = None,
     alongside: list[bytes] | None = None,
     algo: str | None = None,
+    *,
+    max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES,
 ) -> int:
     """Write objects from ``packs`` as loose objects.
 
@@ -737,6 +826,8 @@ def store_loose_objects(
         alongside: Packs already on disk. A follow-up pack may delta against
             them, so they must be in scope when it is resolved.
         algo: The repository's object format; by default read from the config next to ``objects_dir``.
+        max_inflated_bytes: Per-pack cap on inflated and delta-reconstructed bytes; :class:`SizeLimitError`
+            (not swallowed with the other fetch errors) when a pack passes it. ``None`` lifts it.
 
     Returns:
         The number of objects written.
@@ -750,14 +841,20 @@ def store_loose_objects(
     # resolving it in isolation produces a body that hashes to something else
     # entirely -- which git then reports as a corrupt object.
     try:
-        combined = ObjectSet.from_packs([*(alongside or []), *packs], algo)
+        combined = ObjectSet.from_packs(
+            [*(alongside or []), *packs], algo, max_inflated_bytes=max_inflated_bytes
+        )
     except FetchError:
         return 0
 
     # Objects the existing packs already provide must not be rewritten as loose:
     # a loose copy can differ from the packed one if the delta resolved against
     # the wrong base, and git would then see two objects with one name.
-    existing = ObjectSet.from_packs(list(alongside), algo) if alongside else None
+    existing = (
+        ObjectSet.from_packs(list(alongside), algo, max_inflated_bytes=max_inflated_bytes)
+        if alongside
+        else None
+    )
 
     for oid, (obj_type, body) in combined.objects.items():
         hexoid = oid.hex()
@@ -885,6 +982,7 @@ async def fetch_pack_set(
     require_filter: bool = True,
     session: aiohttp.ClientSession | None = None,
     client: GitProtocolV2Client | None = None,
+    max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES,
 ) -> tuple[list[bytes], FetchResult]:
     """Fetch a pack plus any follow-up packs needed to resolve thin deltas.
 
@@ -910,6 +1008,8 @@ async def fetch_pack_set(
             opened (and closed) here, so a multi-round fetch is one connection and one ``info/refs`` GET.
         client: An existing client to run every round with, so a later step (the blob fill) can reuse its
             advertisement, session and byte total. ``max_bytes`` and ``require_filter`` are then the client's.
+        max_inflated_bytes: Per-pack cap on the bytes a pack inflates to and its deltas reconstruct, applied
+            while the follow-up rounds look for missing bases; :class:`SizeLimitError` past it. ``None`` lifts it.
     """
     if session is None and client is None:
         async with aiohttp.ClientSession() as shared:
@@ -925,6 +1025,7 @@ async def fetch_pack_set(
                 max_bytes=max_bytes,
                 require_filter=require_filter,
                 session=shared,
+                max_inflated_bytes=max_inflated_bytes,
             )
     if client is None:
         client = GitProtocolV2Client(
@@ -959,7 +1060,7 @@ async def fetch_pack_set(
         pending: list[str] = []
         queued: set[str] = set()
         for pack in packs:
-            for oid in missing_delta_bases(pack, algo):
+            for oid in missing_delta_bases(pack, algo, max_inflated_bytes=max_inflated_bytes):
                 hexoid = oid.hex()
                 if hexoid in asked or hexoid in queued:
                     continue
@@ -985,7 +1086,10 @@ async def fetch_pack_set(
         # only part of it -- verified against GitHub, where a bulk request
         # delivered 43 of 91 objects but a single-object request delivered it.
         owned = sorted(
-            oid.hex() for oid, (_t, _b) in ObjectSet.from_packs(packs, algo).objects.items()
+            oid.hex()
+            for oid, (_t, _b) in ObjectSet.from_packs(
+                packs, algo, max_inflated_bytes=max_inflated_bytes
+            ).objects.items()
         )
 
         for start in range(0, len(pending), _FOLLOW_UP_BATCH):

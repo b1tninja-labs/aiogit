@@ -206,7 +206,10 @@ class FilterNotSupportedError(AiogitError):
 
 
 class SizeLimitError(AiogitError):
-    """More pack bytes arrived than the caller's ``max_bytes`` allows; the transfer was aborted.
+    """More pack bytes arrived than the caller's ``max_bytes`` allows (or a pack inflates past ``max_inflated_bytes``).
+
+    The second case is a pack that is small on the wire but inflates, or whose deltas reconstruct, to more than
+    the caller's ``max_inflated_bytes``; nothing of it is returned or stored.
 
     Raised as soon as the running total of side-band pack data passes the limit, so a transfer stops near the
     limit instead of finishing and being measured afterwards. Not a :class:`FetchError`, so a loop that skips
