@@ -452,25 +452,34 @@ def _read_deflated(data: bytes, pos: int, expected: int | None = None) -> tuple[
         raise CorruptDataError(
             f"a pack entry declares {expected} bytes but only {end - pos} compressed bytes remain"
         )
-    while True:
-        chunk = data[pos + consumed : min(pos + consumed + _DEFLATE_CHUNK, end)]
-        if not chunk:
-            # Ran off the end of the data before the stream completed: a
-            # truncated pack.
-            raise CorruptDataError("truncated pack entry: deflate stream incomplete")
-        room = 0 if expected is None else expected - len(out) + 1  # 0 means no limit
-        try:
-            out.extend(decompressor.decompress(chunk, room))
-        except zlib.error as exc:
-            raise CorruptDataError(f"corrupt deflate stream in a pack entry: {exc}") from None
-        if expected is not None and len(out) > expected:
-            raise CorruptDataError(
-                f"a pack entry inflates to more than the {expected} bytes its header declares"
-            )
-        if decompressor.eof:
-            # The stream ended inside this chunk; unused_data holds the rest.
-            return bytes(out), pos + consumed + len(chunk) - len(decompressor.unused_data)
-        consumed += len(chunk)
+    # The first chunk is sized to the entry, not to the pack: a stream that ends inside a chunk leaves the rest of
+    # the chunk behind as ``unused_data`` (a copy), so a 64 KiB first chunk copied 64 KiB for every small entry.
+    # deflate expands incompressible bytes by at most an eighth, so this holds a whole stream of the declared size.
+    chunk_size = (
+        _DEFLATE_CHUNK if expected is None else min(_DEFLATE_CHUNK, expected + (expected >> 3) + 64)
+    )
+    with memoryview(data) as view:
+        while True:
+            chunk = view[pos + consumed : min(pos + consumed + chunk_size, end)]
+            if not chunk:
+                # Ran off the end of the data before the stream completed: a
+                # truncated pack.
+                raise CorruptDataError("truncated pack entry: deflate stream incomplete")
+            room = 0 if expected is None else expected - len(out) + 1  # 0 means no limit
+            try:
+                out.extend(decompressor.decompress(chunk, room))
+            except zlib.error as exc:
+                raise CorruptDataError(f"corrupt deflate stream in a pack entry: {exc}") from None
+            if expected is not None and len(out) > expected:
+                raise CorruptDataError(
+                    f"a pack entry inflates to more than the {expected} bytes its header declares"
+                )
+            if decompressor.eof:
+                # The stream ended inside this chunk; unused_data holds the rest.
+                return bytes(out), pos + consumed + len(chunk) - len(decompressor.unused_data)
+            consumed += len(chunk)
+            chunk_size = _DEFLATE_CHUNK
+            chunk.release()
 
 
 def _max_delta_output(instruction_bytes: int, base_len: int) -> int:

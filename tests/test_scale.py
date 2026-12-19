@@ -153,3 +153,76 @@ def test_an_index_whose_names_disagree_with_its_fan_out_is_still_searched(tmp_pa
 def _write(path: Path, data: bytes) -> Path:
     path.write_bytes(data)
     return path
+
+
+# --------------------------------------------------------------------------
+# PackFile: mapped while read, nothing copied beyond the entry
+# --------------------------------------------------------------------------
+
+
+def _pack_dir_with_blobs(tmp_path: Path, count: int) -> tuple[Path, list[tuple[str, bytes]]]:
+    import random
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).parent))
+    import packfab
+
+    from aiogit.core.repository.fetch import build_pack_index
+
+    rng = random.Random(1)
+    blobs = [rng.randbytes(100) for _ in range(count)]
+    pack = packfab.pack_of([("blob", b) for b in blobs])
+    pack_dir = tmp_path / "repo" / ".git" / "objects" / "pack"
+    pack_dir.mkdir(parents=True)
+    path = pack_dir / "pack-1.pack"
+    path.write_bytes(pack)
+    path.with_suffix(".idx").write_bytes(build_pack_index(pack))
+    return path, [(packfab.oid_of("blob", b), b) for b in blobs]
+
+
+def test_reading_an_object_copies_the_entry_and_not_the_rest_of_the_pack(tmp_path: Path) -> None:
+    import tracemalloc
+
+    from aiogit.core.objects.pack import PackFile
+
+    path, blobs = _pack_dir_with_blobs(tmp_path, 6000)
+    assert path.stat().st_size > 600_000
+    pack = PackFile(path, algo="sha1")
+    tracemalloc.start()
+    try:
+        for oid, body in blobs[::97]:
+            found = pack.get_object(oid)
+            assert found is not None and found.data == body
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    # the old read took data[pos:], up to the whole pack, for every object
+    assert peak < 150_000
+
+
+def test_a_pack_file_leaves_nothing_mapped_between_reads_and_releases_on_close(
+    tmp_path: Path,
+) -> None:
+    from aiogit.core.objects.pack import PackFile
+
+    path, blobs = _pack_dir_with_blobs(tmp_path, 20)
+    pack = PackFile(path, algo="sha1")
+    first = pack.get_object(blobs[3][0])
+    assert first is not None and first.data == blobs[3][1]
+    # rewriting a mapped file fails on Windows, so this holds only if the read left no map behind
+    path.write_bytes(path.read_bytes())
+
+    with PackFile(path, algo="sha1") as held:
+        assert held.get_object(blobs[4][0]) is not None
+        assert held._mapped.held
+        assert held.get_object(blobs[5][0]) is not None  # nested reads share the hold
+        assert held._mapped.held
+    assert not held._mapped.held
+    path.write_bytes(path.read_bytes())
+
+    held.__enter__()
+    assert held._mapped.held
+    held.close()
+    assert not held._mapped.held
+    path.unlink()
+    path.with_suffix(".idx").unlink()

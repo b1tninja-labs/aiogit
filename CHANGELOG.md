@@ -88,6 +88,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `PackFile` maps the pack while it reads an object instead of reading the whole file into memory when it is
+  opened, and `read_object` no longer copies everything after the entry (`data[pos:]`) to inflate it: it feeds
+  the decompressor in chunks. Nothing stays mapped between calls, so the pack can be deleted or replaced at any
+  time (a mapped file cannot be on Windows); `with PackFile(path) as pack:` holds one map for a run of reads and
+  `PackFile.close()` releases it early. New in `aiogit.core.objects.pack`: `MappedPack`, `RawEntry`, `read_entry`
+  and `open_pack_bytes`.
+- Walking a pack for `NativePackStore.save`, `missing_delta_bases` and `build_pack_index` fed every entry a 64 KiB
+  chunk and so copied up to 64 KiB per object (twice, with `unused_data`); the first chunk is now sized to the
+  entry and sliced through a `memoryview`.
 - `PackIndex` no longer builds a list of every name when it is loaded, and a lookup no longer scans them:
   `get_offset` goes through the fan-out table and a binary search of the name table. `oids`, `crc32s`, `offsets`
   and `large_offsets` are now read-only sequences that decode an item when asked (equal to a list of the same

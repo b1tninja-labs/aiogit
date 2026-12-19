@@ -15,6 +15,9 @@ Scenarios (``full`` sizes in brackets):
 * ``haves``         ``collect_haves`` in a repository whose history is 100k commits
 * ``delta_extract`` 1000 random reads out of a pack of 20k blobs stored as 50-deep OFS_DELTA chains
 * ``delta_save``    ``NativePackStore.save`` of that pack (builds the index)
+* ``blobs_save``    ``NativePackStore.save`` of a pack of 300k blobs of 100 random bytes (~35 MiB)
+* ``blobs_read``    1000 ``PackFile.get_object`` reads from that pack, through its index
+* ``blobs_extract`` 1000 ``ObjectExtractor.extract_object`` reads from it
 """
 
 from __future__ import annotations
@@ -252,6 +255,16 @@ def make_delta_repo(base: Path, blobs: int, depth: int) -> tuple[Path, list[byte
     return git_dir, oids
 
 
+def make_blobs_repo(base: Path, blobs: int) -> Path:
+    git_dir, pack_dir = _fresh_repo(base)
+    w = PackWriter(pack_dir / "tmp.pack", blobs)
+    rng = random.Random(11)
+    for _ in range(blobs):
+        w.add("blob", rng.randbytes(100))
+    w.close()
+    return git_dir
+
+
 def ensure(work: Path, what: str, *args: int) -> Path:
     marker = work / f"{what}-{'-'.join(map(str, args))}"
     done = marker / "DONE"
@@ -264,6 +277,8 @@ def ensure(work: Path, what: str, *args: int) -> Path:
         make_tree_repo(marker / "repo", *args)
     elif what == "history":
         make_history_repo(marker / "repo", *args)
+    elif what == "blobs":
+        make_blobs_repo(marker / "repo", *args)
     elif what == "delta":
         make_delta_repo(marker / "repo", *args)
     done.write_text("ok")
@@ -395,6 +410,45 @@ def run_scenario(name: str, work: Path, size: str) -> dict[str, object]:
                 shutil.rmtree(scratch)
             _, t = timed(lambda: NativePackStore(scratch / "objects" / "pack", "sha1").save(pack))
             out.update(blobs=blobs, pack_mib=round(len(pack) / 2**20, 1), save_s=round(t, 2))
+    elif name in ("blobs_save", "blobs_read", "blobs_extract"):
+        count = 300_000 if full else 30_000
+        d = ensure(work, "blobs", count)
+        git_dir = d / "repo" / ".git"
+        pack_path = next((git_dir / "objects" / "pack").glob("*.pack"))
+        if name == "blobs_save":
+            from aiogit.core.repository.fetch import NativePackStore
+
+            pack = pack_path.read_bytes()
+            scratch = d / "save"
+            if scratch.exists():
+                import shutil
+
+                shutil.rmtree(scratch)
+            _, t = timed(lambda: NativePackStore(scratch / "objects" / "pack", "sha1").save(pack))
+            out.update(blobs=count, pack_mib=round(len(pack) / 2**20, 1), save_s=round(t, 2))
+        else:
+            names = _idx_names(pack_path.with_suffix(".idx"))
+            oids = random.Random(5).sample(names, 1000)
+            if name == "blobs_read":
+                from aiogit.core.objects.pack import PackFile
+
+                def read_all() -> int:
+                    pack = PackFile(pack_path, algo="sha1")
+                    return sum(len(pack.get_object(o).data or b"") for o in oids)  # type: ignore[union-attr]
+
+                total, t = timed(read_all)
+            else:
+                from aiogit.core.repository.checkout import ObjectExtractor
+
+                async def go() -> int:
+                    ex = ObjectExtractor(git_dir)
+                    total = 0
+                    for o in oids:
+                        total += len(await ex.extract_object(o) or b"")
+                    return total
+
+                total, t = timed(lambda: asyncio.run(go()))
+            out.update(blobs=count, bytes=total, read_1000_s=round(t, 2))
     else:
         raise SystemExit(f"unknown scenario {name}")
     out["peak_mib"] = round(peak_memory_mib(), 1)

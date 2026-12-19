@@ -20,6 +20,7 @@ __all__ = [
     "MAX_REF_FILE_BYTES",
     "MAX_SHALLOW_BYTES",
     "MAX_TAG_RECORD_BYTES",
+    "check_size",
     "read_bounded_bytes",
     "read_bounded_text",
 ]
@@ -64,6 +65,24 @@ def _read_at_most(handle: BinaryIO, count: int, expected: int | None = None) -> 
     return b"".join(parts)
 
 
+def _too_big(path: Path, limit: int, what: str | None) -> CorruptDataError:
+    return CorruptDataError(
+        f"{what or path.name} is larger than the {limit} bytes it may hold, so it was not read. "
+        f"hint: {path} is not a usable git file; check or remove it"
+    )
+
+
+def check_size(path: Path, limit: int, *, what: str | None = None) -> int:
+    """The size of ``path``, or :class:`CorruptDataError` (as :func:`read_bounded_bytes` raises) if it is over ``limit``.
+
+    For a caller that maps the file instead of reading it. ``OSError`` propagates.
+    """
+    size = path.stat().st_size
+    if size > limit:
+        raise _too_big(path, limit, what)
+    return size
+
+
 def read_bounded_bytes(path: Path, limit: int, *, what: str | None = None) -> bytes:
     """The bytes of ``path``; :class:`CorruptDataError` if it holds over ``limit`` bytes.
 
@@ -72,18 +91,11 @@ def read_bounded_bytes(path: Path, limit: int, *, what: str | None = None) -> by
     allocated for the file, not for the limit. ``OSError`` propagates as it does from ``Path.read_bytes``.
     ``what`` names the file in the message (default: its name).
     """
-    name = what or path.name
-    too_big = CorruptDataError(
-        f"{name} is larger than the {limit} bytes it may hold, so it was not read. "
-        f"hint: {path} is not a usable git file; check or remove it"
-    )
-    size = path.stat().st_size
-    if size > limit:
-        raise too_big
+    size = check_size(path, limit, what=what)
     with path.open("rb") as handle:
         data = _read_at_most(handle, limit + 1, size)
     if len(data) > limit:
-        raise too_big
+        raise _too_big(path, limit, what)
     return data
 
 
