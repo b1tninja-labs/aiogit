@@ -6,9 +6,13 @@ Implements parsing of git pack files (.pack) and pack indexes (.idx).
 from __future__ import annotations
 
 import struct
+import sys
 import zlib
+from array import array
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from ...errors import CorruptDataError
 from ..repository.boundedread import read_bounded_bytes
@@ -31,6 +35,109 @@ class PackObject:
     data: bytes | None = None  # Raw data (if parsed)
 
 
+class _LazySeq(Sequence[Any]):
+    """A read-only sequence computed from the index bytes on demand; equal to a list of the same items."""
+
+    __slots__ = ("_count",)
+    __hash__ = None  # type: ignore[assignment]
+
+    def __init__(self, count: int) -> None:
+        self._count = count
+
+    def __len__(self) -> int:
+        return self._count
+
+    def _at(self, i: int) -> Any:
+        raise NotImplementedError
+
+    def __getitem__(self, key: Any) -> Any:
+        if isinstance(key, slice):
+            return [self._at(i) for i in range(*key.indices(self._count))]
+        if key < 0:
+            key += self._count
+        if not 0 <= key < self._count:
+            raise IndexError("pack index position out of range")
+        return self._at(key)
+
+    def __iter__(self) -> Iterator[Any]:
+        for i in range(self._count):
+            yield self._at(i)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, (list, tuple, _LazySeq)):
+            return NotImplemented
+        return len(self) == len(other) and all(a == b for a, b in zip(self, other, strict=True))
+
+    def __repr__(self) -> str:
+        head = ", ".join(repr(self._at(i)) for i in range(min(3, self._count)))
+        return f"<{type(self).__name__} of {self._count}: [{head}{', ...' if self._count > 3 else ''}]>"
+
+
+class _Names(_LazySeq):
+    """The object names of an index, as hex strings, read from the name table when asked for."""
+
+    __slots__ = ("_index",)
+
+    def __init__(self, index: PackIndex) -> None:
+        super().__init__(index.num_objects)
+        self._index = index
+
+    def _at(self, i: int) -> str:
+        return self._index._raw_name(i).hex()
+
+    def __contains__(self, value: object) -> bool:
+        return isinstance(value, str) and self._index.find(value) is not None
+
+    def index(self, value: Any, start: int = 0, stop: int | None = None) -> int:
+        found = self._index.find(value) if isinstance(value, str) else None
+        end = self._count if stop is None else min(stop, self._count)
+        if found is None or not start <= found < end:
+            raise ValueError(f"{value!r} is not in the index")
+        return found
+
+
+class _Ints(_LazySeq):
+    """Big-endian unsigned integers of one width laid end to end in the index."""
+
+    __slots__ = ("_data", "_start", "_struct")
+
+    def __init__(self, data: bytes, start: int, count: int, fmt: str) -> None:
+        super().__init__(count)
+        self._data = data
+        self._start = start
+        self._struct = struct.Struct(fmt)
+
+    def _at(self, i: int) -> int:
+        return int(self._struct.unpack_from(self._data, self._start + i * self._struct.size)[0])
+
+    def __iter__(self) -> Iterator[int]:
+        size = self._struct.size
+        step = 1 << 16
+        for first in range(0, self._count, step):
+            take = min(step, self._count - first)
+            begin = self._start + first * size
+            for (value,) in self._struct.iter_unpack(self._data[begin : begin + take * size]):
+                yield int(value)
+
+
+class _Offsets(_Ints):
+    """The pack offsets, with an entry whose top bit is set resolved through the table of 8-byte offsets."""
+
+    __slots__ = ("_large",)
+
+    def __init__(self, data: bytes, start: int, count: int, large: _Ints) -> None:
+        super().__init__(data, start, count, ">I")
+        self._large = large
+
+    def _at(self, i: int) -> int:
+        value = super()._at(i)
+        return int(self._large._at(value & 0x7FFFFFFF)) if value & 0x80000000 else value
+
+    def __iter__(self) -> Iterator[int]:
+        for value in super().__iter__():
+            yield int(self._large._at(value & 0x7FFFFFFF)) if value & 0x80000000 else value
+
+
 class PackIndex:
     """Parse and query a git pack index file (.idx).
 
@@ -39,6 +146,12 @@ class PackIndex:
 
     A file over ``max_bytes`` (:data:`MAX_IDX_BYTES`, 2 GiB; ``None`` lifts it) is :class:`CorruptDataError` and is
     not read.
+
+    Nothing is expanded when the index is loaded: a lookup goes through the fan-out table and a binary search of
+    the name table, and :attr:`oids`, :attr:`crc32s`, :attr:`offsets` and :attr:`large_offsets` are read-only
+    sequences that decode an item when it is asked for (they compare equal to a list of the same items, and
+    ``oid in index.oids`` is a lookup, not a scan). Names are expected to be sorted, as git writes them; an index
+    whose names do not agree with its fan-out table is searched by a table built from them instead.
     """
 
     def __init__(
@@ -52,9 +165,10 @@ class PackIndex:
             if max_bytes is None
             else read_bounded_bytes(idx_path, max_bytes, what=idx_path.name)
         )
+        self._by_name: dict[bytes, int] | None = None
         self._parse()
 
-    def _parse(self):
+    def _parse(self) -> None:
         """Parse the pack index file."""
         data = self._data
         # Check magic number: \377tOc
@@ -87,28 +201,82 @@ class PackIndex:
             raise CorruptDataError(
                 f"truncated pack index: it claims {self.num_objects} objects but holds {len(data)} bytes"
             )
-
-        self.oids = [
-            data[names_offset + i * self._width : names_offset + (i + 1) * self._width].hex()
-            for i in range(self.num_objects)
-        ]
-        self.crc32s = list(struct.unpack_from(f">{self.num_objects}I", data, crc_offset))
-        raw_offsets = struct.unpack_from(f">{self.num_objects}I", data, offset_offset)
+        self._names_offset = names_offset
 
         # An offset with the high bit set is an index into the table of 8-byte offsets after it.
         large_count = (len(data) - 2 * self._width - large_start) // 8
-        self.large_offsets = list(struct.unpack_from(f">{large_count}Q", data, large_start))
-        self.offsets = []
-        for value in raw_offsets:
-            if value & 0x80000000:
-                slot = value & 0x7FFFFFFF
-                if slot >= large_count:
-                    raise CorruptDataError(
-                        "corrupt pack index: a large offset names a missing slot"
-                    )
-                self.offsets.append(self.large_offsets[slot])
+        self.large_offsets = _Ints(data, large_start, large_count, ">Q")
+        self._check_large_slots(offset_offset, large_count)
+
+        self.oids = _Names(self)
+        self.crc32s = _Ints(data, crc_offset, self.num_objects, ">I")
+        self.offsets = _Offsets(data, offset_offset, self.num_objects, self.large_offsets)
+        self._ordered = self._agrees_with_fanout()
+
+    def _check_large_slots(self, offset_offset: int, large_count: int) -> None:
+        """Refuse an index whose offsets name a slot of the 8-byte table that is not there."""
+        top = 0
+        step = 1 << 20
+        for first in range(0, self.num_objects, step):
+            take = min(step, self.num_objects - first)
+            begin = offset_offset + first * 4
+            words = array("I")
+            words.frombytes(self._data[begin : begin + take * 4])
+            if sys.byteorder == "little":
+                words.byteswap()
+            top = max(top, max(words))
+        if top >= 0x80000000 and top - 0x80000000 >= large_count:
+            raise CorruptDataError("corrupt pack index: a large offset names a missing slot")
+
+    def _agrees_with_fanout(self) -> bool:
+        """Whether the first and last name of every fan-out bucket start with that bucket's byte."""
+        low = 0
+        for bucket, high in enumerate(self.fanout):
+            if high > low and (
+                self._raw_name(low)[0] != bucket or self._raw_name(high - 1)[0] != bucket
+            ):
+                return False
+            low = high
+        return True
+
+    def _raw_name(self, position: int) -> bytes:
+        start = self._names_offset + position * self._width
+        return self._data[start : start + self._width]
+
+    def find(self, oid: str) -> int | None:
+        """The position of ``oid`` (a lowercase hex name) in the sorted name table, or ``None``."""
+        width = self._width
+        if len(oid) != 2 * width:
+            return None
+        try:
+            raw = bytes.fromhex(oid)
+        except ValueError:
+            return None
+        if raw.hex() != oid:
+            return None
+        if not self._ordered:
+            if self._by_name is None:
+                self._by_name = {self._raw_name(i): i for i in reversed(range(self.num_objects))}
+            return self._by_name.get(raw)
+        first = raw[0]
+        low = self.fanout[first - 1] if first else 0
+        high = self.fanout[first]
+        data = self._data
+        base = self._names_offset
+        while low < high:
+            mid = (low + high) >> 1
+            start = base + mid * width
+            name = data[start : start + width]
+            if name < raw:
+                low = mid + 1
+            elif name > raw:
+                high = mid
             else:
-                self.offsets.append(value)
+                return mid
+        return None
+
+    def __contains__(self, oid: object) -> bool:
+        return isinstance(oid, str) and self.find(oid) is not None
 
     def get_oid(self, index: int) -> str:
         """Get object ID by index."""
@@ -116,12 +284,15 @@ class PackIndex:
 
     def get_offset(self, oid: str) -> int | None:
         """Get pack file offset for an object ID."""
-        try:
-            return self.offsets[self.oids.index(oid)]
-        except ValueError:
-            return None
+        position = self.find(oid)
+        return None if position is None else self.offsets[position]
 
-    def __len__(self):
+    def get_crc32(self, oid: str) -> int | None:
+        """The CRC-32 the index records for ``oid``'s entry, or ``None`` when ``oid`` is not in the index."""
+        position = self.find(oid)
+        return None if position is None else self.crc32s[position]
+
+    def __len__(self) -> int:
         return self.num_objects
 
 

@@ -88,6 +88,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `PackIndex` no longer builds a list of every name when it is loaded, and a lookup no longer scans them:
+  `get_offset` goes through the fan-out table and a binary search of the name table. `oids`, `crc32s`, `offsets`
+  and `large_offsets` are now read-only sequences that decode an item when asked (equal to a list of the same
+  items, supporting indexing, slicing, iteration, `len`, and `in` and `index` by lookup). Added `PackIndex.find`,
+  `PackIndex.get_crc32` and `in`. An index whose names disagree with its fan-out table is searched through a
+  table built from its names, as before.
 - Behaviour change: `CredentialConfig(sources=[...])` with a string that is not `"env"`, `"gh_cli"` or `"keyring"`
   (`"ghcli"`, say) is now a `ConfigurationError` naming the valid names, raised when the `CredentialManager` is
   built. It used to be dropped silently, so a typo left a manager with no source and no token and no message. A
