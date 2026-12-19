@@ -585,7 +585,7 @@ async def _describe(args: argparse.Namespace, out: TextIO) -> int:
         commit = _packed_ref(git_dir, f"refs/heads/{branch}")
     packs = sorted((git_dir / "objects" / "pack").glob("*.pack"))
     extractor = ObjectExtractor(git_dir)
-    objects = len(await extractor.list_objects()) + len(extractor.loose_oids())
+    objects = await extractor.count_pack_objects() + len(extractor.loose_oids())
     shallow_file = git_dir / "shallow"
     shallow = (
         read_bounded_text(shallow_file, MAX_SHALLOW_BYTES).split() if shallow_file.is_file() else []

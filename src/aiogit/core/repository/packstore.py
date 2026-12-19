@@ -99,6 +99,18 @@ class PackStore:
                 return number, offset
         return None
 
+    def count(self) -> int:
+        """The number of distinct names across the indexes."""
+        packs = sorted(self.packs() or [], key=lambda pack: len(pack.index), reverse=True)
+        total = 0
+        for number, pack in enumerate(packs):
+            if number == 0:
+                total += len(pack.index)
+                continue
+            earlier = [other.index for other in packs[:number]]
+            total += sum(1 for name in pack.index.oids if not any(name in idx for idx in earlier))
+        return total
+
     def oids_with_prefix(self, prefix: str) -> Iterator[str]:
         """The names in the indexes that start with ``prefix`` (lowercase hex)."""
         for pack in self.packs() or []:

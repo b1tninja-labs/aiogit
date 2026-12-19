@@ -315,6 +315,16 @@ class ObjectExtractor:
         """
         return await self.extract_all_objects()
 
+    async def count_pack_objects(self) -> int:
+        """How many distinct objects the repository's packs hold: ``len(await list_objects())`` without the objects.
+
+        Counted from the pack indexes (a name in two packs once), so no entry is inflated. A pack whose index
+        cannot be read is counted by reading the packs whole, as :meth:`list_objects` does.
+        """
+        if not self._store.usable:
+            return len(await self.extract_all_objects())
+        return self._store.count()
+
     async def extract_all_objects(self) -> dict[str, bytes]:
         """Extract every object from every pack, with deltas applied."""
         objects: dict[str, bytes] = {}

@@ -404,7 +404,7 @@ async def _fill_missing_and_checkout(
         await extractor.checkout_commit(commit_oid, dest)
 
         if not extractor.missing_blobs:
-            return len(await extractor.list_objects())
+            return await extractor.count_pack_objects()
 
         if progress is not None:
             progress.emit(
@@ -450,7 +450,7 @@ async def _fill_missing_and_checkout(
         )
 
     extractor = ObjectExtractor(git_dir, max_inflated_bytes=max_inflated_bytes)
-    return len(await extractor.list_objects())
+    return await extractor.count_pack_objects()
 
 
 def _object_set_for(
@@ -1544,7 +1544,7 @@ async def checkout_or_raise(
 
     extractor = ObjectExtractor(git_dir)
     await extractor.checkout_commit(commit_oid, dest)
-    count = len(await extractor.list_objects())
+    count = await extractor.count_pack_objects()
     return NativeGitResult(
         success=True,
         output=f"checked out {commit_oid}",

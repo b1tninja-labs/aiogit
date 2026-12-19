@@ -577,3 +577,32 @@ async def test_a_checkout_computes_what_it_keeps_once_and_looks_at_each_director
     assert sorted(p.name for p in (tmp_path / "d").iterdir()) == ["f0.txt"]
     # 59 files left the tree; what the new tree keeps was worked out once for them, not once each
     assert len(keeps) == 2
+
+
+async def test_counting_the_objects_of_the_packs_reads_the_indexes_not_the_objects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).parent))
+    import packfab
+
+    from aiogit.core.repository import fetch
+    from aiogit.core.repository.checkout import ObjectExtractor
+    from aiogit.core.repository.fetch import build_pack_index
+
+    pack_dir = tmp_path / ".git" / "objects" / "pack"
+    pack_dir.mkdir(parents=True)
+    blobs = [b"%d\n" % i * 20 for i in range(5)]
+    for name, chosen in (("a", blobs[:3]), ("b", blobs[2:]), ("c", blobs[4:])):
+        pack = packfab.pack_of([("blob", b) for b in chosen])
+        (pack_dir / f"pack-{name}.pack").write_bytes(pack)
+        (pack_dir / f"pack-{name}.idx").write_bytes(build_pack_index(pack))
+    expected = len(await ObjectExtractor(tmp_path / ".git").list_objects())
+    assert expected == 5  # blobs 2 and 4 are in two packs each
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        raise AssertionError("the objects were read to count them")
+
+    monkeypatch.setattr(fetch.ObjectSet, "from_packs", forbidden)
+    assert await ObjectExtractor(tmp_path / ".git").count_pack_objects() == expected

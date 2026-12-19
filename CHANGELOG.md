@@ -88,6 +88,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `ObjectExtractor.count_pack_objects()` (new) counts the distinct objects in the repository's packs from their
+  indexes. `clone`, `checkout` and the CLI's status line used `len(await extractor.list_objects())`, which inflated
+  and held every object of every pack just to count them; they use the new method.
 - `ObjectExtractor.checkout_commit` computed the directories the new tree keeps once for every file it removed
   (`_keep_paths`, quadratic in the files), asked the file system four to six questions about every file it wrote
   (`is_symlink`, `is_file`, `is_dir`, `exists`), and about each parent directory once per file in it. It now
