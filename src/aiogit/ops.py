@@ -51,7 +51,13 @@ from .core.repository.incremental import (
 )
 from .core.repository.boundedread import MAX_TAG_RECORD_BYTES, read_bounded_text
 from .core.repository.refs import delete_ref, list_refs
-from .core.protocol.upload_pack import DEFAULT_MAX_PACK_BYTES, GitProtocolV2Client
+from .core.protocol.upload_pack import (
+    DEFAULT_MAX_LS_REFS,
+    DEFAULT_MAX_LS_REFS_BYTES,
+    DEFAULT_MAX_PACK_BYTES,
+    DEFAULT_MAX_REF_LINE_BYTES,
+    GitProtocolV2Client,
+)
 from .core.transport.guarded import HttpPolicy
 from .core.transport.http import GitHTTPClient
 from .errors import (
@@ -156,6 +162,9 @@ async def ls_remote(
     *,
     policy: HttpPolicy | None = None,
     credentials: CredentialManager | None = None,
+    max_refs: int | None = DEFAULT_MAX_LS_REFS,
+    max_response_bytes: int | None = DEFAULT_MAX_LS_REFS_BYTES,
+    max_line_bytes: int | None = DEFAULT_MAX_REF_LINE_BYTES,
 ) -> dict[str, str]:
     """List remote refs over the HTTP smart protocol.
 
@@ -165,6 +174,8 @@ async def ls_remote(
         policy: Redirect, decompression and read-timeout limits (:class:`HttpPolicy`); the defaults refuse a
             redirect to another host.
         credentials: The :class:`CredentialManager` that resolves the token; a default one when omitted.
+        max_refs, max_response_bytes, max_line_bytes: Bounds on the advertisement, as for
+            :func:`ls_remote_or_raise`.
 
     Returns:
         Mapping of ref name to object ID.
@@ -177,7 +188,13 @@ async def ls_remote(
     """
     try:
         return await ls_remote_or_raise(
-            repo_url, timeout=timeout, policy=policy, credentials=credentials
+            repo_url,
+            timeout=timeout,
+            policy=policy,
+            credentials=credentials,
+            max_refs=max_refs,
+            max_response_bytes=max_response_bytes,
+            max_line_bytes=max_line_bytes,
         )
     except AiogitError:
         return {}
@@ -191,6 +208,9 @@ async def ls_remote_or_raise(
     auto_resolve_token: bool = True,
     policy: HttpPolicy | None = None,
     credentials: CredentialManager | None = None,
+    max_refs: int | None = DEFAULT_MAX_LS_REFS,
+    max_response_bytes: int | None = DEFAULT_MAX_LS_REFS_BYTES,
+    max_line_bytes: int | None = DEFAULT_MAX_REF_LINE_BYTES,
 ) -> dict[str, str]:
     """Like :func:`ls_remote`, but raises :class:`AiogitError` on failure.
 
@@ -204,6 +224,10 @@ async def ls_remote_or_raise(
         policy: Redirect, decompression and read-timeout limits (:class:`HttpPolicy`).
         credentials: The :class:`CredentialManager` that resolves the token (so a custom
             :class:`CredentialConfig` applies); a default one when omitted. Not consulted when ``token`` is given.
+        max_refs: The most refs the advertisement may hold (default 1,000,000); ``None`` lifts it.
+        max_response_bytes: The most bytes of ref lines in all (default 256 MiB); ``None`` lifts it.
+        max_line_bytes: The longest single ref line (default 16 KiB); ``None`` lifts it.
+            :class:`SizeLimitError` past any of them, while reading.
 
     Raises:
         UnsupportedSchemeError: The scheme is not http or https.
@@ -222,7 +246,9 @@ async def ls_remote_or_raise(
 
     try:
         client = GitHTTPClient(repo_url, timeout, token=token, policy=policy)
-        return await client.ls_refs()
+        return await client.ls_refs(
+            max_refs=max_refs, max_response_bytes=max_response_bytes, max_line_bytes=max_line_bytes
+        )
     except AiogitError as exc:
         if not exc.url:
             exc.url = repo_url
@@ -1433,9 +1459,24 @@ async def shallow_clone(
     dest: pathlib.Path,
     depth: int = 1,
     timeout: int = 300,
+    *,
+    max_pack_bytes: int | None = DEFAULT_MAX_PACK_BYTES,
+    max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES,
+    policy: HttpPolicy | None = None,
 ) -> NativeGitResult:
-    """Clone only the most recent ``depth`` commits."""
-    return await clone(repo_url, dest, timeout=timeout, depth=depth)
+    """Clone only the most recent ``depth`` commits.
+
+    ``max_pack_bytes``, ``max_inflated_bytes`` and ``policy`` are those of :func:`clone`.
+    """
+    return await clone(
+        repo_url,
+        dest,
+        timeout=timeout,
+        depth=depth,
+        max_pack_bytes=max_pack_bytes,
+        max_inflated_bytes=max_inflated_bytes,
+        policy=policy,
+    )
 
 
 async def blobless_clone(

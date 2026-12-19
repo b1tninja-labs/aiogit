@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `max_inflated_bytes: int | None = None` (keyword-only) on `apply_bundle` and `clone_with_bundle`: the per-pack
+  inflation cap now reaches the bundle's pack, the repository's own packs read to complete a thin one
+  (`missing_delta_bases`, `ObjectSet.from_packs`), the incremental fetch and the fill rounds. `clone_with_bundle`
+  also passes `policy` to its plain-clone fallback, the whole-history refetch, the fill rounds and its `ls-remote`,
+  which went without it.
+- `max_pack_bytes`, `max_inflated_bytes` and `policy` (keyword-only) on `shallow_clone`, as on `clone`.
+- `max_refs`, `max_response_bytes` and `max_line_bytes` (keyword-only) on `ls_remote` and `ls_remote_or_raise`
+  (the limits `GitHTTPClient.ls_refs` already had, with the same defaults).
+- CLI: `ls-remote` takes `--max-bytes` (the advertisement), `--max-refs`, `--max-line-bytes`, `--max-redirects`,
+  `--allow-cross-host-redirects` and `--read-timeout`; `clone-many` takes `--max-inflated-bytes`, `--max-redirects`,
+  `--allow-cross-host-redirects` and `--read-timeout` beside its `--max-bytes`. `ls-remote` has no
+  `--max-inflated-bytes`: it receives no pack.
+
 - `credentials: CredentialManager | None = None` (keyword-only) on `clone`, `clone_or_raise`, `fetch`,
   `fetch_or_raise`, `ls_remote`, `ls_remote_or_raise`, `blobless_clone`, `parallel_clone` and `clone_with_bundle`.
   The operation resolves its token once through that manager, so a custom `CredentialConfig` applies; before, each

@@ -167,14 +167,18 @@ def _non_negative_float(text: str) -> float:
     return value
 
 
-def _add_limit_options(p: argparse.ArgumentParser) -> None:
-    """The opt-in limits of ``clone`` and ``fetch`` beyond ``--max-bytes``; each is off (the library default) unless given."""
-    p.add_argument(
-        "--max-inflated-bytes",
-        type=_non_negative_int,
-        metavar="N",
-        help="refuse a pack that inflates to, or whose deltas reconstruct, more than N bytes (default: no limit)",
-    )
+def _add_limit_options(p: argparse.ArgumentParser, *, packs: bool = True) -> None:
+    """The opt-in limits of every network command beyond ``--max-bytes``; each is off (the library default) unless given.
+
+    ``packs=False`` leaves out ``--max-inflated-bytes`` for a command that receives no pack (``ls-remote``).
+    """
+    if packs:
+        p.add_argument(
+            "--max-inflated-bytes",
+            type=_non_negative_int,
+            metavar="N",
+            help="refuse a pack that inflates to, or whose deltas reconstruct, more than N bytes (default: no limit)",
+        )
     p.add_argument(
         "--max-redirects",
         type=_non_negative_int,
@@ -205,6 +209,25 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("ls-remote", help="list the refs a remote advertises")
     p.add_argument("url")
+    p.add_argument(
+        "--max-bytes",
+        type=_non_negative_int,
+        metavar="N",
+        help="refuse an advertisement of more than N bytes of ref lines (default 256 MiB)",
+    )
+    p.add_argument(
+        "--max-refs",
+        type=_non_negative_int,
+        metavar="N",
+        help="refuse an advertisement of more than N refs (default 1,000,000)",
+    )
+    p.add_argument(
+        "--max-line-bytes",
+        type=_non_negative_int,
+        metavar="N",
+        help="refuse a ref line longer than N bytes (default 16 KiB)",
+    )
+    _add_limit_options(p, packs=False)
     _add_network_options(p, timeout=60)
 
     p = sub.add_parser("clone", help="clone a repository (full, shallow or filtered)")
@@ -317,6 +340,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="accept the full pack when the server does not advertise filter support",
     )
+    _add_limit_options(p)
 
     p = sub.add_parser("info", help="describe a local repository")
     p.add_argument("repo", nargs="?", default=".", help="repository or .git directory (default: .)")
@@ -331,8 +355,8 @@ def _auth(args: argparse.Namespace) -> dict[str, object]:
     return {"token": args.token, "auto_resolve_token": not args.no_auto_token}
 
 
-def _limits(args: argparse.Namespace) -> dict[str, object]:
-    """``max_inflated_bytes`` and ``policy`` for ``clone`` and ``fetch``; a flag not given keeps the library default."""
+def _policy(args: argparse.Namespace) -> HttpPolicy | None:
+    """The :class:`HttpPolicy` the redirect and read-timeout flags ask for, or ``None`` for the library default."""
     policy: HttpPolicy | None = None
     if (
         args.max_redirects is not None
@@ -345,7 +369,28 @@ def _limits(args: argparse.Namespace) -> dict[str, object]:
             allow_cross_host_redirects=args.allow_cross_host_redirects,
             read_timeout=args.read_timeout,
         )
-    return {"max_inflated_bytes": args.max_inflated_bytes, "policy": policy}
+    return policy
+
+
+def _limits(args: argparse.Namespace) -> dict[str, object]:
+    """``max_inflated_bytes`` and ``policy`` for a pack-fetching command; a flag not given keeps the library default."""
+    return {"max_inflated_bytes": args.max_inflated_bytes, "policy": _policy(args)}
+
+
+def _ls_limits(args: argparse.Namespace) -> dict[str, object]:
+    """The advertisement bounds and ``policy`` for ``ls-remote``; a flag not given keeps the library default."""
+    chosen: dict[str, object] = {}
+    policy = _policy(args)
+    if policy is not None:
+        chosen["policy"] = policy
+    for flag, name in (
+        ("max_bytes", "max_response_bytes"),
+        ("max_refs", "max_refs"),
+        ("max_line_bytes", "max_line_bytes"),
+    ):
+        if getattr(args, flag) is not None:
+            chosen[name] = getattr(args, flag)
+    return chosen
 
 
 def _default_dest(url: str) -> pathlib.Path:
@@ -360,7 +405,12 @@ def _default_dest(url: str) -> pathlib.Path:
 
 async def _cmd_ls_remote(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     try:
-        refs = await ops.ls_remote_or_raise(args.url, args.timeout, **_auth(args))  # type: ignore[arg-type]
+        refs = await ops.ls_remote_or_raise(
+            args.url,
+            args.timeout,
+            **_auth(args),  # type: ignore[arg-type]
+            **_ls_limits(args),  # type: ignore[arg-type]
+        )
     except AiogitError as exc:
         return _report(exc, err)
     for name in sorted(refs, key=lambda n: (n != "HEAD", n)):
@@ -470,6 +520,7 @@ async def _cmd_clone_many(args: argparse.Namespace, out: TextIO, err: TextIO) ->
         timeout=args.timeout,
         max_bytes=args.max_bytes,
         require_filter=not args.no_require_filter,
+        **_limits(args),  # type: ignore[arg-type]
     )
     failed = 0
     for url in urls:

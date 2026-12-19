@@ -44,6 +44,7 @@ from ..protocol.upload_pack import GitProtocolV2Client
 from ..transport.guarded import HttpPolicy
 from .atomic import locked_write_bytes, ref_lock
 from .fetch import (
+    DEFAULT_MAX_INFLATED_BYTES,
     NativePackStore,
     ObjectSet,
     fetch_pack_set,
@@ -127,15 +128,25 @@ def _encode_entry(obj_type: int, body: bytes) -> bytes:
     return bytes(out) + zlib.compress(body)
 
 
-def _complete_thin_pack(git_dir: pathlib.Path, pack: bytes, algo: str | None = None) -> bytes:
+def _complete_thin_pack(
+    git_dir: pathlib.Path,
+    pack: bytes,
+    algo: str | None = None,
+    *,
+    max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES,
+) -> bytes:
     """Append the delta bases a pack lacks, taken from the repository, and return the self-contained pack.
 
     Raises :class:`ObjectNotFoundError` naming the bases the repository cannot supply. ``algo`` is the
     repository's object format; by default it is read from the repository's config.
+    ``max_inflated_bytes`` is the per-pack inflation cap applied to the pack and to each of the repository's own
+    packs that are read to find a base (:class:`~aiogit.errors.SizeLimitError`).
     """
     algo = algo or read_object_format(git_dir)
     width = raw_len(algo)
-    wanted = [oid.hex() for oid in missing_delta_bases(pack, algo)]
+    wanted = [
+        oid.hex() for oid in missing_delta_bases(pack, algo, max_inflated_bytes=max_inflated_bytes)
+    ]
     if not wanted:
         return pack
     objects_dir = git_dir / "objects"
@@ -145,7 +156,11 @@ def _complete_thin_pack(git_dir: pathlib.Path, pack: bytes, algo: str | None = N
         for p in sorted(pack_dir.glob("pack-*.pack"))
         if p.with_suffix(".idx").exists()
     ]
-    in_packs = ObjectSet.from_packs(existing, algo).objects if existing else {}
+    in_packs = (
+        ObjectSet.from_packs(existing, algo, max_inflated_bytes=max_inflated_bytes).objects
+        if existing
+        else {}
+    )
     appended = bytearray()
     missing: list[str] = []
     for oid in wanted:
@@ -216,6 +231,7 @@ def apply_bundle(
     *,
     remote_name: str | None = None,
     object_format: str | None = None,
+    max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES,
 ) -> dict[str, str]:
     """Install ``bundle`` into the repository at ``git_dir`` and return the refs written (name as written -> oid).
 
@@ -230,6 +246,10 @@ def apply_bundle(
     A bundle whose ``@object-format`` differs from the repository's hash algorithm is refused with
     :class:`~aiogit.errors.ProtocolError` before anything is written. The repository's algorithm is
     ``object_format`` when given, else ``extensions.objectformat`` in its config, else ``sha1``.
+
+    ``max_inflated_bytes`` is the per-pack cap on the bytes a pack inflates to and its deltas reconstruct, applied
+    to the bundle's pack and to the repository's packs read to complete a thin one; off by default
+    (:class:`~aiogit.errors.SizeLimitError` past it, before anything is written).
     """
     git_dir = pathlib.Path(git_dir)
     objects_dir = git_dir / "objects"
@@ -256,7 +276,9 @@ def apply_bundle(
     targets = {name: _ref_path(git_dir, name, remote_name) for name in bundle.refs}
 
     _verify_pack(bundle.pack_data, repo_format)
-    pack = _complete_thin_pack(git_dir, bundle.pack_data, repo_format)
+    pack = _complete_thin_pack(
+        git_dir, bundle.pack_data, repo_format, max_inflated_bytes=max_inflated_bytes
+    )
 
     before = set(pack_dir.glob("pack-*")) if pack_dir.is_dir() else set()
     pack_path: pathlib.Path | None = None
@@ -265,7 +287,9 @@ def apply_bundle(
         held = set(have)
         # a bundle may carry no new object (its refs name objects the repository holds): there is no pack to index
         if struct.unpack(">I", pack[8:12])[0]:
-            pack_path, idx_path = NativePackStore(pack_dir, repo_format).save(pack)
+            pack_path, idx_path = NativePackStore(
+                pack_dir, repo_format, max_inflated_bytes=max_inflated_bytes
+            ).save(pack)
             held |= set(PackIndex(idx_path, repo_format).oids)
         absent = [
             oid
@@ -443,6 +467,7 @@ async def clone_with_bundle(
     policy: HttpPolicy | None = None,
     fallback_to_fetch: bool = False,
     credentials: CredentialManager | None = None,
+    max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES,
 ) -> NativeGitResult:
     """Clone ``repo_url`` into ``dest``, downloading the bundles the server lists instead of a full pack.
 
@@ -452,6 +477,9 @@ async def clone_with_bundle(
     :class:`~aiogit.errors.SizeLimitError`. ``max_bundle_bytes`` bounds each bundle separately; a ``Content-Length``
     above the remaining budget or above it refuses the download before its body is read. What the bundles lack is fetched with their tips as ``have`` lines. A server that does not
     advertise ``bundle-uri`` or lists none gets a plain :func:`aiogit.ops.clone`.
+
+    ``max_inflated_bytes`` is the per-pack inflation cap of :func:`apply_bundle`, of the incremental fetch and of
+    the fill rounds; off by default.
 
     ``credentials`` is the :class:`~aiogit.auth.credentials.CredentialManager` that resolves the token (once); it is
     not consulted when ``token`` is given.
@@ -482,6 +510,8 @@ async def clone_with_bundle(
             auto_resolve_token=False,
             max_bytes=max_bytes,
             require_filter=require_filter,
+            max_inflated_bytes=max_inflated_bytes,
+            policy=policy,
         )
 
     client = GitProtocolV2Client(
@@ -497,7 +527,7 @@ async def clone_with_bundle(
     tracker = ProgressTracker(on_progress, url=repo_url)
     try:
         refs = await ops.ls_remote_or_raise(
-            repo_url, timeout, token=token, auto_resolve_token=False
+            repo_url, timeout, token=token, auto_resolve_token=False, policy=policy
         )
         tracker.discovered(len(refs))
         branch, head_oid = ops._pick_branch(refs)
@@ -523,7 +553,11 @@ async def clone_with_bundle(
                 policy=policy,
             ):
                 written = apply_bundle(
-                    git_dir, bundle, remote_name="origin", object_format=server_format
+                    git_dir,
+                    bundle,
+                    remote_name="origin",
+                    object_format=server_format,
+                    max_inflated_bytes=max_inflated_bytes,
                 )
                 if bundle.filter:
                     filters.add(bundle.filter)
@@ -559,8 +593,10 @@ async def clone_with_bundle(
             )
             try:
                 result = await fetcher.fetch(want_oids=wanted, have_oids=sorted(tips))
-                extra = _complete_thin_pack(git_dir, result.pack_data)
-                NativePackStore(pack_dir).save(extra)
+                extra = _complete_thin_pack(
+                    git_dir, result.pack_data, max_inflated_bytes=max_inflated_bytes
+                )
+                NativePackStore(pack_dir, max_inflated_bytes=max_inflated_bytes).save(extra)
             except (EmptyPackError, ObjectNotFoundError):
                 # the server's answer cannot be completed from what we hold: take the whole history instead
                 # fetched whole first, written, and only then are the old packs dropped: removing them
@@ -574,10 +610,14 @@ async def clone_with_bundle(
                     token=token,
                     max_bytes=remaining,
                     require_filter=require_filter,
+                    max_inflated_bytes=max_inflated_bytes,
+                    policy=policy,
                 )
                 kept = {
                     path
-                    for pair in NativePackStore(pack_dir).save_set(packs[0], extra_packs=packs[1:])
+                    for pair in NativePackStore(
+                        pack_dir, max_inflated_bytes=max_inflated_bytes
+                    ).save_set(packs[0], extra_packs=packs[1:])
                     for path in pair
                 }
                 for old in sorted(old_packs - kept, key=lambda path: path.suffix != ".idx"):
@@ -602,6 +642,8 @@ async def clone_with_bundle(
                 max_bytes=remaining,
                 require_filter=require_filter,
                 token=token,
+                max_inflated_bytes=max_inflated_bytes,
+                policy=policy,
             )
         tracker.done(object_count)
         note = ""
