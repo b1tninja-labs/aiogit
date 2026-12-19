@@ -297,6 +297,9 @@ async def _cmd_fetch(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         return _report(exc, err)
     if printer:
         printer.finish()
+    if result.up_to_date:
+        print(f"{args.url} is already up to date: commit {result.commit_oid}", file=out)
+        return EXIT_OK
     print(
         f"fetched {args.url} into {dest}: commit {result.commit_oid}, "
         f"{result.pack_size:,} pack bytes",

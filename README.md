@@ -38,9 +38,47 @@ clean.
 - **Shallow and filtered clones** — `depth=N` and `blob:none`
 - **Thin-pack handling** — chases delta bases the server withholds, which is
   what makes large shallow clones work
+- **Incremental fetch** � `fetch` into an existing repository names the commits it
+  already holds as `have` lines, so only the new objects come back; nothing new is
+  an `up_to_date` result, not an error
+- **Offline tests** � a loopback git server stands in for the remote
 - **Typed errors** — everything derives from `AiogitError`, each with a `kind`
 - **No API rate limits** — it is the git protocol, not the GitHub REST API
 - **Verified against real git** — tests compare against the `git` binary
+
+## Fetching into an existing repository
+
+```python
+from aiogit import fetch_or_raise
+
+result = await fetch_or_raise(url, Path("./clone"))
+if result.up_to_date:
+    print("nothing new")
+```
+
+The request lists the tips of `refs/remotes` and `refs/heads` and up to 255 of their newest ancestors as
+`have` lines, sends `.git/shallow` as `shallow` lines, and completes the thin pack from objects already on
+disk. `refs/remotes/origin/<branch>` and `FETCH_HEAD` move only after the pack is indexed and the new tip's
+commit and tree are readable. The local branch is fast-forwarded (and the working tree written) only when it is
+the branch `HEAD` names, has the remote branch's name and descends from the old tip; a diverged branch keeps
+its ref and files. `max_bytes`, `require_filter` and `filter_spec` apply as for `clone`.
+
+## Commit history and bundles
+
+```python
+from aiogit import rev_list
+
+async for commit in rev_list("./clone/.git", "HEAD", limit=10):
+    print(commit.oid, commit.message.splitlines()[0])
+```
+
+`rev_list` walks a local repository newest first, like `git rev-list`; tips and `stop_at` are revision names
+(`HEAD`, branches, tags, abbreviated ids), and a `.git/shallow` boundary ends the walk quietly.
+
+When a server advertises `bundle-uri`, `clone_with_bundle` downloads the bundles it lists (`list_bundles`,
+`fetch_bundle`, `apply_bundle`), then fetches only what they lack with their tips as `have` lines; a server
+without bundles gets a plain `clone`. The token goes to the repository's host only, and `max_bytes` bounds all
+downloads together.
 
 ## Error handling
 
@@ -106,6 +144,9 @@ await clone(url, dest, token="ghp_...")                                 # explic
 await clone(url, dest, auto_resolve_token=False, token=os.environ["T"]) # explicit only
 ```
 
+The token is resolved once per operation and the same one goes to every request of it (ref discovery, pack
+requests, blob-fill rounds, bundle clone), and only to the repository's host.
+
 A rejected token never locks you out of a public repository: if GitHub answers
 401/403, aiogit retries the request unauthenticated.
 
@@ -115,7 +156,7 @@ A rejected token never locks you out of a public repository: if GitHub answers
 aiogit ls-remote URL
 aiogit clone URL [DEST] [--depth N] [--filter blob:none] [--no-checkout] \
     [--max-bytes N] [--no-require-filter]
-aiogit fetch URL [DEST] [--depth N] [--no-checkout]
+aiogit fetch URL [DEST] [--depth N] [--no-checkout] [--max-bytes N] [--no-require-filter]
 aiogit clone-many urls.txt --dest DIR [--depth N] [--concurrency N]
 aiogit info [REPO]
 aiogit verify [REPO]       # fsck, status, and a file-vs-blob sample, via the real git
@@ -162,7 +203,7 @@ Requires Python 3.10+ and `aiohttp`.
 ## Tests
 
 ```bash
-python -m pytest tests/          # 48 tests
+python -m pytest                 # offline; see Testing below
 python verify_large.py           # clone git/git, check with real git
 ```
 
@@ -175,7 +216,8 @@ and list refs from a small git repository served over the smart HTTP protocol on
 `git_server` fixture in `tests/conftest.py`), and every other test has non-loopback name resolution and
 connections refused, so a stray network call fails instead of passing quietly. Tests marked
 `@pytest.mark.network` (a shallow clone from GitHub, which the fixture cannot vouch for) are skipped unless
-you pass `--network`:
+you pass `--network`. The fixture also serves the incremental-fetch tests: a test advances the server's repository by
+a commit and reads the request the server saw to prove the `have` lines were sent:
 
 ```bash
 python -m pytest              # offline

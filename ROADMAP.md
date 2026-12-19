@@ -7,13 +7,13 @@ Verified, not asserted. `python -m pytest tests/` is the reference, and
 
 - [x] Ref discovery over HTTP smart protocol (`ls_remote`)
 - [x] Clone: full, shallow (`depth`), filtered (`blob:none`)
-- [x] Fetch into an existing repository
+- [x] Fetch into an existing repository, incremental (`have` lines)
 - [x] Checkout a commit, with index written
 - [x] Protocol v2 `git-upload-pack`, incl. thin-pack base chasing
 - [x] Pack parsing, delta resolution (OFS and REF), index building
 - [x] Parallel batch operations
 - [x] Exception hierarchy: `AiogitError` and its leaves, each with a `kind`
-- [x] Test suite: several checked against real `git`; the CLI tests need no network
+- [x] Test suite: offline by default (loopback `git_server` fixture, `--network` opts in); several checked against real `git`
 
 Not implemented, and not close: commit, push, tag, branch creation, merge,
 `git://`, SSH. aiogit reads and materialises; it does not author history.
@@ -38,8 +38,8 @@ See CLI.md for the full reasoning. In order:
        (`tests/test_cli.py`)
 6. [x] `[project.scripts]` entry point: `aiogit = "aiogit.cli:main"`
 7. [x] `clone-many` and `fetch` commands. `clone` takes `--max-bytes` and
-       `--no-require-filter`; `fetch` does not, because `fetch` and
-       `fetch_or_raise` have no such parameters yet.
+       `--no-require-filter`; `fetch` takes `--max-bytes` and
+       `--no-require-filter` too.
 
 Exit codes are chosen from `AiogitError.kind` (`aiogit.cli._EXIT_BY_KIND`; a
 test fails if a new kind has no entry): 3 configuration, 4 transport, 5
@@ -50,7 +50,7 @@ local repository, 11 verify failed, 12 no git binary, 13 clone-many partial.
 
 - [x] Commit graph traversal (`rev-list` equivalent)
 - [x] Revision names for `rev_list` tips (`resolve_rev`: HEAD, branches, tags, packed-refs, abbreviated ids)
-- [ ] Incremental fetch against a local repository
+- [x] Incremental fetch against a local repository (`tests/test_incremental_fetch.py`)
 - [ ] Object writing, if authoring history ever becomes a goal
 - [x] Connection reuse: `GitProtocolV2Client` and `GitHTTPClient` take `session=` or `async with client:`; the capability advertisement is cached per client; `clone` and `fetch_pack_set` run over one session (`tests/test_connection_reuse.py`)
 

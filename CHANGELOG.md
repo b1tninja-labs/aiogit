@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Incremental `fetch` / `fetch_or_raise`: a fetch into an existing repository sends `have` lines for the tips of
+  `refs/remotes` and `refs/heads` and up to 255 of their ancestors, `shallow` lines from `.git/shallow`, and
+  completes the thin pack from local objects. A repository that already holds the remote HEAD makes no pack
+  request; `NativeGitResult.up_to_date` is set. `refs/remotes/origin/<branch>` and `FETCH_HEAD` are written only
+  after the pack is indexed and the tip's commit and tree are readable; the local branch only fast-forwards.
+- `filter_spec` on `fetch` and `fetch_or_raise`; `shallow_oids` on `GitProtocolV2Client.fetch`;
+  `aiogit.core.repository.refs.list_refs`; `aiogit.core.repository.incremental`.
 - `max_bytes` on `fetch`, `fetch_pack`, `fetch_pack_set`, `fetch_missing_blobs`, `clone`, `clone_or_raise` and
   `blobless_clone`: pack bytes (side-band channel 1) are counted as they arrive and the transfer aborts with
   `SizeLimitError` the moment the total passes it.
@@ -17,6 +24,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `max_bytes` aborts the download with `SizeLimitError`. Applying a bundle to a repository is not done here.
 - `FilterNotSupportedError`: a filtered fetch against a server that does not advertise `filter` now raises before any
   pack is requested. `require_filter=False` restores the old behaviour of dropping the filter and fetching in full.
+
+### Changed
+
+- `clone`, `clone_or_raise`, `clone_with_bundle` and `fetch_or_raise` resolve the token once and send that same
+  token on every request (ref discovery, pack requests, fill rounds, bundle clone), never to another host.
+  Before, only an explicit token reached the pack requests. `clone_or_raise` now shares one session and client.
+- `fetch_or_raise`: `object_count` is the number of objects that arrived, not the repository total; the local
+  branch is no longer overwritten unless the new tip is a fast-forward of it.
 
 ## [0.2.0] - 2026-12-15
 
