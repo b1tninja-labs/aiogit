@@ -13,7 +13,8 @@ sent only to that host: a bundle on another host is fetched without it.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field, replace
 from urllib.parse import ParseResult, urljoin, urlparse
 
 import aiohttp
@@ -24,6 +25,7 @@ from ...errors import (
     UnsupportedSchemeError,
     translate,
 )
+from ..transport.guarded import GuardedResponse, HttpPolicy, guarded_request
 from .pkt_line import FLUSH_PKT, PktLineReader, PktLineResult, encode_pkt
 from .upload_pack import AGENT, GitProtocolV2Client
 
@@ -100,6 +102,40 @@ def _parse_uri(uri: str) -> ParseResult:
         return urlparse(uri)
     except ValueError as exc:
         raise ProtocolError(f"{uri[:200]!r} is not a usable URI ({exc})", url=uri[:200]) from None
+
+
+def _bundle_policy(policy: HttpPolicy | None) -> HttpPolicy:
+    """The policy a bundle or bundle-list download runs under: ``policy`` (default :class:`HttpPolicy`) with
+    cross-host redirects allowed.
+
+    A bundle usually lives on another host than the repository (``git.kernel.org`` advertises ``cdn.kernel.org``),
+    and a redirect from a bundle host to its CDN is the same arrangement, so :attr:`HttpPolicy.allow_cross_host_redirects`
+    is on whatever the caller's policy says. Everything else in the policy applies: the redirect count, the decoded
+    size cap, the read timeout, and no redirect from ``https`` to ``http`` unless ``allow_insecure_redirects``.
+    ``Authorization`` is never sent to a host other than the repository's: this module sends it only when the URI is
+    on the repository's host, and :func:`guarded_request` drops it on a redirect to any other origin.
+    """
+    return replace(policy or HttpPolicy(), allow_cross_host_redirects=True)
+
+
+def _refuse_downgrade(uri: str, repo_url: str | None, policy: HttpPolicy) -> None:
+    """Refuse a bundle URI on ``http`` when the repository is on ``https``: an advertised URI may name another host
+    but not a weaker transport, unless ``policy.allow_insecure_redirects``."""
+    if (
+        repo_url
+        and not policy.allow_insecure_redirects
+        and _parse_uri(repo_url).scheme == "https"
+        and _parse_uri(uri).scheme == "http"
+    ):
+        raise ProtocolError(
+            f"the repository is on https but {uri} is on http; set HttpPolicy.allow_insecure_redirects to allow it",
+            url=uri,
+        )
+
+
+async def _chunks(resp: GuardedResponse) -> AsyncIterator[bytes]:
+    while chunk := await resp.content.read(_CHUNK):
+        yield bytes(chunk)
 
 
 def _check_line(line: str, number: int, max_lines: int | None, max_line_bytes: int | None) -> None:
@@ -271,8 +307,11 @@ async def fetch_bundle_list(
     timeout: int = 60,
     token: str | None = None,
     repo_url: str | None = None,
+    policy: HttpPolicy | None = None,
 ) -> BundleList:
     """Download a bundle list file (small text; capped by ``max_bytes``) and parse it.
+
+    The request runs under ``policy`` with cross-host redirects allowed (see :func:`_bundle_policy`).
 
     The server's ``bundle-uri`` answer may point at one of these instead of at a bundle. Entries whose ``uri`` is
     itself a list are not followed here; the caller decides.
@@ -282,21 +321,23 @@ async def fetch_bundle_list(
         raise UnsupportedSchemeError(
             f"bundle list URI scheme {parsed.scheme!r} is not supported", url=uri
         )
+    guard = _bundle_policy(policy)
+    _refuse_downgrade(uri, repo_url, guard)
     headers = {"User-Agent": AGENT}
     if token and repo_url and urlparse(repo_url).netloc == parsed.netloc:
         headers["Authorization"] = f"Bearer {token}"
     received = bytearray()
     try:
         async with aiohttp.ClientSession() as session:
-            async with session.get(
-                uri, headers=headers, timeout=aiohttp.ClientTimeout(total=timeout)
+            async with guarded_request(
+                session, "GET", uri, headers=headers, timeout=timeout, policy=guard
             ) as resp:
                 if resp.status != 200:
                     raise ProtocolError(
                         f"the bundle list answered HTTP {resp.status}", url=uri, status=resp.status
                     )
                 _refuse_early(resp, max_bytes, uri, "bundle list")
-                async for chunk in resp.content.iter_chunked(_CHUNK):
+                async for chunk in _chunks(resp):
                     received.extend(chunk)
                     if len(received) > max_bytes:
                         raise SizeLimitError(
@@ -316,8 +357,12 @@ async def list_bundles(
     max_lines: int | None = DEFAULT_MAX_LIST_LINES,
     max_response_bytes: int | None = DEFAULT_MAX_LIST_TEXT_BYTES,
     max_line_bytes: int | None = DEFAULT_MAX_LIST_LINE_BYTES,
+    policy: HttpPolicy | None = None,
 ) -> BundleList:
     """Send the ``bundle-uri`` command and return what the server lists.
+
+    The request goes to the repository, so it runs under ``policy`` as given (default: the client's own policy),
+    with no cross-host allowance added.
 
     The answer is read with bounds: more than ``max_lines`` lines, ``max_response_bytes`` bytes in all, or a line
     over ``max_line_bytes`` raises :class:`SizeLimitError` while reading. ``None`` lifts a bound.
@@ -343,8 +388,14 @@ async def list_bundles(
                 "User-Agent": AGENT,
                 **client._auth_headers(),
             }
-            async with session.post(
-                url, data=body, headers=headers, timeout=aiohttp.ClientTimeout(total=client.timeout)
+            async with guarded_request(
+                session,
+                "POST",
+                url,
+                data=body,
+                headers=headers,
+                timeout=client.timeout,
+                policy=policy or client.policy,
             ) as resp:
                 if resp.status != 200:
                     raise ProtocolError(
@@ -386,8 +437,12 @@ async def fetch_bundle(
     repo_url: str | None = None,
     max_bundle_bytes: int | None = None,
     max_download_bytes: int | None = DEFAULT_MAX_DOWNLOAD_BYTES,
+    policy: HttpPolicy | None = None,
 ) -> Bundle:
     """Download one bundle and parse it. Only ``https`` (or ``http``) URIs are accepted.
+
+    The request runs under ``policy`` with cross-host redirects allowed (see :func:`_bundle_policy`); an ``http``
+    URI for an ``https`` ``repo_url`` is refused.
 
     ``max_bytes`` bounds the download: the stream is aborted with :class:`SizeLimitError` as soon as the bytes
     received pass it. ``max_bundle_bytes`` is a second bound for this one bundle (the smaller of the two applies).
@@ -401,21 +456,23 @@ async def fetch_bundle(
         raise UnsupportedSchemeError(
             f"bundle URI scheme {parsed.scheme!r} is not supported; only http and https", url=uri
         )
+    guard = _bundle_policy(policy)
+    _refuse_downgrade(uri, repo_url, guard)
     headers = {"User-Agent": AGENT}
     if token and repo_url and urlparse(repo_url).netloc == parsed.netloc:
         headers["Authorization"] = f"Bearer {token}"
     received = bytearray()
     try:
         async with aiohttp.ClientSession() as session:
-            async with session.get(
-                uri, headers=headers, timeout=aiohttp.ClientTimeout(total=timeout)
+            async with guarded_request(
+                session, "GET", uri, headers=headers, timeout=timeout, policy=guard
             ) as resp:
                 if resp.status != 200:
                     raise ProtocolError(
                         f"the bundle answered HTTP {resp.status}", url=uri, status=resp.status
                     )
                 _refuse_early(resp, bound, uri, "bundle")
-                async for chunk in resp.content.iter_chunked(_CHUNK):
+                async for chunk in _chunks(resp):
                     received.extend(chunk)
                     if bound is not None and len(received) > bound:
                         raise SizeLimitError(
@@ -433,9 +490,11 @@ def _tighter(a: int | None, b: int | None) -> int | None:
     return b if a is None else a if b is None else min(a, b)
 
 
-def _refuse_early(resp: aiohttp.ClientResponse, limit: int | None, uri: str, what: str) -> None:
-    """Raise :class:`SizeLimitError` from the response headers alone when ``Content-Length`` exceeds ``limit``."""
-    length = resp.content_length
+def _refuse_early(resp: GuardedResponse, limit: int | None, uri: str, what: str) -> None:
+    """Raise :class:`SizeLimitError` from the response headers alone when ``Content-Length`` exceeds ``limit``
+    (``None``: no bound, nothing is refused)."""
+    raw = resp.headers.get("Content-Length", "")
+    length = int(raw) if raw.isdigit() else None
     if limit is not None and length is not None and length > limit:
         raise SizeLimitError(
             f"the {what} is larger than the {limit} bytes allowed (its Content-Length is {length}); "
@@ -460,6 +519,7 @@ async def fetch_bundle_or_list(
     self_contained_only: bool = False,
     max_bundle_bytes: int | None = None,
     max_download_bytes: int | None = DEFAULT_MAX_DOWNLOAD_BYTES,
+    policy: HttpPolicy | None = None,
 ) -> Bundle | BundleList | DeclinedBundle:
     """Download what a ``bundle-uri`` entry points at, which may be a bundle file or a bundle list file.
 
@@ -470,6 +530,10 @@ async def fetch_bundle_or_list(
     :class:`DeclinedBundle` is returned. The token goes to the repository's host only. ``received_bytes`` on the
     result is exact. ``max_download_bytes`` (off by default) is a ceiling on a bundle
     when neither ``max_bytes`` nor ``max_bundle_bytes`` is tighter.
+
+    The request runs under ``policy`` with
+    cross-host redirects allowed (see :func:`_bundle_policy`); an ``http`` URI for an ``https`` ``repo_url`` is
+    refused.
     """
     bundle_bound = _tighter(max_bundle_bytes, max_download_bytes)
     parsed = _parse_uri(uri)
@@ -477,6 +541,8 @@ async def fetch_bundle_or_list(
         raise UnsupportedSchemeError(
             f"bundle URI scheme {parsed.scheme!r} is not supported; only http and https", url=uri
         )
+    guard = _bundle_policy(policy)
+    _refuse_downgrade(uri, repo_url, guard)
     headers = {"User-Agent": AGENT}
     if token and repo_url and urlparse(repo_url).netloc == parsed.netloc:
         headers["Authorization"] = f"Bearer {token}"
@@ -486,8 +552,8 @@ async def fetch_bundle_or_list(
     scan_from = 0
     try:
         async with aiohttp.ClientSession() as session:
-            async with session.get(
-                uri, headers=headers, timeout=aiohttp.ClientTimeout(total=timeout)
+            async with guarded_request(
+                session, "GET", uri, headers=headers, timeout=timeout, policy=guard
             ) as resp:
                 if resp.status != 200:
                     raise ProtocolError(
@@ -499,7 +565,7 @@ async def fetch_bundle_or_list(
                     uri,
                     "download",
                 )
-                async for chunk in resp.content.iter_chunked(_CHUNK):
+                async for chunk in _chunks(resp):
                     received.extend(chunk)
                     if not kind and len(received) >= len(_BUNDLE_V2):
                         kind = "bundle" if is_bundle_file(bytes(received)) else "list"

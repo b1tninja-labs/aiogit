@@ -19,7 +19,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   incrementally, and an optional `read_timeout` beside the total timeout. A `Content-Encoding` other than
   `gzip`, `deflate` or `identity`, a corrupt or truncated compressed body, and a refused redirect are
   `ProtocolError`. Redirects were followed by `aiohttp` to any host, up to ten, and a bomb was inflated unbounded.
-  The bundle download paths do not use it yet.
+  Bundle downloads use it too (see below).
+- `policy: HttpPolicy | None = None` (keyword-only) on `list_bundles`, `fetch_bundle`, `fetch_bundle_list` and
+  `fetch_bundle_or_list`: their four requests went straight to `aiohttp`, so redirects (ten, to any host, even
+  https to http) and `gzip` inflation were unbounded. They now go through `guarded_request`. A bundle may live on
+  another host than the repository (`git.kernel.org` advertises `cdn.kernel.org`), so the three bundle and
+  list downloads allow cross-host redirects whatever `policy` says; the rest of the policy applies, an `http`
+  bundle URI for an `https` `repo_url` is `ProtocolError` unless `allow_insecure_redirects`, and `Authorization`
+  goes only to the repository's host and is dropped on any redirect to another origin. `list_bundles` talks to
+  the repository, so it uses `policy` or the client's own, with no cross-host allowance.
 
 ### Fixed
 
