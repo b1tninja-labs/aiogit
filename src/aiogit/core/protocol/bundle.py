@@ -12,8 +12,9 @@ sent only to that host: a bundle on another host is fetched without it.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
-from urllib.parse import urljoin, urlparse
+from urllib.parse import ParseResult, urljoin, urlparse
 
 import aiohttp
 
@@ -29,6 +30,7 @@ from .upload_pack import AGENT, GitProtocolV2Client
 _BUNDLE_V2 = b"# v2 git bundle\n"
 _BUNDLE_V3 = b"# v3 git bundle\n"
 _CHUNK = 64 * 1024
+_OID_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 
 
 @dataclass
@@ -83,6 +85,14 @@ class Bundle:
         return self.capabilities.get("filter") or None
 
 
+def _parse_uri(uri: str) -> ParseResult:
+    """``urlparse(uri)``, with the ``ValueError`` it raises for ``http://[::1`` turned into :class:`ProtocolError`."""
+    try:
+        return urlparse(uri)
+    except ValueError as exc:
+        raise ProtocolError(f"{uri[:200]!r} is not a usable URI ({exc})", url=uri[:200]) from None
+
+
 def parse_bundle_list(lines: list[str]) -> BundleList:
     """Turn ``key=value`` lines (``bundle.version=1``, ``bundle.<id>.uri=...``) into a :class:`BundleList`.
 
@@ -113,6 +123,15 @@ def parse_bundle_list(lines: list[str]) -> BundleList:
     return result
 
 
+def _bundle_oid(oid: str, line: str) -> str:
+    """``oid`` if it is a full hex object id, else :class:`ProtocolError`; a bundle's ids become paths and ref files."""
+    if not _OID_RE.match(oid):
+        raise ProtocolError(
+            f"the bundle header has {line[:80]!r}, which does not start with an object id"
+        )
+    return oid
+
+
 def parse_bundle_header(data: bytes) -> tuple[int, dict[str, str], dict[str, str], list[str], int]:
     """Parse a bundle's text header: ``(version, capabilities, refs, prerequisites, offset_of_the_pack)``.
 
@@ -141,10 +160,10 @@ def parse_bundle_header(data: bytes) -> tuple[int, dict[str, str], dict[str, str
             key, _, value = line[1:].partition("=")
             capabilities[key] = value
         elif line.startswith("-"):
-            prerequisites.append(line[1:].split(" ", 1)[0])
+            prerequisites.append(_bundle_oid(line[1:].split(" ", 1)[0], line))
         else:
             oid, _, name = line.partition(" ")
-            refs[name] = oid
+            refs[name] = _bundle_oid(oid, line)
 
 
 def parse_bundle(data: bytes) -> Bundle:
@@ -193,7 +212,12 @@ def parse_bundle_list_file(text: str, base_uri: str) -> BundleList:
         if section == "":
             result.settings[key] = value
         elif key == "uri":
-            entries[section].uri = urljoin(base_uri, value)
+            try:
+                entries[section].uri = urljoin(base_uri, value)
+            except ValueError as exc:
+                raise ProtocolError(
+                    f"the bundle list names {value[:200]!r}, which is not a usable URI ({exc})"
+                ) from None
         else:
             entries[section].extra[key] = value
     result.bundles = [entries[i] for i in order if entries[i].uri]
@@ -213,7 +237,7 @@ async def fetch_bundle_list(
     The server's ``bundle-uri`` answer may point at one of these instead of at a bundle. Entries whose ``uri`` is
     itself a list are not followed here; the caller decides.
     """
-    parsed = urlparse(uri)
+    parsed = _parse_uri(uri)
     if parsed.scheme not in ("http", "https"):
         raise UnsupportedSchemeError(
             f"bundle list URI scheme {parsed.scheme!r} is not supported", url=uri
@@ -309,7 +333,7 @@ async def fetch_bundle(
     ``repo_url``. The result's ``received_bytes`` is the exact size of the file.
     """
     bound = _tighter(max_bytes, max_bundle_bytes)
-    parsed = urlparse(uri)
+    parsed = _parse_uri(uri)
     if parsed.scheme not in ("http", "https"):
         raise UnsupportedSchemeError(
             f"bundle URI scheme {parsed.scheme!r} is not supported; only http and https", url=uri
@@ -382,7 +406,7 @@ async def fetch_bundle_or_list(
     :class:`DeclinedBundle` is returned. The token goes to the repository's host only. ``received_bytes`` on the
     result is exact.
     """
-    parsed = urlparse(uri)
+    parsed = _parse_uri(uri)
     if parsed.scheme not in ("http", "https"):
         raise UnsupportedSchemeError(
             f"bundle URI scheme {parsed.scheme!r} is not supported; only http and https", url=uri
@@ -393,6 +417,7 @@ async def fetch_bundle_or_list(
     received = bytearray()
     kind = ""  # "", "bundle" or "list" once sniffed
     header_checked = False
+    scan_from = 0
     try:
         async with aiohttp.ClientSession() as session:
             async with session.get(
@@ -432,7 +457,10 @@ async def fetch_bundle_or_list(
                             url=uri,
                         )
                     if kind == "bundle" and self_contained_only and not header_checked:
-                        end = received.find(b"\n\n")
+                        # resume where the last chunk stopped: searching from the start made a header that
+                        # never ends cost time quadratic in its size
+                        end = received.find(b"\n\n", scan_from)
+                        scan_from = max(len(received) - 1, 0)
                         if end >= 0:
                             header_checked = True
                             prerequisites = parse_bundle_header(bytes(received[: end + 2]))[3]

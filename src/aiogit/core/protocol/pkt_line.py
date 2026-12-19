@@ -32,6 +32,14 @@ MAX_pkt_LINE = 65520
 MAX_pkt_PAYLOAD = MAX_pkt_LINE - 4  # 65516 payload bytes
 
 
+_HEX = frozenset(b"0123456789abcdefABCDEF")
+
+
+def _is_hex4(header: bytes) -> bool:
+    """True when ``header`` is exactly four hex digits (``int(..., 16)`` alone also takes ``0x``, signs, blanks)."""
+    return len(header) == 4 and all(b in _HEX for b in header)
+
+
 class PktLineResult(Enum):
     """Why a pkt-line read stopped producing payload."""
 
@@ -66,7 +74,14 @@ class PktLineReader:
 
         try:
             header = await self.reader.readexactly(4)
-        except (asyncio.IncompleteReadError, ValueError):
+        except asyncio.IncompleteReadError as exc:
+            self._eof = True
+            if exc.partial:
+                raise CorruptDataError(
+                    f"truncated pkt-line header: {len(exc.partial)} of 4 bytes before the stream ended"
+                ) from None
+            return PktLineResult.EOF
+        except ValueError:
             self._eof = True
             return PktLineResult.EOF
 
@@ -80,11 +95,10 @@ class PktLineReader:
             self._eof = True
             return PktLineResult.EOF
 
-        try:
-            length = int(header, 16)
-        except ValueError:
+        if not _is_hex4(header):
             self._eof = True
-            return PktLineResult.EOF
+            raise CorruptDataError(f"invalid pkt-line length prefix: {header!r}")
+        length = int(header, 16)
 
         if length < 4 or length > MAX_pkt_LINE:
             raise CorruptDataError(f"invalid pkt-line length: {length}")
@@ -93,7 +107,14 @@ class PktLineReader:
             # An empty payload packet; nothing more to read.
             return PktLineResult.DATA
 
-        self.last_payload = await self.reader.readexactly(length - 4)
+        try:
+            self.last_payload = await self.reader.readexactly(length - 4)
+        except asyncio.IncompleteReadError as exc:
+            self._eof = True
+            raise CorruptDataError(
+                f"truncated pkt-line: {len(exc.partial)} of {length - 4} payload bytes "
+                "before the stream ended"
+            ) from None
         return PktLineResult.DATA
 
     async def read_pkt_line(self) -> bytes | None:

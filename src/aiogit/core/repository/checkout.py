@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import stat
 import struct
 import zlib
@@ -53,6 +54,25 @@ _FILE_MODES = {MODE_BLOB, MODE_EXEC, MODE_SYMLINK}
 EMPTY_BLOB_OID = "e69de29bb2d1d6434b8b5ae96ce6502e1be9d9c4"
 # The same object in a SHA-256 repository.
 EMPTY_BLOB_OID_SHA256 = empty_blob_oid("sha256")
+
+# A tree nested deeper than this, or holding more entries than this once every subtree is counted, is refused.
+# Real repositories stay far below both; a hostile one can reach either with a few small objects, because a loose
+# object is not checked against its name and one tree may be named by many entries.
+MAX_TREE_DEPTH = 256
+MAX_TREE_ENTRIES = 2_000_000
+
+
+def _safe_component(name: str) -> bool:
+    """False for a path component that would leave the working tree or reach into ``.git`` when written."""
+    if name in ("", ".", "..") or "\0" in name or "/" in name:
+        return False
+    if os.name == "nt" and ("\\" in name or ":" in name):
+        return False
+    return name.rstrip(". ").casefold() != ".git"
+
+
+_OID_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
+_HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
 
 
 @dataclass
@@ -125,15 +145,20 @@ class ObjectExtractor:
         if not path.exists():
             return None
         try:
-            raw = zlib.decompress(path.read_bytes())
+            # The header names the body's size, so inflate the header first and then no more than that: a
+            # deflate bomb stored as a loose object stops at what it declares.
+            inflater = zlib.decompressobj()
+            head = inflater.decompress(path.read_bytes(), 64)
+            # Split at the first NUL: everything before it is "<type> <length>".
+            nul = head.find(b"\0")
+            if nul == -1:
+                return head if inflater.eof else None
+            declared = int(head[:nul].split(b" ")[1])
+            body = head[nul + 1 :]
+            body += inflater.decompress(inflater.unconsumed_tail, max(declared - len(body), 0) + 1)
         except Exception:
             return None
-
-        # Split at the first NUL: everything before it is "<type> <length>".
-        nul = raw.find(b"\0", 0, 64)
-        if nul == -1:
-            return raw
-        return raw[nul + 1 :]
+        return body if len(body) <= declared else None
 
     def _pack_sets(self) -> list[ObjectSet]:
         """Resolved object tables, one per pack, cached after first use.
@@ -184,6 +209,8 @@ class ObjectExtractor:
         # it without any pack containing it.
         if oid == empty_blob_oid(self.algo):
             return b""
+        if not _OID_RE.match(oid):
+            return None
 
         data = self._loose_object(oid)
         if data is not None:
@@ -273,7 +300,12 @@ class ObjectExtractor:
         header = data.split(b"\n\n", 1)[0]
         for line in header.split(b"\n"):
             if line.startswith(b"tree "):
-                return line[5:].decode("ascii").strip()
+                tree = line[5:].decode("ascii", "replace").strip()
+                if not _HEX_RE.match(tree):
+                    raise CorruptDataError(
+                        f"commit names {tree[:80]!r} as its tree, which is not an object id"
+                    )
+                return tree
         return None
 
     # ------------------------------------------------------------------
@@ -331,13 +363,39 @@ class ObjectExtractor:
 
         return entries
 
-    async def _collect_tree(self, tree_oid: str, prefix: str, out: list[TreeEntry]) -> None:
-        """Every entry under a tree, each named by its full path from the root."""
-        for entry in await self.extract_tree(tree_oid):
+    async def _collect_tree(
+        self,
+        tree_oid: str,
+        prefix: str,
+        out: list[TreeEntry],
+        above: tuple[str, ...] = (),
+        memo: dict[str, list[TreeEntry]] | None = None,
+    ) -> None:
+        """Every entry under a tree, each named by its full path from the root.
+
+        ``memo`` keeps each tree's parsed entries, so a tree that many entries name is read from disk once.
+        """
+        if memo is None:
+            memo = {}
+        if tree_oid in above:
+            raise CorruptDataError(f"tree {tree_oid} contains itself")
+        if len(above) >= MAX_TREE_DEPTH:
+            raise CorruptDataError(
+                f"trees are nested more than {MAX_TREE_DEPTH} deep at {prefix!r}"
+            )
+        if tree_oid not in memo:
+            memo[tree_oid] = await self.extract_tree(tree_oid)
+        for entry in memo[tree_oid]:
+            if not _safe_component(entry.name):
+                raise CorruptDataError(
+                    f"tree {tree_oid} has an entry named {entry.name!r}, which cannot be checked out"
+                )
             rel = f"{prefix}{entry.name}" if prefix else entry.name
             out.append(_with_path(entry, rel))
+            if len(out) > MAX_TREE_ENTRIES:
+                raise CorruptDataError(f"the tree holds more than {MAX_TREE_ENTRIES} entries")
             if entry.is_tree:
-                await self._collect_tree(entry.oid, rel + "/", out)
+                await self._collect_tree(entry.oid, rel + "/", out, (*above, tree_oid), memo)
 
     async def _write_entry(
         self, dest: Path, rel: str, entry: TreeEntry, before: TreeEntry | None
@@ -784,6 +842,8 @@ def read_index(git_dir: Path, algo: str | None = None) -> dict[str, TreeEntry] |
         if nul == -1:
             return None
         name = data[cursor:nul].decode("utf-8", errors="surrogateescape")
+        if not all(_safe_component(part) for part in name.split("/")):
+            return None
         kind = mode & 0o170000
         if kind == 0o120000:
             tree_mode = MODE_SYMLINK

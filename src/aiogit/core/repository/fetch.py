@@ -103,7 +103,7 @@ class ObjectSet:
                     continue
                 set_.add(pi, entry.offset, entry.obj_type, entry.data)
 
-        # Then resolve deltas, repeating passes until nothing new resolves.
+        # Then resolve deltas, each as soon as its base exists.
         #
         # One pass in offset order is not enough. An OFS_DELTA's base is at a
         # lower offset, so a chain resolves in one pass -- but a REF_DELTA's
@@ -111,35 +111,48 @@ class ObjectSet:
         # pack, so a single sweep leaves those entries unresolved and they are
         # simply skipped. That is how 58 objects ended up with a body that
         # hashed to something git did not expect.
-        progress = True
-        while progress:
-            progress = False
-            for pi, entries in enumerate(all_entries):
-                for entry in _resolve_order(entries):
-                    if (pi, entry.offset) in set_.resolved:
-                        continue
-                    if entry.obj_type not in (OBJ_OFS_DELTA, OBJ_REF_DELTA):
-                        continue
+        #
+        # Sweeping again until nothing changes fixes that but costs one full
+        # sweep per link of a chain stored back to front: a hostile pack of n
+        # such REF_DELTAs took n*n steps. So an entry whose base is missing waits
+        # under the base's name and is released when that base is added.
+        ready: list[tuple[int, _PackEntry]] = []
+        waiting: dict[tuple[int, int] | bytes, list[tuple[int, _PackEntry]]] = {}
+        for pi, entries in enumerate(all_entries):
+            for entry in _resolve_order(entries):
+                if entry.obj_type not in (OBJ_OFS_DELTA, OBJ_REF_DELTA):
+                    continue
+                if set_.base_for(pi, entry) is not None:
+                    ready.append((pi, entry))
+                elif entry.obj_type == OBJ_OFS_DELTA:
+                    if entry.base_offset is not None:
+                        waiting.setdefault((pi, entry.base_offset), []).append((pi, entry))
+                elif entry.base_oid is not None:
+                    waiting.setdefault(entry.base_oid, []).append((pi, entry))
 
-                    base = set_.base_for(pi, entry)
-                    if base is None:
-                        continue
-
-                    base_type, base_body = base
-                    raw = _apply_delta(base_body, entry.data)
-                    set_.add(pi, entry.offset, base_type, raw)
-                    progress = True
+        while ready:
+            pi, entry = ready.pop()
+            if (pi, entry.offset) in set_.resolved:
+                continue
+            base = set_.base_for(pi, entry)
+            if base is None:
+                continue
+            base_type, base_body = base
+            oid = set_.add(pi, entry.offset, base_type, _apply_delta(base_body, entry.data))
+            ready.extend(waiting.pop((pi, entry.offset), ()))
+            ready.extend(waiting.pop(oid, ()))
 
         return set_
 
-    def add(self, pi: int, offset: int, obj_type: int, body: bytes) -> None:
+    def add(self, pi: int, offset: int, obj_type: int, body: bytes) -> bytes:
+        """Record a reconstructed entry and return its object id."""
         self.resolved[(pi, offset)] = (obj_type, body)
         # An OID names exactly one object, so whichever reconstruction produced
         # it is authoritative. setdefault keeps the first, which is fine because
         # resolution now happens in dependency order.
-        self.objects.setdefault(
-            _hash_object(_git_type(obj_type), body, self.algo), (obj_type, body)
-        )
+        oid = _hash_object(_git_type(obj_type), body, self.algo)
+        self.objects.setdefault(oid, (obj_type, body))
+        return oid
 
     def base_for(self, pi: int, entry: _PackEntry) -> tuple[int, bytes] | None:
         """Look up the base object an entry deltas against."""
@@ -257,43 +270,55 @@ def _walk_pack_entries(pack_data: bytes, algo: str = DEFAULT_FORMAT) -> list[_Pa
     """
     if pack_data[:4] != b"PACK":
         raise CorruptDataError("not a pack file")
+    if len(pack_data) < 12:
+        raise CorruptDataError("truncated pack: the header is cut short")
 
     version, num_objects = struct.unpack(">II", pack_data[4:12])
     if version not in (2, 3):
         raise CorruptDataError(f"unsupported pack version {version}")
+    # An entry is at least a type byte and the 8 bytes of an empty zlib stream.
+    if num_objects > (len(pack_data) - 12) // _MIN_ENTRY:
+        raise CorruptDataError(
+            f"the pack header claims {num_objects} objects but only {len(pack_data)} bytes follow it"
+        )
 
     entries: list[_PackEntry] = []
     pos = 12
 
     for _ in range(num_objects):
         start = pos
-        header = pack_data[pos]
-        pos += 1
-
-        obj_type = (header >> 4) & 0x07
-        size = header & 0x0F
-        shift = 4
-        while header & 0x80:
+        try:
             header = pack_data[pos]
             pos += 1
-            size |= (header & 0x7F) << shift
-            shift += 7
 
-        base_offset: int | None = None
-        base_oid: bytes | None = None
-        if obj_type == OBJ_OFS_DELTA:
-            # The negative offset is a variable-length integer. Read it and
-            # advance past it in one step: reading the value and then skipping
-            # the same bytes again leaves the stream misaligned, which corrupts
-            # every following entry.
-            neg, pos = _read_ofs_delta_offset(pack_data, pos)
-            base_offset = start - neg
-        elif obj_type == OBJ_REF_DELTA:
-            width = raw_len(algo)
-            base_oid = pack_data[pos : pos + width]
-            pos += width
+            obj_type = (header >> 4) & 0x07
+            size = header & 0x0F
+            shift = 4
+            while header & 0x80:
+                header = pack_data[pos]
+                pos += 1
+                size |= (header & 0x7F) << shift
+                shift += 7
 
-        body, pos = _read_deflated(pack_data, pos)
+            base_offset: int | None = None
+            base_oid: bytes | None = None
+            if obj_type == OBJ_OFS_DELTA:
+                # The negative offset is a variable-length integer. Read it and
+                # advance past it in one step: reading the value and then skipping
+                # the same bytes again leaves the stream misaligned, which corrupts
+                # every following entry.
+                neg, pos = _read_ofs_delta_offset(pack_data, pos)
+                base_offset = start - neg
+            elif obj_type == OBJ_REF_DELTA:
+                width = raw_len(algo)
+                base_oid = pack_data[pos : pos + width]
+                pos += width
+        except IndexError:
+            raise CorruptDataError(
+                f"truncated pack: the entry at offset {start} is cut short"
+            ) from None
+
+        body, pos = _read_deflated(pack_data, pos, size)
         entries.append(
             _PackEntry(
                 offset=start,
@@ -330,8 +355,13 @@ def _read_ofs_delta_offset(data: bytes, pos: int) -> tuple[int, int]:
 # scanned all the bytes after it. Chunked feeding makes the walk linear.
 _DEFLATE_CHUNK = 1 << 16
 
+# The smallest pack entry: a type byte and the shortest zlib stream (header, an empty block, Adler-32).
+_MIN_ENTRY = 9
+# DEFLATE cannot expand more than about 1032:1; a declared size above this multiple of the bytes available is a lie.
+_MAX_INFLATE_RATIO = 1100
 
-def _read_deflated(data: bytes, pos: int) -> tuple[bytes, int]:
+
+def _read_deflated(data: bytes, pos: int, expected: int | None = None) -> tuple[bytes, int]:
     """Inflate one entry's payload, returning it and the new position.
 
     Pack entries are zlib-wrapped DEFLATE, not raw DEFLATE: a git-written pack
@@ -348,18 +378,34 @@ def _read_deflated(data: bytes, pos: int) -> tuple[bytes, int]:
     assume a fixed size -- the boundary has to come from here rather than from
     the next entry's offset, because delta headers and large size varints shift
     that boundary.
+
+    ``expected`` is the size the entry's header declares for the inflated payload. Output is capped there, so a
+    deflate bomb stops at the declared size instead of filling memory. A stream that ends short of it is let
+    through, as hand-built packs in the wild declare sizes loosely. Without it the payload is unbounded.
     """
     decompressor = zlib.decompressobj()
     out = bytearray()
     consumed = 0
     end = len(data)
+    if expected is not None and expected > (end - pos) * _MAX_INFLATE_RATIO:
+        raise CorruptDataError(
+            f"a pack entry declares {expected} bytes but only {end - pos} compressed bytes remain"
+        )
     while True:
         chunk = data[pos + consumed : min(pos + consumed + _DEFLATE_CHUNK, end)]
         if not chunk:
             # Ran off the end of the data before the stream completed: a
             # truncated pack.
             raise CorruptDataError("truncated pack entry: deflate stream incomplete")
-        out.extend(decompressor.decompress(chunk))
+        room = 0 if expected is None else expected - len(out) + 1  # 0 means no limit
+        try:
+            out.extend(decompressor.decompress(chunk, room))
+        except zlib.error as exc:
+            raise CorruptDataError(f"corrupt deflate stream in a pack entry: {exc}") from None
+        if expected is not None and len(out) > expected:
+            raise CorruptDataError(
+                f"a pack entry inflates to more than the {expected} bytes its header declares"
+            )
         if decompressor.eof:
             # The stream ended inside this chunk; unused_data holds the rest.
             return bytes(out), pos + consumed + len(chunk) - len(decompressor.unused_data)
@@ -378,42 +424,63 @@ def _apply_delta(base: bytes, delta: bytes) -> bytes:
             f"delta was made against a {src_size}-byte base but the base is {len(base)} bytes"
         )
 
-    out = bytearray()
-    while pos < len(delta):
-        cmd = delta[pos]
-        pos += 1
+    # Every opcode is at least one byte and yields at most 0x10000, so a larger declared target is a lie
+    # that would otherwise only be caught after the output was built.
+    if target_size > len(delta) * 0x10000:
+        raise CorruptDataError(
+            f"a {len(delta)}-byte delta cannot produce the {target_size} bytes it declares"
+        )
 
-        if cmd & 0x80:
-            # Copy from base. The operand bytes are little-endian, and each
-            # byte's weight is fixed by the *bit* index that selected it, not by
-            # how many bytes were consumed before it. That distinction matters
-            # whenever the opcode's bits are not contiguous: 0x95 selects bits
-            # 0 and 2, so the second byte is worth 1<<16, not 1<<8.
-            #
-            # Shifting per byte consumed instead gives a smaller offset and a
-            # silently wrong reconstruction -- the output length still matches
-            # the delta's target size, so nothing looks obviously broken.
-            # Confirmed against the server: for opcode 0x95 the per-bit reading
-            # yields an object the repository contains, and the per-byte reading
-            # yields one it does not.
-            offset = 0
-            for i in range(4):
-                if cmd & (1 << i):
-                    offset |= delta[pos] << (8 * i)
-                    pos += 1
-            size = 0
-            for i in range(3):
-                if cmd & (1 << (4 + i)):
-                    size |= delta[pos] << (8 * i)
-                    pos += 1
-            if size == 0:
-                size = 0x10000
-            out.extend(base[offset : offset + size])
-        elif cmd:
-            # Insert literal.
-            out.extend(delta[pos : pos + cmd])
-            pos += cmd
-        # cmd == 0 is reserved.
+    out = bytearray()
+    try:
+        while pos < len(delta):
+            cmd = delta[pos]
+            pos += 1
+
+            if cmd & 0x80:
+                # Copy from base. The operand bytes are little-endian, and each
+                # byte's weight is fixed by the *bit* index that selected it, not by
+                # how many bytes were consumed before it. That distinction matters
+                # whenever the opcode's bits are not contiguous: 0x95 selects bits
+                # 0 and 2, so the second byte is worth 1<<16, not 1<<8.
+                #
+                # Shifting per byte consumed instead gives a smaller offset and a
+                # silently wrong reconstruction -- the output length still matches
+                # the delta's target size, so nothing looks obviously broken.
+                # Confirmed against the server: for opcode 0x95 the per-bit reading
+                # yields an object the repository contains, and the per-byte reading
+                # yields one it does not.
+                offset = 0
+                for i in range(4):
+                    if cmd & (1 << i):
+                        offset |= delta[pos] << (8 * i)
+                        pos += 1
+                size = 0
+                for i in range(3):
+                    if cmd & (1 << (4 + i)):
+                        size |= delta[pos] << (8 * i)
+                        pos += 1
+                if size == 0:
+                    size = 0x10000
+                if offset + size > len(base):
+                    raise CorruptDataError(
+                        f"a delta copies bytes {offset}..{offset + size} of a {len(base)}-byte base"
+                    )
+                out.extend(base[offset : offset + size])
+            elif cmd:
+                # Insert literal.
+                if pos + cmd > len(delta):
+                    raise CorruptDataError("a delta inserts more bytes than it holds")
+                out.extend(delta[pos : pos + cmd])
+                pos += cmd
+            else:
+                raise CorruptDataError("a delta uses the reserved opcode 0")
+            if len(out) > target_size:
+                raise CorruptDataError(
+                    f"delta produces more than the {target_size} bytes it declares"
+                )
+    except IndexError:
+        raise CorruptDataError("a delta ends in the middle of an instruction") from None
 
     if len(out) != target_size:
         raise CorruptDataError(
@@ -426,6 +493,8 @@ def _read_varint(data: bytes, pos: int) -> tuple[int, int]:
     value = 0
     shift = 0
     while True:
+        if pos >= len(data):
+            raise CorruptDataError("a delta ends in the middle of a size")
         byte = data[pos]
         pos += 1
         value |= (byte & 0x7F) << shift

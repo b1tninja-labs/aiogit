@@ -98,6 +98,11 @@ def pack_object_count(pack: bytes) -> int:
 def update_shallow(git_dir: Path, new: list[str], unshallow: list[str]) -> None:
     """Apply the server's shallow-info to ``.git/shallow``: add ``new``, drop ``unshallow``, delete when empty."""
     git_dir = Path(git_dir)
+    for oid in new:
+        if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid):
+            raise CorruptDataError(
+                f"{oid[:80]!r} is not an object id and cannot go in .git/shallow"
+            )
     current = set(read_shallow(git_dir))
     updated = (current | set(new)) - set(unshallow)
     if updated == current:
