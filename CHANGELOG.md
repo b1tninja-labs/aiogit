@@ -47,11 +47,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before the memory is spent. A few hundred bytes of doubling deltas can be refused instead of expanding to
   gigabytes.
 
-### Fixed
-
 - `NativePackStore.save` and `build_pack_index` verify the pack's trailing hash (SHA-1 or SHA-256 by the
   repository's object format) and raise `CorruptDataError` on a mismatch; nothing is written for a bad pack.
   `verify_pack_trailer(pack, algo)` is the shared check.
+- `apply_bundle` and `clone_with_bundle` no longer fail with `pack contains no entries` on a bundle whose pack holds no
+  object (a valid bundle whose refs name objects the repository already has, or one with no refs): no pack is written and
+  the refs are still checked and written.
 
 ## [0.3.0] - 2026-12-19
 
