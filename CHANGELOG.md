@@ -88,6 +88,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `ObjectExtractor.checkout_commit` computed the directories the new tree keeps once for every file it removed
+  (`_keep_paths`, quadratic in the files), asked the file system four to six questions about every file it wrote
+  (`is_symlink`, `is_file`, `is_dir`, `exists`), and about each parent directory once per file in it. It now
+  computes the set once, looks at a path with one `lstat`, and looks at each parent once.
 - Indexing a pack inflated it three times (`ObjectSet.from_packs`, then `build_pack_index`, then `ObjectSet.blocked`),
   and `missing_delta_bases` twice more. `ObjectSet.from_packs` now records where every entry begins and ends and
   which bases its REF_DELTAs ask for, and `build_pack_index` and `missing_delta_bases` use that: one walk of a pack.

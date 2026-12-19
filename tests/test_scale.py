@@ -517,3 +517,63 @@ def _plain_pack() -> bytes:
     for data in objects:
         body += _hdr(3, len(data)) + zlib.compress(data)
     return body + hashlib.sha1(body).digest()
+
+
+# --------------------------------------------------------------------------
+# checkout: work per file, not per file times files
+# --------------------------------------------------------------------------
+
+
+def _loose_commit(git_dir: Path, files: dict[str, bytes], parent: str | None = None) -> str:
+    """Write a commit whose tree holds ``files`` (each in a directory ``d/``) as loose objects; return its id."""
+    import zlib
+
+    def put(kind: bytes, body: bytes) -> str:
+        raw = kind + b" %d\0" % len(body) + body
+        oid = hashlib.sha1(raw).hexdigest()
+        path = git_dir / "objects" / oid[:2] / oid[2:]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(zlib.compress(raw))
+        return oid
+
+    inner = b"".join(
+        b"100644 " + name.encode() + b"\0" + bytes.fromhex(put(b"blob", data))
+        for name, data in sorted(files.items())
+    )
+    root = b"40000 d\0" + bytes.fromhex(put(b"tree", inner))
+    text = f"tree {put(b'tree', root)}\n" + (f"parent {parent}\n" if parent else "")
+    text += "author a <a@x> 1 +0000\ncommitter a <a@x> 1 +0000\n\nm\n"
+    return put(b"commit", text.encode())
+
+
+async def test_a_checkout_computes_what_it_keeps_once_and_looks_at_each_directory_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aiogit.core.repository import checkout
+    from aiogit.core.repository.checkout import ObjectExtractor
+
+    git_dir = tmp_path / ".git"
+    many = {f"f{i}.txt": b"%d\n" % i for i in range(60)}
+    older = _loose_commit(git_dir, many)
+    newer = _loose_commit(git_dir, {"f0.txt": b"0\n"}, parent=older)
+
+    keeps = []
+    real_keep = checkout._keep_paths
+    monkeypatch.setattr(checkout, "_keep_paths", lambda new: keeps.append(1) or real_keep(new))
+    looks: list[str] = []
+    real_kind = checkout._kind
+
+    def counted(path: Path) -> str | None:
+        looks.append(path.name)
+        return real_kind(path)
+
+    monkeypatch.setattr(checkout, "_kind", counted)
+
+    await ObjectExtractor(git_dir).checkout_commit(older, tmp_path)
+    assert (
+        looks.count("d") == 1 and len(looks) == 61
+    )  # the directory once, then each of the 60 files
+    await ObjectExtractor(git_dir).checkout_commit(newer, tmp_path)
+    assert sorted(p.name for p in (tmp_path / "d").iterdir()) == ["f0.txt"]
+    # 59 files left the tree; what the new tree keeps was worked out once for them, not once each
+    assert len(keeps) == 2

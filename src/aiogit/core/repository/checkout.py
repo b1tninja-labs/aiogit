@@ -438,8 +438,9 @@ class ObjectExtractor:
         removals = _plan_removals(dest, old, new)
         _refuse_conflicts(dest, old, new, removals)
 
+        keep = _keep_paths(new)  # once: it names every directory of the new tree
         for rel in sorted(removals):
-            _remove_tracked(dest, rel, old[rel], keep=_keep_paths(new))
+            _remove_tracked(dest, rel, old[rel], keep=keep)
 
         for rel, entry in sorted(new.items()):
             await self._write_entry(dest, rel, entry, old.get(rel))
@@ -511,8 +512,12 @@ class ObjectExtractor:
             path.mkdir(parents=True, exist_ok=True)
             return
 
-        present = path.is_symlink() or path.exists()
-        if before is not None and before.oid == entry.oid and before.mode == entry.mode and present:
+        if (
+            before is not None
+            and before.oid == entry.oid
+            and before.mode == entry.mode
+            and (path.is_symlink() or path.exists())
+        ):
             return
 
         blob = await self.extract_object(entry.oid)
@@ -603,6 +608,21 @@ def _worktree_matches(path: Path, oid: str) -> bool:
     )
 
 
+def _kind(path: Path) -> str | None:
+    """``"link"``, ``"file"`` or ``"dir"`` for what is at ``path`` (not following a link), ``None`` for nothing else."""
+    try:
+        mode = os.lstat(path).st_mode
+    except OSError:
+        return None
+    if stat.S_ISLNK(mode):
+        return "link"
+    if stat.S_ISREG(mode):
+        return "file"
+    if stat.S_ISDIR(mode):
+        return "dir"
+    return None
+
+
 def _ancestors(rel: str) -> list[str]:
     parts = rel.split("/")
     return ["/".join(parts[:i]) for i in range(1, len(parts))]
@@ -643,6 +663,8 @@ def _refuse_conflicts(
         if (path.is_symlink() or path.is_file()) and not _worktree_matches(path, gone.oid):
             modified.add(rel)
 
+    # each parent directory is looked at once, however many of its files are checked out
+    looked_at: set[str] = set()
     for rel, entry in new.items():
         if entry.is_submodule:
             continue
@@ -651,10 +673,14 @@ def _refuse_conflicts(
             continue
         path = dest / rel
         for parent in _ancestors(rel):
-            p = dest / parent
-            if (p.is_symlink() or p.is_file()) and parent not in removals:
+            if parent in looked_at:
+                continue
+            looked_at.add(parent)
+            if _kind(dest / parent) in ("link", "file") and parent not in removals:
                 (modified if parent in old else untracked).add(parent)
-        if path.is_symlink() or path.is_file():
+        # one lstat says whether there is a link, a file, a directory or nothing at the path
+        kind = _kind(path)
+        if kind in ("link", "file"):
             if _worktree_matches(path, entry.oid):
                 continue
             if before is not None and not before.is_submodule:
@@ -663,7 +689,7 @@ def _refuse_conflicts(
                 modified.add(rel)
             else:
                 untracked.add(rel)
-        elif path.is_dir():
+        elif kind == "dir":
             # A directory becomes a file: whatever is inside has to be going away too.
             for inner in path.rglob("*"):
                 if inner.is_dir() and not inner.is_symlink():
