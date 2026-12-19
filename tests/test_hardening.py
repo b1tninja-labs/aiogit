@@ -249,3 +249,170 @@ async def test_mutated_response_only_raises_aiogit_errors(seed: int) -> None:
             await asyncio.wait_for(_read_response(damaged), CASE_SECONDS)
         except AiogitError:
             pass
+
+
+# --------------------------------------------------------------------------
+# pack parsing
+# --------------------------------------------------------------------------
+
+
+def _size_header(kind: int, size: int) -> bytes:
+    first = (kind << 4) | (size & 0x0F)
+    size >>= 4
+    out = bytearray()
+    while size:
+        out.append(first | 0x80)
+        first = size & 0x7F
+        size >>= 7
+    out.append(first)
+    return bytes(out)
+
+
+def _varint(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        byte = n & 0x7F
+        n >>= 7
+        out.append(byte | (0x80 if n else 0))
+        if not n:
+            return bytes(out)
+
+
+def _ofs(distance: int) -> bytes:
+    out = [distance & 0x7F]
+    distance >>= 7
+    while distance:
+        distance -= 1
+        out.append(0x80 | (distance & 0x7F))
+        distance >>= 7
+    return bytes(reversed(out))
+
+
+def _delta(base: bytes, tail: bytes) -> bytes:
+    """A delta that copies all of ``base`` and then inserts ``tail`` (at most 127 bytes)."""
+    copy = bytes([0x80 | 0x10, len(base)])  # offset 0, one size byte
+    return _varint(len(base)) + _varint(len(base) + len(tail)) + copy + bytes([len(tail)]) + tail
+
+
+def _seal(entries: list[bytes], count: int | None = None) -> bytes:
+    import hashlib
+    import struct
+
+    body = (
+        b"PACK"
+        + struct.pack(">II", 2, len(entries) if count is None else count)
+        + b"".join(entries)
+    )
+    return body + hashlib.sha1(body).digest()
+
+
+def _pack_with_deltas() -> bytes:
+    """A blob, an OFS_DELTA against it, and a REF_DELTA against it."""
+    import hashlib
+    import zlib
+
+    base = b"hello hardening\n"
+    first = _size_header(3, len(base)) + zlib.compress(base)
+    d1 = _delta(base, b"one")
+    second = _size_header(6, len(d1)) + _ofs(len(first)) + zlib.compress(d1)
+    d2 = _delta(base, b"two")
+    base_oid = hashlib.sha1(b"blob %d\0" % len(base) + base).digest()
+    third = _size_header(7, len(d2)) + base_oid + zlib.compress(d2)
+    return _seal([first, second, third])
+
+
+def test_the_helper_pack_is_a_valid_pack() -> None:
+    from aiogit.core.repository.fetch import ObjectSet, build_pack_index
+
+    pack = _pack_with_deltas()
+    assert len(ObjectSet.from_packs([pack]).objects) == 3
+    assert build_pack_index(pack)[:4] == b"\xfftOc"
+
+
+def _walk(pack: bytes) -> Any:
+    from aiogit.core.repository.fetch import _walk_pack_entries
+
+    return only_aiogit(lambda: _walk_pack_entries(pack))
+
+
+def test_a_pack_header_cut_short_is_corrupt_data() -> None:
+    from aiogit.core.repository.fetch import _walk_pack_entries
+
+    for prefix in (b"PACK", b"PACK\0\0\0\2", b"PACK\0\0\0\2\0\0\0"):
+        with pytest.raises(CorruptDataError):
+            _walk_pack_entries(prefix)
+
+
+def test_a_pack_header_claiming_four_billion_objects_is_refused_at_once() -> None:
+    import struct
+
+    from aiogit.core.repository.fetch import _walk_pack_entries
+
+    pack = b"PACK" + struct.pack(">II", 2, 2**32 - 1) + _pack_with_deltas()[12:]
+    with pytest.raises(CorruptDataError, match="claims"):
+        bounded(lambda: _walk_pack_entries(pack))
+
+
+def test_every_truncation_of_a_pack_is_corrupt_data() -> None:
+    from aiogit.core.repository.fetch import _walk_pack_entries
+
+    pack = _pack_with_deltas()
+    for cut in range(len(pack) - 20):  # the 20-byte trailer is not read
+        with pytest.raises(CorruptDataError):
+            _walk_pack_entries(pack[:cut])
+
+
+def test_a_deflate_bomb_is_stopped_at_the_declared_size() -> None:
+    import tracemalloc
+    import zlib
+
+    from aiogit.core.repository.fetch import _walk_pack_entries
+
+    bomb = zlib.compress(b"\0" * (64 * 1024 * 1024), 9)  # about 64 KiB that inflates to 64 MiB
+    pack = _seal([_size_header(3, 10) + bomb])
+    tracemalloc.start()
+    try:
+        with pytest.raises(CorruptDataError, match="more than the 10 bytes"):
+            bounded(lambda: _walk_pack_entries(pack))
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 8 * 1024 * 1024
+
+
+@pytest.mark.parametrize("declared", [0, 3, 5])
+def test_an_entry_inflating_past_its_declared_size_is_corrupt_data(declared: int) -> None:
+    import zlib
+
+    from aiogit.core.repository.fetch import _walk_pack_entries
+
+    pack = _seal([_size_header(3, declared) + zlib.compress(b"actual")])
+    with pytest.raises(CorruptDataError):
+        _walk_pack_entries(pack)
+
+
+def test_a_declared_size_no_stream_this_short_could_inflate_to_is_corrupt_data() -> None:
+    import zlib
+
+    from aiogit.core.repository.fetch import _walk_pack_entries
+
+    pack = _seal([_size_header(3, 2**40) + zlib.compress(b"tiny")])
+    with pytest.raises(CorruptDataError, match="compressed bytes remain"):
+        _walk_pack_entries(pack)
+
+
+def test_a_corrupt_deflate_stream_is_corrupt_data() -> None:
+    from aiogit.core.repository.fetch import _walk_pack_entries
+
+    pack = _seal([_size_header(3, 5) + b"\x78\x9c\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff"])
+    with pytest.raises(CorruptDataError):
+        _walk_pack_entries(pack)
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_mutated_pack_only_raises_aiogit_errors(seed: int) -> None:
+    from aiogit.core.repository.fetch import ObjectSet, build_pack_index
+
+    for damaged in mutations(_pack_with_deltas(), seed, 120):
+        only_aiogit(lambda: ObjectSet.from_packs([damaged]))
+        only_aiogit(lambda: build_pack_index(damaged))

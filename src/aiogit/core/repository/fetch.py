@@ -246,42 +246,54 @@ def _walk_pack_entries(pack_data: bytes) -> list[_PackEntry]:
     """
     if pack_data[:4] != b"PACK":
         raise CorruptDataError("not a pack file")
+    if len(pack_data) < 12:
+        raise CorruptDataError("truncated pack: the header is cut short")
 
     version, num_objects = struct.unpack(">II", pack_data[4:12])
     if version not in (2, 3):
         raise CorruptDataError(f"unsupported pack version {version}")
+    # An entry is at least a type byte and the 8 bytes of an empty zlib stream.
+    if num_objects > (len(pack_data) - 12) // _MIN_ENTRY:
+        raise CorruptDataError(
+            f"the pack header claims {num_objects} objects but only {len(pack_data)} bytes follow it"
+        )
 
     entries: list[_PackEntry] = []
     pos = 12
 
     for _ in range(num_objects):
         start = pos
-        header = pack_data[pos]
-        pos += 1
-
-        obj_type = (header >> 4) & 0x07
-        size = header & 0x0F
-        shift = 4
-        while header & 0x80:
+        try:
             header = pack_data[pos]
             pos += 1
-            size |= (header & 0x7F) << shift
-            shift += 7
 
-        base_offset: int | None = None
-        base_oid: bytes | None = None
-        if obj_type == OBJ_OFS_DELTA:
-            # The negative offset is a variable-length integer. Read it and
-            # advance past it in one step: reading the value and then skipping
-            # the same bytes again leaves the stream misaligned, which corrupts
-            # every following entry.
-            neg, pos = _read_ofs_delta_offset(pack_data, pos)
-            base_offset = start - neg
-        elif obj_type == OBJ_REF_DELTA:
-            base_oid = pack_data[pos : pos + 20]
-            pos += 20
+            obj_type = (header >> 4) & 0x07
+            size = header & 0x0F
+            shift = 4
+            while header & 0x80:
+                header = pack_data[pos]
+                pos += 1
+                size |= (header & 0x7F) << shift
+                shift += 7
 
-        body, pos = _read_deflated(pack_data, pos)
+            base_offset: int | None = None
+            base_oid: bytes | None = None
+            if obj_type == OBJ_OFS_DELTA:
+                # The negative offset is a variable-length integer. Read it and
+                # advance past it in one step: reading the value and then skipping
+                # the same bytes again leaves the stream misaligned, which corrupts
+                # every following entry.
+                neg, pos = _read_ofs_delta_offset(pack_data, pos)
+                base_offset = start - neg
+            elif obj_type == OBJ_REF_DELTA:
+                base_oid = pack_data[pos : pos + 20]
+                pos += 20
+        except IndexError:
+            raise CorruptDataError(
+                f"truncated pack: the entry at offset {start} is cut short"
+            ) from None
+
+        body, pos = _read_deflated(pack_data, pos, size)
         entries.append(
             _PackEntry(
                 offset=start,
@@ -318,8 +330,13 @@ def _read_ofs_delta_offset(data: bytes, pos: int) -> tuple[int, int]:
 # scanned all the bytes after it. Chunked feeding makes the walk linear.
 _DEFLATE_CHUNK = 1 << 16
 
+# The smallest pack entry: a type byte and the shortest zlib stream (header, an empty block, Adler-32).
+_MIN_ENTRY = 9
+# DEFLATE cannot expand more than about 1032:1; a declared size above this multiple of the bytes available is a lie.
+_MAX_INFLATE_RATIO = 1100
 
-def _read_deflated(data: bytes, pos: int) -> tuple[bytes, int]:
+
+def _read_deflated(data: bytes, pos: int, expected: int | None = None) -> tuple[bytes, int]:
     """Inflate one entry's payload, returning it and the new position.
 
     Pack entries are zlib-wrapped DEFLATE, not raw DEFLATE: a git-written pack
@@ -336,18 +353,34 @@ def _read_deflated(data: bytes, pos: int) -> tuple[bytes, int]:
     assume a fixed size -- the boundary has to come from here rather than from
     the next entry's offset, because delta headers and large size varints shift
     that boundary.
+
+    ``expected`` is the size the entry's header declares for the inflated payload. Output is capped there, so a
+    deflate bomb stops at the declared size instead of filling memory. A stream that ends short of it is let
+    through, as hand-built packs in the wild declare sizes loosely. Without it the payload is unbounded.
     """
     decompressor = zlib.decompressobj()
     out = bytearray()
     consumed = 0
     end = len(data)
+    if expected is not None and expected > (end - pos) * _MAX_INFLATE_RATIO:
+        raise CorruptDataError(
+            f"a pack entry declares {expected} bytes but only {end - pos} compressed bytes remain"
+        )
     while True:
         chunk = data[pos + consumed : min(pos + consumed + _DEFLATE_CHUNK, end)]
         if not chunk:
             # Ran off the end of the data before the stream completed: a
             # truncated pack.
             raise CorruptDataError("truncated pack entry: deflate stream incomplete")
-        out.extend(decompressor.decompress(chunk))
+        room = 0 if expected is None else expected - len(out) + 1  # 0 means no limit
+        try:
+            out.extend(decompressor.decompress(chunk, room))
+        except zlib.error as exc:
+            raise CorruptDataError(f"corrupt deflate stream in a pack entry: {exc}") from None
+        if expected is not None and len(out) > expected:
+            raise CorruptDataError(
+                f"a pack entry inflates to more than the {expected} bytes its header declares"
+            )
         if decompressor.eof:
             # The stream ended inside this chunk; unused_data holds the rest.
             return bytes(out), pos + consumed + len(chunk) - len(decompressor.unused_data)
