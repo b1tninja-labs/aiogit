@@ -203,3 +203,92 @@ async def test_an_empty_list_falls_back_to_a_plain_clone(
     site = _ListServer(h, {"list": b"[bundle]\n\tversion = 1\n"}, {"l": "list"})
     result = await _clone(site, tmp_path / "w")
     assert result.output == "plain"
+
+
+async def test_the_budget_counts_lists_and_bundles_exactly(tmp_path: pathlib.Path) -> None:
+    h = _Three()
+    files = h.files()
+    files["list"] = _list_file({"full.bundle": 1, "inc1.bundle": 2, "inc2.bundle": 3})
+    total = sum(len(files[n]) for n in ("list", "full.bundle", "inc1.bundle", "inc2.bundle"))
+    for limit, ok in ((total, True), (total - 1, False)):
+        site = _ListServer(h, files, {"all": "list"})
+        server = await _serve_lists(site)
+        try:
+            result = await clone_with_bundle(
+                f"http://{server.host}:{server.port}/r",
+                tmp_path / f"w{limit}",
+                auto_resolve_token=False,
+                max_bytes=limit,
+            )
+        finally:
+            await server.close()
+        assert result.success is ok, result.error
+        if not ok:
+            assert result.error_kind == "size-limit"
+
+
+async def test_a_content_length_over_the_budget_is_refused_before_the_body_is_read(
+    tmp_path: pathlib.Path,
+) -> None:
+    import asyncio
+
+    from aiogit import SizeLimitError, fetch_bundle
+
+    state = {"sent": 0, "client_gone": False}
+    handled = asyncio.Event()
+
+    async def big(request: web.Request) -> web.StreamResponse:
+        resp = web.StreamResponse(headers={"Content-Length": str(3_000_000)})
+        await resp.prepare(request)  # the headers go out; the body is held back
+        try:
+            for _ in range(40):  # give the client up to two seconds to hang up
+                transport = request.transport
+                if transport is None or transport.is_closing():
+                    state["client_gone"] = True
+                    break
+                await asyncio.sleep(0.05)
+            else:
+                state["sent"] += 1
+                await resp.write(b"x" * 1000)
+        except asyncio.CancelledError:  # aiohttp cancels the handler when the client hangs up
+            state["client_gone"] = True
+            raise
+        finally:
+            handled.set()
+        return resp
+
+    app = web.Application()
+    app.router.add_get("/big", big)
+    server = TestServer(app)
+    await server.start_server()
+    url = f"http://{server.host}:{server.port}/big"
+    try:
+        with pytest.raises(SizeLimitError, match="before any of it was read"):
+            await fetch_bundle(url, max_bytes=1_000_000)
+        await asyncio.wait_for(handled.wait(), 5)
+        assert state["client_gone"] and state["sent"] == 0
+        with pytest.raises(SizeLimitError, match="before any of it was read"):
+            await fetch_bundle(url, max_bundle_bytes=1_000_000)
+    finally:
+        await server.close()
+
+
+async def test_max_bundle_bytes_refuses_one_big_bundle_in_a_clone(tmp_path: pathlib.Path) -> None:
+    h = _Three()
+    files = h.files()
+    files["list"] = _list_file({"full.bundle": 1, "inc1.bundle": 2})
+    biggest = max(len(files["full.bundle"]), len(files["inc1.bundle"]))
+    site = _ListServer(h, files, {"all": "list"})
+    server = await _serve_lists(site)
+    try:
+        url = f"http://{server.host}:{server.port}/r"
+        refused = await clone_with_bundle(
+            url, tmp_path / "a", auto_resolve_token=False, max_bundle_bytes=biggest - 1
+        )
+        allowed = await clone_with_bundle(
+            url, tmp_path / "b", auto_resolve_token=False, max_bundle_bytes=biggest
+        )
+    finally:
+        await server.close()
+    assert not refused.success and refused.error_kind == "size-limit"
+    assert allowed.success, allowed.error

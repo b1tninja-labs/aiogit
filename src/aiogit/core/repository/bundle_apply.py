@@ -33,6 +33,7 @@ from ..protocol.bundle import (
     Bundle,
     BundleInfo,
     BundleList,
+    DeclinedBundle,
     fetch_bundle_or_list,
     list_bundles,
 )
@@ -262,17 +263,6 @@ def apply_bundle(
 # ----------------------------------------------------------------------
 
 
-def _header_size(bundle: Bundle) -> int:
-    """An estimate of the bytes a bundle's text header took, for the shared download budget."""
-    return (
-        16
-        + sum(len(k) + len(v) + 2 for k, v in bundle.capabilities.items())
-        + sum(len(n) + 42 for n in bundle.refs)
-        + 82 * len(bundle.prerequisites)
-        + 1
-    )
-
-
 def _creation_key(index_and_info: tuple[int, BundleInfo]) -> tuple[int, int]:
     index, info = index_and_info
     token = info.extra.get("creationToken", "")
@@ -301,6 +291,7 @@ async def _walk_bundles(
     timeout: int,
     token: str | None,
     repo_url: str,
+    max_bundle_bytes: int | None = None,
     depth: int = 0,
     path: frozenset[str] = frozenset(),
 ) -> AsyncIterator[Bundle]:
@@ -331,8 +322,10 @@ async def _walk_bundles(
             token=token,
             repo_url=repo_url,
             self_contained_only=probe,
+            max_bundle_bytes=max_bundle_bytes,
         )
-        if got is None:
+        budget.spend(got.received_bytes)
+        if isinstance(got, DeclinedBundle):
             continue  # the newest bundle is incremental: fall back to the first
         if isinstance(got, BundleList):
             if depth >= _MAX_LIST_DEPTH + 1:
@@ -347,12 +340,12 @@ async def _walk_bundles(
                 timeout=timeout,
                 token=token,
                 repo_url=repo_url,
+                max_bundle_bytes=max_bundle_bytes,
                 depth=depth + 1,
                 path=path | {info.uri},
             ):
                 yield bundle
         else:
-            budget.spend(len(got.pack_data) + _header_size(got))
             yield got
         if any_mode:
             return
@@ -369,13 +362,15 @@ async def clone_with_bundle(
     auto_resolve_token: bool = True,
     max_bytes: int | None = None,
     require_filter: bool = True,
+    max_bundle_bytes: int | None = None,
 ) -> NativeGitResult:
     """Clone ``repo_url`` into ``dest``, downloading the bundles the server lists instead of a full pack.
 
     With ``bundle.mode=all`` every listed bundle is downloaded in creation order (``creationToken``, else listing
-    order); with ``any``, one. ``max_bytes`` bounds all downloads together (bundles, then the incremental fetch):
-    past it the result fails with :class:`~aiogit.errors.SizeLimitError`. The header share of the budget is an
-    estimate. What the bundles lack is fetched with their tips as ``have`` lines. A server that does not
+    order); with ``any``, one. ``max_bytes`` bounds all downloads together (bundle lists, bundles, then the
+    incremental fetch), counted exactly from the bytes received: past it the result fails with
+    :class:`~aiogit.errors.SizeLimitError`. ``max_bundle_bytes`` bounds each bundle separately; a ``Content-Length``
+    above the remaining budget or above it refuses the download before its body is read. What the bundles lack is fetched with their tips as ``have`` lines. A server that does not
     advertise ``bundle-uri`` or lists none gets a plain :func:`aiogit.ops.clone`.
     """
     from ... import ops  # a module-level import would be circular
@@ -429,6 +424,7 @@ async def clone_with_bundle(
             timeout=timeout,
             token=token,
             repo_url=repo_url,
+            max_bundle_bytes=max_bundle_bytes,
         ):
             written = apply_bundle(git_dir, bundle, remote_name="origin")
             tips.update(written.values())

@@ -46,6 +46,19 @@ class BundleList:
 
     settings: dict[str, str] = field(default_factory=dict)
     bundles: list[BundleInfo] = field(default_factory=list)
+    received_bytes: int = (
+        0  # the exact size of the list file as downloaded; 0 when parsed from text
+    )
+
+
+@dataclass
+class DeclinedBundle:
+    """A download stopped after its header because the bundle has prerequisites and only a self-contained one was
+    wanted. ``received_bytes`` is what was read before stopping."""
+
+    uri: str
+    prerequisites: list[str]
+    received_bytes: int = 0
 
 
 @dataclass
@@ -57,6 +70,9 @@ class Bundle:
     refs: dict[str, str]  # ref name -> object id
     prerequisites: list[str]  # object ids the receiver must already have
     pack_data: bytes
+    received_bytes: int = (
+        0  # the exact size of the file as downloaded; 0 for a bundle parsed from memory
+    )
 
 
 def parse_bundle_list(lines: list[str]) -> BundleList:
@@ -207,6 +223,7 @@ async def fetch_bundle_list(
                     raise ProtocolError(
                         f"the bundle list answered HTTP {resp.status}", url=uri, status=resp.status
                     )
+                _refuse_early(resp, max_bytes, uri, "bundle list")
                 async for chunk in resp.content.iter_chunked(_CHUNK):
                     received.extend(chunk)
                     if len(received) > max_bytes:
@@ -216,7 +233,9 @@ async def fetch_bundle_list(
                         )
     except Exception as exc:
         raise translate(exc, url=uri) from exc
-    return parse_bundle_list_file(received.decode("utf-8", "replace"), uri)
+    listed = parse_bundle_list_file(received.decode("utf-8", "replace"), uri)
+    listed.received_bytes = len(received)
+    return listed
 
 
 async def list_bundles(client: GitProtocolV2Client) -> BundleList:
@@ -271,12 +290,17 @@ async def fetch_bundle(
     timeout: int = 300,
     token: str | None = None,
     repo_url: str | None = None,
+    max_bundle_bytes: int | None = None,
 ) -> Bundle:
     """Download one bundle and parse it. Only ``https`` (or ``http``) URIs are accepted.
 
     ``max_bytes`` bounds the download: the stream is aborted with :class:`SizeLimitError` as soon as the bytes
-    received pass it. ``token`` is sent only when ``uri`` is on the same host as ``repo_url``.
+    received pass it. ``max_bundle_bytes`` is a second bound for this one bundle (the smaller of the two applies).
+    When the response carries a ``Content-Length`` above the bound, :class:`SizeLimitError` is raised from the
+    headers, before any of the body is read. ``token`` is sent only when ``uri`` is on the same host as
+    ``repo_url``. The result's ``received_bytes`` is the exact size of the file.
     """
+    bound = _tighter(max_bytes, max_bundle_bytes)
     parsed = urlparse(uri)
     if parsed.scheme not in ("http", "https"):
         raise UnsupportedSchemeError(
@@ -295,16 +319,34 @@ async def fetch_bundle(
                     raise ProtocolError(
                         f"the bundle answered HTTP {resp.status}", url=uri, status=resp.status
                     )
+                _refuse_early(resp, bound, uri, "bundle")
                 async for chunk in resp.content.iter_chunked(_CHUNK):
                     received.extend(chunk)
-                    if max_bytes is not None and len(received) > max_bytes:
+                    if bound is not None and len(received) > bound:
                         raise SizeLimitError(
-                            f"the bundle is larger than the {max_bytes} bytes allowed; the download was aborted",
+                            f"the bundle is larger than the {bound} bytes allowed; the download was aborted",
                             url=uri,
                         )
     except Exception as exc:
         raise translate(exc, url=uri) from exc
-    return parse_bundle(bytes(received))
+    bundle = parse_bundle(bytes(received))
+    bundle.received_bytes = len(received)
+    return bundle
+
+
+def _tighter(a: int | None, b: int | None) -> int | None:
+    return b if a is None else a if b is None else min(a, b)
+
+
+def _refuse_early(resp: aiohttp.ClientResponse, limit: int | None, uri: str, what: str) -> None:
+    """Raise :class:`SizeLimitError` from the response headers alone when ``Content-Length`` exceeds ``limit``."""
+    length = resp.content_length
+    if limit is not None and length is not None and length > limit:
+        raise SizeLimitError(
+            f"the {what} is larger than the {limit} bytes allowed (its Content-Length is {length}); "
+            "the download was aborted before any of it was read",
+            url=uri,
+        )
 
 
 def is_bundle_file(head: bytes) -> bool:
@@ -321,13 +363,16 @@ async def fetch_bundle_or_list(
     token: str | None = None,
     repo_url: str | None = None,
     self_contained_only: bool = False,
-) -> Bundle | BundleList | None:
+    max_bundle_bytes: int | None = None,
+) -> Bundle | BundleList | DeclinedBundle:
     """Download what a ``bundle-uri`` entry points at, which may be a bundle file or a bundle list file.
 
     The first bytes decide: a bundle starts with ``# v2 git bundle`` or ``# v3 git bundle``, anything else is read
-    as a list (and capped at ``max_list_bytes``). ``max_bytes`` bounds either. With ``self_contained_only`` a bundle
-    that has prerequisites is not downloaded further and ``None`` is returned. The token goes to the repository's
-    host only.
+    as a list (and capped at ``max_list_bytes``). ``max_bytes`` bounds either; ``max_bundle_bytes`` bounds a bundle.
+    A ``Content-Length`` above those bounds is refused from the headers, before the body is read. With
+    ``self_contained_only`` a bundle that has prerequisites is not downloaded further and a
+    :class:`DeclinedBundle` is returned. The token goes to the repository's host only. ``received_bytes`` on the
+    result is exact.
     """
     parsed = urlparse(uri)
     if parsed.scheme not in ("http", "https"):
@@ -349,6 +394,12 @@ async def fetch_bundle_or_list(
                     raise ProtocolError(
                         f"the bundle answered HTTP {resp.status}", url=uri, status=resp.status
                     )
+                _refuse_early(
+                    resp,
+                    _tighter(max_bytes, max(max_bundle_bytes or 0, max_list_bytes)),
+                    uri,
+                    "download",
+                )
                 async for chunk in resp.content.iter_chunked(_CHUNK):
                     received.extend(chunk)
                     if not kind and len(received) >= len(_BUNDLE_V2):
@@ -356,6 +407,15 @@ async def fetch_bundle_or_list(
                     if max_bytes is not None and len(received) > max_bytes:
                         raise SizeLimitError(
                             f"the download is larger than the {max_bytes} bytes allowed; it was aborted",
+                            url=uri,
+                        )
+                    if (
+                        kind == "bundle"
+                        and max_bundle_bytes is not None
+                        and len(received) > max_bundle_bytes
+                    ):
+                        raise SizeLimitError(
+                            f"the bundle is larger than the {max_bundle_bytes} bytes allowed per bundle; aborted",
                             url=uri,
                         )
                     if kind == "list" and len(received) > max_list_bytes:
@@ -367,12 +427,17 @@ async def fetch_bundle_or_list(
                         end = received.find(b"\n\n")
                         if end >= 0:
                             header_checked = True
-                            if parse_bundle_header(bytes(received[: end + 2]))[3]:
-                                return None
+                            prerequisites = parse_bundle_header(bytes(received[: end + 2]))[3]
+                            if prerequisites:
+                                return DeclinedBundle(uri, prerequisites, len(received))
     except Exception as exc:
         raise translate(exc, url=uri) from exc
     if not kind:
         kind = "bundle" if is_bundle_file(bytes(received)) else "list"
     if kind == "bundle":
-        return parse_bundle(bytes(received))
-    return parse_bundle_list_file(received.decode("utf-8", "replace"), uri)
+        bundle = parse_bundle(bytes(received))
+        bundle.received_bytes = len(received)
+        return bundle
+    listed = parse_bundle_list_file(received.decode("utf-8", "replace"), uri)
+    listed.received_bytes = len(received)
+    return listed
