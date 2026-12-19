@@ -13,7 +13,7 @@ Verified, not asserted. `python -m pytest tests/` is the reference, and
 - [x] Pack parsing, delta resolution (OFS and REF), index building
 - [x] Parallel batch operations
 - [x] Exception hierarchy: `AiogitError` and its leaves, each with a `kind`
-- [x] Test suite: 48 tests, several checked against real `git`
+- [x] Test suite: several checked against real `git`; the CLI tests need no network
 
 Not implemented, and not close: commit, push, tag, branch creation, merge,
 `git://`, SSH. aiogit reads and materialises; it does not author history.
@@ -26,11 +26,27 @@ See CLI.md for the full reasoning. In order:
 2. [x] Fix the version mismatch — both say 0.2.0
 3. [x] Replace the bare `except Exception` with a real error taxonomy
        (`aiogit/errors.py`); every failure now has a `kind` and a message
-4. [ ] Progress callbacks for `fetch_pack_set` — a large clone can issue ~128
-       server round trips in silence. This is the last item blocking the CLI.
-5. [ ] `cli.py` with `ls-remote`, `clone`, `info`, `verify`
-6. [ ] `[project.scripts]` entry point
-7. [ ] `clone-many` and `fetch` commands, once 4 lands
+4. [ ] Progress callbacks for `fetch_pack_set` — wired but broken. `clone`,
+       `fetch` and `fetch_pack_set` take `on_progress`/`progress`, and
+       `GitProtocolV2Client` reports each side-band packet, but
+       `ProgressTracker.emit` passes `refs=`, `pack_bytes=`, `missing=` and
+       `objects=` to `Progress`, which has no such fields, so any callback turns
+       the operation into a `TypeError`. No test exercised it. Fix in
+       `progress.py` (put them in `Progress.extras`); the strict-xfail test
+       `test_pack_packets_reach_a_progress_callback_through_the_protocol_client`
+       then starts passing and must lose its marker. Until then the CLI probes
+       for the bug and runs without progress output, saying so.
+5. [x] `cli.py` with `ls-remote`, `clone`, `info`, `verify`
+       (`tests/test_cli.py`)
+6. [x] `[project.scripts]` entry point: `aiogit = "aiogit.cli:main"`
+7. [x] `clone-many` and `fetch` commands. `clone` takes `--max-bytes` and
+       `--no-require-filter`; `fetch` does not, because `fetch` and
+       `fetch_or_raise` have no such parameters yet.
+
+Exit codes are chosen from `AiogitError.kind` (`aiogit.cli._EXIT_BY_KIND`; a
+test fails if a new kind has no entry): 3 configuration, 4 transport, 5
+not-found, 6 server, 7 protocol/fetch, 8 filter-unsupported, 9 size-limit, 10
+local repository, 11 verify failed, 12 no git binary, 13 clone-many partial.
 
 ## Later
 
