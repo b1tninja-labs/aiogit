@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `HttpPolicy` (`aiogit.core.transport.guarded`) and a keyword-only `policy=` on `GitProtocolV2Client` and
+  `GitHTTPClient`: at most 5 redirects, none to another host or from https to http unless
+  `allow_cross_host_redirects` / `allow_insecure_redirects`, `Authorization` never sent to another host or port,
+  a `gzip` or `deflate` body capped after decoding (`max_decoded_bytes`, 2 GiB, `SizeLimitError`) and decoded
+  incrementally, and an optional `read_timeout` beside the total timeout. A `Content-Encoding` other than
+  `gzip`, `deflate` or `identity`, a corrupt or truncated compressed body, and a refused redirect are
+  `ProtocolError`. Redirects were followed by `aiohttp` to any host, up to ten, and a bomb was inflated unbounded.
+  The bundle download paths do not use it yet.
+
 ## [0.3.0] - 2026-12-19
 
 ### Added

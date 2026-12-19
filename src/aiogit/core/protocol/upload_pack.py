@@ -57,6 +57,7 @@ from ...errors import (
     translate,
 )
 from ...progress import PHASE_FETCH, ProgressTracker
+from ..transport.guarded import HttpPolicy, guarded_request
 from .pkt_line import (
     FLUSH_PKT,
     PktLineReader,
@@ -149,8 +150,10 @@ class GitProtocolV2Client:
         max_bytes: int | None = None,
         require_filter: bool = True,
         session: aiohttp.ClientSession | None = None,
+        policy: HttpPolicy | None = None,
     ):
-        """``max_bytes`` caps the pack data this client receives over all its fetches (side-band channel 1;
+        """``policy`` sets the redirect, decompression and read-timeout limits (:class:`HttpPolicy`).
+        ``max_bytes`` caps the pack data this client receives over all its fetches (side-band channel 1;
         exceeding it raises :class:`SizeLimitError` mid-stream). ``require_filter`` makes a filtered fetch
         against a server that does not advertise ``filter`` raise :class:`FilterNotSupportedError` before
         anything is requested; ``False`` keeps the old behaviour of dropping the filter and fetching in full.
@@ -159,6 +162,7 @@ class GitProtocolV2Client:
         caller closes it). Without one, ``async with client:`` opens a session for the block and closes it; with
         neither, each request opens and closes its own, as before. The capability advertisement is fetched once
         per client and reused by every later fetch."""
+        self.policy = policy or HttpPolicy()
         self._session = session
         self._owns_session = False
         self._caps: dict[str, str] | None = None
@@ -235,11 +239,14 @@ class GitProtocolV2Client:
                     "User-Agent": AGENT,
                     **self._auth_headers(),
                 }
-                async with session.get(
+                async with guarded_request(
+                    session,
+                    "GET",
                     url,
                     params={"service": "git-upload-pack"},
                     headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=self.timeout),
+                    timeout=self.timeout,
+                    policy=self.policy,
                 ) as resp:
                     if resp.status != 200:
                         raise _status_error(resp.status, url)
@@ -396,11 +403,14 @@ class GitProtocolV2Client:
                     "User-Agent": AGENT,
                     **self._auth_headers(),
                 }
-                async with session.post(
+                async with guarded_request(
+                    session,
+                    "POST",
                     url,
                     data=bytes(body),
                     headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=self.timeout),
+                    timeout=self.timeout,
+                    policy=self.policy,
                 ) as resp:
                     if resp.status != 200:
                         text = await resp.text()
@@ -479,11 +489,14 @@ class GitProtocolV2Client:
                     "User-Agent": AGENT,
                     **self._auth_headers(),
                 }
-                async with session.post(
+                async with guarded_request(
+                    session,
+                    "POST",
                     url,
                     data=body,
                     headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=self.timeout),
+                    timeout=self.timeout,
+                    policy=self.policy,
                 ) as resp:
                     if resp.status != 200:
                         text = await resp.text()

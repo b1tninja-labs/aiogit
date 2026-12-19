@@ -18,6 +18,7 @@ from ...errors import (
     translate,
 )
 from ..protocol.pkt_line import PktLineReader
+from .guarded import GuardedResponse, HttpPolicy, guarded_request
 
 
 def _status_error(status: int, url: str, detail: str = "") -> Exception:
@@ -44,9 +45,12 @@ class GitHTTPClient:
         *,
         token: str | None = None,
         session: aiohttp.ClientSession | None = None,
+        policy: HttpPolicy | None = None,
     ):
         """``session`` shares a caller-owned session; ``async with client:`` opens one for the block; with
-        neither, each request opens its own."""
+        neither, each request opens its own. ``policy`` sets the redirect, decompression and read-timeout limits
+        (:class:`HttpPolicy`); the defaults refuse a redirect to another host or from https to http."""
+        self.policy = policy or HttpPolicy()
         self._session = session
         self._owns_session = False
         self.repo_url = repo_url.rstrip("/")
@@ -106,11 +110,14 @@ class GitHTTPClient:
                     "User-Agent": "aiogit/0.3",
                     **self._auth_headers(),
                 }
-                async with session.get(
+                async with guarded_request(
+                    session,
+                    "GET",
                     url,
                     params={"service": "git-upload-pack"},
                     headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=self.timeout),
+                    timeout=self.timeout,
+                    policy=self.policy,
                 ) as resp:
                     if resp.status != 200:
                         # A rejected token should not lock out a public
@@ -142,11 +149,14 @@ class GitHTTPClient:
         """
         async with (
             self._use_session() as session,
-            session.get(
+            guarded_request(
+                session,
+                "GET",
                 url,
                 params={"service": "git-upload-pack"},
                 headers={"User-Agent": "aiogit/0.3"},
-                timeout=aiohttp.ClientTimeout(total=self.timeout),
+                timeout=self.timeout,
+                policy=self.policy,
             ) as resp,
         ):
             if resp.status != 200:
@@ -155,7 +165,7 @@ class GitHTTPClient:
             return await self._read_refs(resp, url, with_token=False)
 
     async def _read_refs(
-        self, resp: aiohttp.ClientResponse, url: str, with_token: bool = True
+        self, resp: GuardedResponse, url: str, with_token: bool = True
     ) -> dict[str, str]:
         """Parse a pkt-line ref advertisement (protocol v1 format)."""
         reader = PktLineReader(resp.content)
