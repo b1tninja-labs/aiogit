@@ -36,6 +36,7 @@ from .core.repository.fetch import (
 )
 from .core.transport.http import GitHTTPClient
 from .log import Commit, rev_list
+from .core.repository.refs import resolve_rev
 
 # Errors
 from .errors import (
@@ -174,4 +175,5 @@ __all__ = [
     "write_index",
     "Commit",
     "rev_list",
+    "resolve_rev",
 ]
