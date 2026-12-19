@@ -257,6 +257,15 @@ class CorruptDataError(AiogitError):
     kind = "corrupt-data"
 
 
+class WorktreeConflictError(AiogitError):
+    """A checkout would overwrite or delete a file the repository does not track, or one with local edits.
+
+    The message names the paths. Nothing was written or removed when this is raised.
+    """
+
+    kind = "worktree-conflict"
+
+
 def _safe_str(exc: BaseException) -> str:
     """``str(exc)`` that cannot itself raise.
 

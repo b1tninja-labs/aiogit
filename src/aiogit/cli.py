@@ -59,6 +59,7 @@ _EXIT_BY_KIND: dict[str, int] = {
     "object-not-found": EXIT_LOCAL,
     "commit-not-found": EXIT_LOCAL,
     "corrupt-data": EXIT_LOCAL,
+    "worktree-conflict": EXIT_LOCAL,
 }
 
 #: A hint printed under an error, because the message alone does not say what to do next.
@@ -68,6 +69,7 @@ _HINT_BY_KIND: dict[str, str] = {
     "timeout": "raise --timeout; the default is per call, not per clone",
     "not-found": "the repository is missing or private; set GH_TOKEN or pass --token",
     "unsupported-scheme": "only http:// and https:// URLs are supported",
+    "worktree-conflict": "commit, move or delete the named paths, or fetch with --no-checkout",
 }
 
 

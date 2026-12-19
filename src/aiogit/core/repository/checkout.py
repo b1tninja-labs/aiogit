@@ -10,6 +10,7 @@ so :func:`write_index` is part of the checkout path rather than a nicety.
 from __future__ import annotations
 
 import hashlib
+import os
 import stat
 import struct
 import zlib
@@ -17,7 +18,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from ...errors import CommitNotFoundError, CorruptDataError
+from ...errors import CommitNotFoundError, CorruptDataError, WorktreeConflictError
 from .fetch import ObjectSet
 
 # Git tree modes.
@@ -262,10 +263,17 @@ class ObjectExtractor:
     # ------------------------------------------------------------------
 
     async def checkout_commit(self, commit_oid: str, dest: Path) -> list[TreeEntry]:
-        """Materialise ``commit_oid`` into ``dest`` and write the index.
+        """Make ``dest`` and ``.git/index`` match ``commit_oid`` exactly.
 
-        Returns the index entries that were written, so callers can report
-        what landed.
+        What the repository tracked before is read from the existing index. A tracked file the commit no longer
+        has is deleted, and so is a directory that deleting it leaves empty. Nothing is touched when that would
+        lose work: an untracked file that a checked-out path would overwrite, or a tracked file with local
+        modifications that the checkout would overwrite or delete, raises :class:`WorktreeConflictError`
+        naming the paths, before any file is written. A file the commit shares unchanged with the index is
+        left alone, so local edits to it survive.
+
+        Returns the entries of the commit's tree (directories included, each named by its full path), so
+        callers can report what landed.
         """
         commit_data = await self.extract_object(commit_oid)
         if not commit_data:
@@ -276,7 +284,18 @@ class ObjectExtractor:
             raise CorruptDataError("commit object has no tree line")
 
         entries: list[TreeEntry] = []
-        await self._checkout_tree(tree_oid, dest, "", entries)
+        await self._collect_tree(tree_oid, "", entries)
+
+        new = {e.name: e for e in entries if not e.is_tree}
+        old = read_index(self.git_dir) or {}
+        removals = _plan_removals(dest, old, new)
+        _refuse_conflicts(dest, old, new, removals)
+
+        for rel in sorted(removals):
+            _remove_tracked(dest, rel, old[rel], keep=_keep_paths(new))
+
+        for rel, entry in sorted(new.items()):
+            await self._write_entry(dest, rel, entry, old.get(rel))
 
         # Blobs, symlinks and gitlinks belong in the index. Trees do not: a
         # directory is implicit in the paths of its contents, and writing a tree
@@ -285,65 +304,64 @@ class ObjectExtractor:
         # A gitlink (mode 160000) is indexed like any other entry -- it records
         # the commit of another repository, and git reports the path as deleted
         # if the entry is missing even though the directory exists on disk.
-        indexable = [e for e in entries if e.is_blob or e.is_symlink or e.is_submodule]
-
-        if indexable:
-            write_index(self.git_dir, indexable)
+        #
+        # The index is written even when it is empty: a commit that removes every
+        # file must not leave the old entries behind.
+        write_index(self.git_dir, list(new.values()))
 
         return entries
 
-    async def _checkout_tree(
-        self,
-        tree_oid: str,
-        dest: Path,
-        prefix: str,
-        out: list[TreeEntry],
-    ) -> None:
-        """Recursively write a tree's contents under ``dest/prefix``."""
+    async def _collect_tree(self, tree_oid: str, prefix: str, out: list[TreeEntry]) -> None:
+        """Every entry under a tree, each named by its full path from the root."""
         for entry in await self.extract_tree(tree_oid):
             rel = f"{prefix}{entry.name}" if prefix else entry.name
-
-            if entry.is_submodule:
-                # A gitlink records a commit of another repository. Without
-                # fetching that repo there is no content to write, but the path
-                # must still exist as a directory: git tracks gitlinks by
-                # creating an empty directory, and reports the entry as deleted
-                # otherwise.
-                (dest / rel).mkdir(parents=True, exist_ok=True)
-                out.append(_with_path(entry, rel))
-                continue
-
-            if entry.is_tree:
-                (dest / rel).mkdir(parents=True, exist_ok=True)
-                await self._checkout_tree(entry.oid, dest, rel + "/", out)
-                continue
-
-            blob = await self.extract_object(entry.oid)
-            if blob is None:
-                # A blob:none filter clone omits blob bodies, and a shallow
-                # pack can reference blobs the server never sent. Either way
-                # there is nothing to write, but the entry is still indexed and
-                # the caller needs to know so it can fetch the object.
-                self.missing_blobs.add(entry.oid)
-                out.append(_with_path(entry, rel))
-                continue
-
-            path = dest / rel
-
-            if entry.is_symlink:
-                # The blob body is the link target.
-                target = _decode_path(blob)
-                _write_symlink(path, target)
-            else:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(blob)
-                if entry.is_executable:
-                    _make_executable(path)
-
-            # Index by the entry's full path from the repository root. Using
-            # the bare name would collide across directories and leave the
-            # index out of order, which desyncs git's binary search.
             out.append(_with_path(entry, rel))
+            if entry.is_tree:
+                await self._collect_tree(entry.oid, rel + "/", out)
+
+    async def _write_entry(
+        self, dest: Path, rel: str, entry: TreeEntry, before: TreeEntry | None
+    ) -> None:
+        """Put one entry on disk, unless the index already had it and the file is there."""
+        path = dest / rel
+
+        if entry.is_tree:
+            path.mkdir(parents=True, exist_ok=True)
+            return
+
+        if entry.is_submodule:
+            # A gitlink records a commit of another repository. Without
+            # fetching that repo there is no content to write, but the path
+            # must still exist as a directory: git tracks gitlinks by
+            # creating an empty directory, and reports the entry as deleted
+            # otherwise.
+            path.mkdir(parents=True, exist_ok=True)
+            return
+
+        present = path.is_symlink() or path.exists()
+        if before is not None and before.oid == entry.oid and before.mode == entry.mode and present:
+            return
+
+        blob = await self.extract_object(entry.oid)
+        if blob is None:
+            # A blob:none filter clone omits blob bodies, and a shallow
+            # pack can reference blobs the server never sent. Either way
+            # there is nothing to write, but the entry is still indexed and
+            # the caller needs to know so it can fetch the object.
+            self.missing_blobs.add(entry.oid)
+            return
+
+        if entry.is_symlink:
+            # The blob body is the link target.
+            _write_symlink(path, _decode_path(blob))
+            return
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.is_symlink():
+            # write_bytes would follow the link and overwrite its target.
+            path.unlink()
+        path.write_bytes(blob)
+        _set_executable(path, entry.is_executable)
 
     # Back-compat alias for callers expecting the old dict-shaped helper.
     async def extract_tree_dict(self, tree_oid: str) -> dict[str, tuple[str, str]]:
@@ -380,13 +398,151 @@ def _write_symlink(path: Path, target: str) -> None:
         path.write_bytes(target.encode("utf-8", errors="surrogateescape"))
 
 
-def _make_executable(path: Path) -> None:
-    """Set the executable bit where the platform has one."""
+def _set_executable(path: Path, executable: bool) -> None:
+    """Set or clear the executable bits where the platform has them."""
+    bits = stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
     try:
         mode = path.stat().st_mode
-        path.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        if executable:
+            path.chmod(mode | bits)
+        elif os.name != "nt" and mode & bits:
+            path.chmod(mode & ~bits)
     except OSError:
         pass
+
+
+def _blob_oid(data: bytes, like: str) -> str:
+    """The object id git gives a blob with this content, in the hash algorithm ``like`` is written in."""
+    algo = "sha1" if len(like) == 40 else "sha256"
+    return hashlib.new(algo, b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def _worktree_matches(path: Path, oid: str) -> bool:
+    """True when the file or symlink at ``path`` has the content blob ``oid`` names."""
+    try:
+        if path.is_symlink():
+            data = os.readlink(path).encode("utf-8", errors="surrogateescape")
+        elif path.is_file():
+            data = path.read_bytes()
+        else:
+            return False
+    except OSError:
+        return False
+    return oid == EMPTY_BLOB_OID and not data or _blob_oid(data, oid) == oid
+
+
+def _ancestors(rel: str) -> list[str]:
+    parts = rel.split("/")
+    return ["/".join(parts[:i]) for i in range(1, len(parts))]
+
+
+def _keep_paths(new: dict[str, TreeEntry]) -> set[str]:
+    """Directories the target commit still needs (every ancestor of one of its paths)."""
+    keep: set[str] = set()
+    for rel in new:
+        keep.update(_ancestors(rel))
+        if new[rel].is_submodule:
+            keep.add(rel)
+    return keep
+
+
+def _plan_removals(dest: Path, old: dict[str, TreeEntry], new: dict[str, TreeEntry]) -> set[str]:
+    """Tracked paths the target commit drops, or replaces with something of another kind."""
+    out: set[str] = set()
+    for rel, before in old.items():
+        after = new.get(rel)
+        if after is None or after.is_submodule != before.is_submodule:
+            out.add(rel)
+    return out
+
+
+def _refuse_conflicts(
+    dest: Path, old: dict[str, TreeEntry], new: dict[str, TreeEntry], removals: set[str]
+) -> None:
+    """Raise :class:`WorktreeConflictError` if the checkout would lose an untracked or modified file."""
+    modified: set[str] = set()
+    untracked: set[str] = set()
+
+    for rel in removals:
+        gone = old[rel]
+        if gone.is_submodule:
+            continue
+        path = dest / rel
+        if (path.is_symlink() or path.is_file()) and not _worktree_matches(path, gone.oid):
+            modified.add(rel)
+
+    for rel, entry in new.items():
+        if entry.is_submodule:
+            continue
+        before = old.get(rel)
+        if before is not None and before.oid == entry.oid and before.mode == entry.mode:
+            continue
+        path = dest / rel
+        for parent in _ancestors(rel):
+            p = dest / parent
+            if (p.is_symlink() or p.is_file()) and parent not in removals:
+                (modified if parent in old else untracked).add(parent)
+        if path.is_symlink() or path.is_file():
+            if _worktree_matches(path, entry.oid):
+                continue
+            if before is not None and not before.is_submodule:
+                if _worktree_matches(path, before.oid):
+                    continue
+                modified.add(rel)
+            else:
+                untracked.add(rel)
+        elif path.is_dir():
+            # A directory becomes a file: whatever is inside has to be going away too.
+            for inner in path.rglob("*"):
+                if inner.is_dir() and not inner.is_symlink():
+                    continue
+                name = inner.relative_to(dest).as_posix()
+                if name not in removals:
+                    (modified if name in old else untracked).add(name)
+
+    if not modified and not untracked:
+        return
+    lines = []
+    if untracked:
+        lines.append(
+            "untracked files that the checkout would overwrite or remove: " + _names(untracked)
+        )
+    if modified:
+        lines.append(
+            "files with local modifications that the checkout would overwrite or remove: "
+            + _names(modified)
+        )
+    raise WorktreeConflictError(
+        "; ".join(lines)
+        + ". hint: commit, move or delete those paths, then check out again; nothing was changed"
+    )
+
+
+def _names(paths: set[str], limit: int = 20) -> str:
+    ordered = sorted(paths)
+    shown = ", ".join(repr(p) for p in ordered[:limit])
+    return shown + (f" and {len(ordered) - limit} more" if len(ordered) > limit else "")
+
+
+def _remove_tracked(dest: Path, rel: str, before: TreeEntry, keep: set[str]) -> None:
+    """Delete one tracked path, then each parent directory it leaves empty (never ``dest`` itself)."""
+    path = dest / rel
+    try:
+        if before.is_submodule:
+            path.rmdir()  # a gitlink directory with anything inside is left alone
+        elif path.is_symlink() or path.is_file():
+            path.unlink()
+    except OSError:
+        return
+    parent = rel
+    while "/" in parent:
+        parent = parent.rsplit("/", 1)[0]
+        if parent in keep:
+            return
+        try:
+            (dest / parent).rmdir()
+        except OSError:
+            return
 
 
 # ----------------------------------------------------------------------
@@ -555,6 +711,53 @@ def _encode_index_entry(entry: TreeEntry) -> bytes:
     out.extend(b"\0" * pad)
 
     return bytes(out)
+
+
+def read_index(git_dir: Path) -> dict[str, TreeEntry] | None:
+    """The entries of ``.git/index`` as ``{path: entry}``, or ``None`` when there is no usable index.
+
+    Reads version 2 and 3 (what :func:`write_index` and git write by default) with SHA-1 object ids. A
+    version-4 index, a SHA-256 repository, a bad checksum or a truncated file gives ``None``: the caller
+    then knows nothing about what was tracked and removes nothing. Extensions are skipped.
+    """
+    try:
+        data = (Path(git_dir) / "index").read_bytes()
+    except OSError:
+        return None
+    if len(data) < 32 or data[:4] != b"DIRC" or hashlib.sha1(data[:-20]).digest() != data[-20:]:
+        return None
+    version, count = struct.unpack(">II", data[4:12])
+    if version not in (2, 3):
+        return None
+    out: dict[str, TreeEntry] = {}
+    pos = 12
+    end = len(data) - 20
+    for _ in range(count):
+        if pos + 62 > end:
+            return None
+        mode = struct.unpack(">I", data[pos + 24 : pos + 28])[0]
+        oid = data[pos + 40 : pos + 60].hex()
+        flags = struct.unpack(">H", data[pos + 60 : pos + 62])[0]
+        cursor = pos + 62
+        if version >= 3 and flags & 0x4000:
+            cursor += 2
+        nul = data.find(b"\0", cursor, end)
+        if nul == -1:
+            return None
+        name = data[cursor:nul].decode("utf-8", errors="surrogateescape")
+        kind = mode & 0o170000
+        if kind == 0o120000:
+            tree_mode = MODE_SYMLINK
+        elif kind == 0o160000:
+            tree_mode = MODE_SUBMODULE
+        else:
+            tree_mode = MODE_EXEC if mode & 0o111 else MODE_BLOB
+        out.setdefault(name, TreeEntry(name=name, mode=tree_mode, oid=oid))
+        pos = pos + (
+            (62 + (cursor - pos - 62) + len(name.encode("utf-8", errors="surrogateescape")) + 8)
+            & ~7
+        )
+    return out
 
 
 class WorkingDirectoryChecker:

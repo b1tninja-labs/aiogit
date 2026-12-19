@@ -73,6 +73,7 @@ from .errors import (
     TimeoutError_,
     TransportError,
     UnsupportedSchemeError,
+    WorktreeConflictError,
     translate,
 )
 
@@ -167,6 +168,7 @@ __all__ = [
     "TransportError",
     "TreeEntry",
     "UnsupportedSchemeError",
+    "WorktreeConflictError",
     "WorkingDirectoryChecker",
     "blobless_clone",
     "build_pack_index",

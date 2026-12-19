@@ -25,6 +25,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `FilterNotSupportedError`: a filtered fetch against a server that does not advertise `filter` now raises before any
   pack is requested. `require_filter=False` restores the old behaviour of dropping the filter and fetching in full.
 
+### Fixed
+
+- Checkout (`checkout`, `checkout_or_raise`, and the fast-forward in `fetch`) now makes the working tree and
+  `.git/index` match the target commit: files the commit removed are deleted, directories that leaves empty are
+  removed, and a commit with no files writes an empty index. It never deletes an untracked file; a tracked file
+  with local modifications that would be overwritten or deleted, and an untracked file in the way of a new path,
+  raise the new `WorktreeConflictError` (kind `worktree-conflict`, CLI exit 10) naming the paths, before any file
+  is written. A file the commit shares unchanged with the index is no longer rewritten. Executable bits and
+  symlinks follow the commit, including a file turning into a symlink and back.
+- `fetch` moves the local branch only after the working tree was written, so a refused checkout leaves the
+  branch where it was.
+
+### Added (checkout)
+
+- `aiogit.core.repository.checkout.read_index(git_dir)`: the entries of a version 2 or 3 SHA-1 index.
+
 ### Changed
 
 - `clone`, `clone_or_raise`, `clone_with_bundle` and `fetch_or_raise` resolve the token once and send that same

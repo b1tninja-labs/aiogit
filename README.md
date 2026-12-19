@@ -63,6 +63,12 @@ commit and tree are readable. The local branch is fast-forwarded (and the workin
 the branch `HEAD` names, has the remote branch's name and descends from the old tip; a diverged branch keeps
 its ref and files. `max_bytes`, `require_filter` and `filter_spec` apply as for `clone`.
 
+A checkout makes the working tree and `.git/index` match the target commit exactly: a tracked file the commit
+no longer has is deleted, and so is a directory that leaves empty. It never deletes an untracked file, and it
+refuses (`WorktreeConflictError`, which names the paths, before anything is written or the branch moves) to
+overwrite or delete a file with local modifications or to overwrite an untracked one. A file the commit shares
+unchanged with the index is not rewritten, so local edits to it survive.
+
 ## Commit history and bundles
 
 ```python

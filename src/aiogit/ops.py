@@ -780,13 +780,16 @@ async def fetch_or_raise(
             _write_ref(git_dir / "refs" / "remotes" / "origin" / branch, head_oid)
         _write_fetch_head(git_dir, head_oid, branch, repo_url)
 
-        moved = await _advance_local_branch(git_dir, local_branch, branch, head_oid)
+        moved = await _can_advance_local_branch(git_dir, local_branch, branch, head_oid)
         if checkout and moved:
             if tracker.callback is not None:
                 tracker.checkout_started()
+            # The working tree goes first: a checkout that would lose local work raises before the branch moves.
             object_count += await _checkout_filling(
                 git_dir, dest, head_oid, repo_url, client, tracker, timeout
             )
+        if moved:
+            _write_ref(git_dir / "refs" / "heads" / str(local_branch), head_oid)
 
     up_to_date = not fetched
     tracker.done(object_count)
@@ -874,20 +877,17 @@ async def _is_ancestor(git_dir: pathlib.Path, ancestor: str, descendant: str) ->
     return False
 
 
-async def _advance_local_branch(
+async def _can_advance_local_branch(
     git_dir: pathlib.Path, local_branch: str | None, remote_branch: str | None, head_oid: str
 ) -> bool:
-    """Move the checked-out branch to ``head_oid`` when that is a fast-forward; True if the tree should follow."""
+    """True when the checked-out branch should move to ``head_oid``: a fast-forward, or an unborn branch."""
     if local_branch is None or local_branch != remote_branch:
         return False
     ref = f"refs/heads/{local_branch}"
     current = list_refs(git_dir, ("refs/heads/",)).get(ref)
     if current == head_oid:
         return False
-    if current is not None and not await _is_ancestor(git_dir, current, head_oid):
-        return False
-    _write_ref(git_dir / "refs" / "heads" / local_branch, head_oid)
-    return True
+    return current is None or await _is_ancestor(git_dir, current, head_oid)
 
 
 async def _checkout_filling(
