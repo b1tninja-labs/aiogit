@@ -97,13 +97,18 @@ class ProgressTracker:
         """Send one event to the callback, if there is one."""
         if self.callback is None:
             return
-        event = Progress(
-            phase=phase,
-            detail=detail or phase,
-            bytes_downloaded=self.bytes_downloaded,
-            **kwargs,
-        )
         try:
+            rounds = int(kwargs.pop("rounds", 0))
+            total = kwargs.pop("total", None)
+            event = Progress(
+                phase=phase,
+                detail=detail or phase,
+                bytes_downloaded=self.bytes_downloaded,
+                rounds=rounds,
+                total=total,
+                # refs, pack_bytes, missing, objects: per-event counts with no field of their own.
+                extras={key: int(value) for key, value in kwargs.items()},
+            )
             self.callback(event)
         except Exception:
             # A progress callback is decoration. Letting an exception in the

@@ -274,13 +274,6 @@ async def test_clone_many_with_an_empty_list_is_a_usage_error(tmp_path) -> None:
 # --------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AiogitError,
-    reason="ProgressTracker.emit passes refs=/pack_bytes=/missing=/objects= to Progress, which has no "
-    "such fields, so any callback turns the fetch into a TypeError. Fix in progress.py "
-    "(put them in Progress.extras); then drop this marker and the _progress_works probe in cli.py.",
-)
 async def test_pack_packets_reach_a_progress_callback_through_the_protocol_client() -> None:
     """ROADMAP item 4: a fetch reports each side-band packet, with a running byte total."""
     events: list[Progress] = []
@@ -296,17 +289,19 @@ async def test_pack_packets_reach_a_progress_callback_through_the_protocol_clien
     assert tracker.bytes_downloaded == 150
 
 
-async def test_a_clone_without_working_progress_says_so_instead_of_crashing(
+async def test_a_clone_always_hands_the_library_a_progress_printer_unless_quiet(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
+    seen: list[object] = []
+
     async def fake_clone(url: str, dest: object, **kwargs: object) -> ops.NativeGitResult:
-        assert kwargs["on_progress"] is None
+        seen.append(kwargs["on_progress"])
         return ops.NativeGitResult(True, "", "", 0, commit_oid=OID)
 
     monkeypatch.setattr(ops, "clone_or_raise", fake_clone)
-    monkeypatch.setattr(cli, "_progress_works", lambda: False)
-    code, _, err = await _run("clone", "http://x/r.git", str(tmp_path / "c"))
-    assert code == 0 and "progress output is unavailable" in err
+    assert (await _run("clone", "http://x/r.git", str(tmp_path / "c")))[0] == 0
+    assert (await _run("clone", "-q", "http://x/r.git", str(tmp_path / "d")))[0] == 0
+    assert isinstance(seen[0], cli._ProgressPrinter) and seen[1] is None
 
 
 def test_the_progress_printer_writes_a_line_per_phase_change_when_not_a_terminal() -> None:
@@ -390,3 +385,31 @@ def test_main_returns_the_exit_code_and_argparse_rejects_an_unknown_command(
         cli.main(["frobnicate"])
     assert caught.value.code == cli.EXIT_USAGE
     assert cli.main(["info", sys.argv[0]]) == cli.EXIT_LOCAL
+
+
+async def test_fetch_and_clone_many_pass_the_size_cap_and_filter_policy_on(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    seen: list[dict[str, object]] = []
+
+    async def fake_fetch(url: str, dest: object, **kwargs: object) -> ops.NativeGitResult:
+        seen.append(kwargs)
+        return ops.NativeGitResult(True, "", "", 0, commit_oid=OID)
+
+    async def fake_parallel(repos: list[str], dest_dir: object, **kwargs: object):
+        seen.append(kwargs)
+        return {r: ops.NativeGitResult(True, "", "", 0, commit_oid=OID) for r in repos}
+
+    monkeypatch.setattr(ops, "fetch_or_raise", fake_fetch)
+    monkeypatch.setattr(ops, "parallel_clone", fake_parallel)
+    urls = tmp_path / "urls.txt"
+    urls.write_text("http://x/a.git\n", encoding="utf-8")
+    assert (await _run("fetch", "http://x/r", "-q", "--max-bytes", "99", "--no-require-filter"))[
+        0
+    ] == 0
+    assert (await _run("fetch", "http://x/r", "-q"))[0] == 0
+    args = ("clone-many", str(urls), "--dest", str(tmp_path / "d"))
+    assert (await _run(*args, "--max-bytes", "7", "--no-require-filter"))[0] == 0
+    assert (await _run(*args))[0] == 0
+    caps = [(k["max_bytes"], k["require_filter"]) for k in seen]
+    assert caps == [(99, False), (None, True), (7, False), (None, True)]

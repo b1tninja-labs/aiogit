@@ -233,3 +233,24 @@ async def test_clone_reports_a_spent_byte_cap_by_kind_and_stops_the_transfer(
             await ops.clone_or_raise(_url(server), tmp_path / "d", checkout=False, max_bytes=2500)
     finally:
         await server.close()
+
+
+async def test_fetch_and_parallel_clone_enforce_the_byte_cap(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aiogit import ops
+
+    await _clone_refs(monkeypatch)
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    remote = _Remote("shallow filter", [b"x" * 1000 for _ in range(10)])
+    server = await _serve(remote)
+    try:
+        failed = await ops.fetch(_url(server), repo, max_bytes=2500)
+        assert not failed.success and failed.error_kind == "size-limit"
+        with pytest.raises(SizeLimitError):
+            await ops.fetch_or_raise(_url(server), repo, max_bytes=2500)
+        results = await ops.parallel_clone([_url(server)], tmp_path / "many", max_bytes=2500)
+        assert results[_url(server)].error_kind == "size-limit"
+    finally:
+        await server.close()

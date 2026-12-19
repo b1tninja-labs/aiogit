@@ -23,7 +23,7 @@ from typing import TextIO
 from . import __version__, ops
 from .core.repository.checkout import ObjectExtractor, WorkingDirectoryChecker
 from .errors import AiogitError, NotARepositoryError
-from .progress import PHASE_DONE, Progress, ProgressTracker
+from .progress import PHASE_DONE, Progress
 
 EXIT_OK = 0
 EXIT_ERROR = 1  # an AiogitError with no more specific code
@@ -121,26 +121,8 @@ class _ProgressPrinter:
             self._open_line = False
 
 
-def _progress_works() -> bool:
-    """Whether the library can deliver progress events at all.
-
-    ``ProgressTracker.emit`` builds a ``Progress`` from keyword arguments (``refs``, ``pack_bytes``,
-    ``missing``, ``objects``) that ``Progress`` does not accept, so with any callback attached an operation
-    dies with a ``TypeError``. Probe for that instead of assuming it, so progress switches itself on once the
-    library is fixed.
-    """
-    try:
-        ProgressTracker(lambda event: None).discovered(0)
-    except TypeError:
-        return False
-    return True
-
-
 def _make_printer(args: argparse.Namespace, err: TextIO) -> _ProgressPrinter | None:
     if args.quiet:
-        return None
-    if not _progress_works():
-        print("aiogit: note: progress output is unavailable in this build of the library", file=err)
         return None
     return _ProgressPrinter(err)
 
@@ -197,6 +179,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--no-checkout", action="store_true", help="fetch objects, write no working tree"
     )
+    p.add_argument(
+        "--max-bytes",
+        type=int,
+        metavar="N",
+        help="abort once more than N pack bytes have arrived",
+    )
+    p.add_argument(
+        "--no-require-filter",
+        action="store_true",
+        help="accept the full pack when the server does not advertise filter support",
+    )
     p.add_argument("-q", "--quiet", action="store_true", help="no progress output")
     _add_network_options(p, timeout=300)
 
@@ -208,6 +201,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--depth", type=int, default=1, metavar="N", help="history depth (default 1)")
     p.add_argument("--concurrency", type=int, default=5, help="parallel clones (default 5)")
     p.add_argument("--timeout", type=int, default=300, help="seconds per clone (default 300)")
+    p.add_argument(
+        "--max-bytes",
+        type=int,
+        metavar="N",
+        help="abort once more than N pack bytes have arrived",
+    )
+    p.add_argument(
+        "--no-require-filter",
+        action="store_true",
+        help="accept the full pack when the server does not advertise filter support",
+    )
 
     p = sub.add_parser("info", help="describe a local repository")
     p.add_argument("repo", nargs="?", default=".", help="repository or .git directory (default: .)")
@@ -283,6 +287,8 @@ async def _cmd_fetch(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
             depth=args.depth,
             checkout=not args.no_checkout,
             on_progress=printer,
+            max_bytes=args.max_bytes,
+            require_filter=not args.no_require_filter,
             **_auth(args),  # type: ignore[arg-type]
         )
     except AiogitError as exc:
@@ -326,6 +332,8 @@ async def _cmd_clone_many(args: argparse.Namespace, out: TextIO, err: TextIO) ->
         concurrency=args.concurrency,
         depth=args.depth,
         timeout=args.timeout,
+        max_bytes=args.max_bytes,
+        require_filter=not args.no_require_filter,
     )
     failed = 0
     for url in urls:
