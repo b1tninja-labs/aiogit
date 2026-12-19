@@ -14,11 +14,16 @@ import shutil
 import subprocess
 
 import pytest
-from conftest import FakeRepo
+from conftest import BLOB, REF_DELTA, FakeRepo, PackEntry, _make_delta, assemble_pack
 
 from aiogit import clone, fetch_or_raise
 from aiogit.core.protocol.upload_pack import FetchResult, GitProtocolV2Client
-from aiogit.core.repository.fetch import NativePackStore, missing_delta_bases
+from aiogit.core.repository.fetch import (
+    NativePackStore,
+    ObjectSet,
+    build_pack_index,
+    missing_delta_bases,
+)
 
 NAME = "thin/blob"
 BIG = b"".join(
@@ -162,3 +167,34 @@ async def test_a_base_missing_locally_falls_back_to_a_full_fetch(git_server, tmp
     assert result.success and result.commit_oid == c2
     assert (dest / "big.txt").read_bytes() == BIG2
     assert (dest / ".git" / "refs" / "remotes" / "origin" / "main").read_text().strip() == c2
+
+
+# --------------------------------------------------------------------------
+# Packs written by hand
+# --------------------------------------------------------------------------
+
+
+def _chain() -> tuple[list[PackEntry], dict[str, bytes]]:
+    """``a`` whole, ``b`` a REF_DELTA on ``a``, ``c`` a REF_DELTA on ``b``."""
+    a, b, c = b"alpha " * 50, b"alpha " * 50 + b"beta\n", b"alpha " * 50 + b"beta\ngamma\n"
+    oids = {_oid(x): x for x in (a, b, c)}
+    ia, ib, ic = _oid(a), _oid(b), _oid(c)
+    return [
+        PackEntry(BLOB, a, ia),
+        PackEntry(REF_DELTA, _make_delta(a, b), ib, base=ia),
+        PackEntry(REF_DELTA, _make_delta(b, c), ic, base=ib),
+    ], oids
+
+
+def test_a_ref_delta_whose_base_is_later_in_the_pack_resolves() -> None:
+    entries, oids = _chain()
+    pack = assemble_pack([entries[1], entries[0]])  # delta first, its base after it
+
+    assert missing_delta_bases(pack) == []
+    built = ObjectSet.from_packs([pack]).objects
+    assert {
+        bytes.fromhex(o): (3, body)
+        for o, body in oids.items()
+        if o in {entries[0].oid, entries[1].oid}
+    } == built
+    assert build_pack_index(pack)[:4] == b"\xfftOc"
