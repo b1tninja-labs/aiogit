@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `credentials: CredentialManager | None = None` (keyword-only) on `clone`, `clone_or_raise`, `fetch`,
+  `fetch_or_raise`, `ls_remote`, `ls_remote_or_raise`, `blobless_clone`, `parallel_clone` and `clone_with_bundle`.
+  The operation resolves its token once through that manager, so a custom `CredentialConfig` applies; before, each
+  call built a default `CredentialManager()` and so ran `gh --version` and `gh auth token` every time. An explicit
+  `token=` never consults a source. `parallel_clone` resolves once per distinct host, not once per repository.
+
 - `fallback_to_fetch: bool = False` and `policy: HttpPolicy | None = None` (keyword-only) on `clone_with_bundle`.
   git treats a failed bundle as an optimisation failure; with `fallback_to_fetch=True` a bundle that cannot be
   downloaded or applied discards the bundles applied so far and clones with `ops.clone`, but only when `dest` did

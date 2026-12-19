@@ -151,7 +151,11 @@ def _failure(exc: BaseException, url: str | None = None) -> NativeGitResult:
 
 
 async def ls_remote(
-    repo_url: str, timeout: int = 60, *, policy: HttpPolicy | None = None
+    repo_url: str,
+    timeout: int = 60,
+    *,
+    policy: HttpPolicy | None = None,
+    credentials: CredentialManager | None = None,
 ) -> dict[str, str]:
     """List remote refs over the HTTP smart protocol.
 
@@ -160,6 +164,7 @@ async def ls_remote(
         timeout: Total timeout in seconds.
         policy: Redirect, decompression and read-timeout limits (:class:`HttpPolicy`); the defaults refuse a
             redirect to another host.
+        credentials: The :class:`CredentialManager` that resolves the token; a default one when omitted.
 
     Returns:
         Mapping of ref name to object ID.
@@ -171,7 +176,9 @@ async def ls_remote(
     *why*.
     """
     try:
-        return await ls_remote_or_raise(repo_url, timeout=timeout, policy=policy)
+        return await ls_remote_or_raise(
+            repo_url, timeout=timeout, policy=policy, credentials=credentials
+        )
     except AiogitError:
         return {}
 
@@ -183,6 +190,7 @@ async def ls_remote_or_raise(
     token: str | None = None,
     auto_resolve_token: bool = True,
     policy: HttpPolicy | None = None,
+    credentials: CredentialManager | None = None,
 ) -> dict[str, str]:
     """Like :func:`ls_remote`, but raises :class:`AiogitError` on failure.
 
@@ -194,6 +202,8 @@ async def ls_remote_or_raise(
         auto_resolve_token: If True (default), automatically resolve a token
             from available sources (env vars, gh CLI, keyring) when token is None.
         policy: Redirect, decompression and read-timeout limits (:class:`HttpPolicy`).
+        credentials: The :class:`CredentialManager` that resolves the token (so a custom
+            :class:`CredentialConfig` applies); a default one when omitted. Not consulted when ``token`` is given.
 
     Raises:
         UnsupportedSchemeError: The scheme is not http or https.
@@ -208,9 +218,7 @@ async def ls_remote_or_raise(
         )
 
     # Auto-resolve token if not provided and auto-resolution is enabled
-    if token is None and auto_resolve_token:
-        manager = CredentialManager()
-        token = manager.get_token_for_url(repo_url)
+    token = _resolve_token(repo_url, token, auto_resolve_token, credentials)
 
     try:
         client = GitHTTPClient(repo_url, timeout, token=token, policy=policy)
@@ -225,14 +233,21 @@ async def ls_remote_or_raise(
         raise translate(exc, url=repo_url) from exc
 
 
-def _resolve_token(repo_url: str, token: str | None, auto_resolve_token: bool) -> str | None:
+def _resolve_token(
+    repo_url: str,
+    token: str | None,
+    auto_resolve_token: bool,
+    credentials: CredentialManager | None = None,
+) -> str | None:
     """The token every request of one operation carries: the explicit one, else the resolved one.
 
     Resolved once, so that discovery, the pack requests and the fill rounds cannot disagree about whether
-    (or as whom) they are authenticated. The token is only ever sent to the host of ``repo_url``.
+    (or as whom) they are authenticated. The token is only ever sent to the host of ``repo_url``. An explicit
+    ``token`` never touches a credential source (no ``gh`` is spawned); ``credentials`` replaces the default
+    manager, and with it the configured sources, for the one lookup.
     """
     if token is None and auto_resolve_token:
-        return CredentialManager().get_token_for_url(repo_url)
+        return (credentials or CredentialManager()).get_token_for_url(repo_url)
     return token
 
 
@@ -645,6 +660,7 @@ async def clone(
     max_pack_bytes: int | None = DEFAULT_MAX_PACK_BYTES,
     max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES,
     policy: HttpPolicy | None = None,
+    credentials: CredentialManager | None = None,
 ) -> NativeGitResult:
     """Clone a repository: fetch a pack, write the working tree.
 
@@ -677,6 +693,8 @@ async def clone(
         max_inflated_bytes: Per pack, the most it may inflate to and, separately, its deltas reconstruct;
             off by default. :class:`SizeLimitError` past it, before the memory is spent.
         policy: Redirect, decompression and read-timeout limits (:class:`HttpPolicy`) for every request.
+        credentials: The :class:`CredentialManager` that resolves the token, once per operation, so a custom
+            :class:`CredentialConfig` applies; a default one when omitted. Never consulted when ``token`` is given.
 
     Returns:
         :class:`NativeGitResult` describing what happened. On failure,
@@ -688,7 +706,7 @@ async def clone(
     tracker = ProgressTracker(on_progress, url=repo_url)
 
     # Resolved once: the same token goes to ls-remote, the pack requests and the fill rounds.
-    token = _resolve_token(repo_url, token, auto_resolve_token)
+    token = _resolve_token(repo_url, token, auto_resolve_token, credentials)
 
     try:
         check_remote_name(remote_name)
@@ -825,6 +843,7 @@ async def clone_or_raise(
     max_pack_bytes: int | None = DEFAULT_MAX_PACK_BYTES,
     max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES,
     policy: HttpPolicy | None = None,
+    credentials: CredentialManager | None = None,
 ) -> NativeGitResult:
     """Like :func:`clone`, but raises :class:`AiogitError` instead.
 
@@ -856,7 +875,7 @@ async def clone_or_raise(
     tracker = ProgressTracker(on_progress, url=repo_url)
 
     # Resolved once: the same token goes to ls-remote, the pack requests and the fill rounds.
-    token = _resolve_token(repo_url, token, auto_resolve_token)
+    token = _resolve_token(repo_url, token, auto_resolve_token, credentials)
 
     refs = await ls_remote_or_raise(
         repo_url, timeout, token=token, auto_resolve_token=False, policy=policy
@@ -969,6 +988,7 @@ async def fetch(
     max_pack_bytes: int | None = DEFAULT_MAX_PACK_BYTES,
     max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES,
     policy: HttpPolicy | None = None,
+    credentials: CredentialManager | None = None,
 ) -> NativeGitResult:
     """Fetch the remote HEAD (or the ``branches`` and ``tags`` asked for) into an existing repository.
 
@@ -987,7 +1007,7 @@ async def fetch(
         max_bytes: Abort with :class:`SizeLimitError` once more than this many pack bytes have arrived.
         require_filter: Raise :class:`FilterNotSupportedError` instead of dropping an unadvertised filter.
         remote_name, branches, tags, prune: See :func:`fetch_or_raise`.
-        max_pack_bytes, max_inflated_bytes, policy: See :func:`fetch_or_raise`.
+        max_pack_bytes, max_inflated_bytes, policy, credentials: See :func:`fetch_or_raise`.
     """
     try:
         git_dir = dest / ".git"
@@ -1014,6 +1034,7 @@ async def fetch(
             max_pack_bytes=max_pack_bytes,
             max_inflated_bytes=max_inflated_bytes,
             policy=policy,
+            credentials=credentials,
         )
 
     except AiogitError as exc:
@@ -1043,6 +1064,7 @@ async def fetch_or_raise(
     max_pack_bytes: int | None = DEFAULT_MAX_PACK_BYTES,
     max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES,
     policy: HttpPolicy | None = None,
+    credentials: CredentialManager | None = None,
 ) -> NativeGitResult:
     """Like :func:`fetch`, but raises :class:`AiogitError` instead.
 
@@ -1098,6 +1120,8 @@ async def fetch_or_raise(
             before the pack is completed and indexed, and for the packs of the blob fill); off by default.
             :class:`SizeLimitError` past it.
         policy: Redirect, decompression and read-timeout limits (:class:`HttpPolicy`) for every request.
+        credentials: The :class:`CredentialManager` that resolves the token, once per operation, so a custom
+            :class:`CredentialConfig` applies; a default one when omitted. Never consulted when ``token`` is given.
 
     Returns:
         The result; ``pack_size`` is the bytes received and ``object_count`` the objects that arrived (the
@@ -1115,7 +1139,7 @@ async def fetch_or_raise(
         raise NotARepositoryError("not a git repository")
 
     patterns = None if branches is None else branch_patterns(branches)
-    token = _resolve_token(repo_url, token, auto_resolve_token)
+    token = _resolve_token(repo_url, token, auto_resolve_token, credentials)
     refs = await ls_remote_or_raise(
         repo_url, timeout, token=token, auto_resolve_token=False, policy=policy
     )
@@ -1424,6 +1448,7 @@ async def blobless_clone(
     max_pack_bytes: int | None = DEFAULT_MAX_PACK_BYTES,
     max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES,
     policy: HttpPolicy | None = None,
+    credentials: CredentialManager | None = None,
 ) -> NativeGitResult:
     """Clone commits and trees without file contents (``blob:none``).
 
@@ -1441,6 +1466,7 @@ async def blobless_clone(
         max_pack_bytes=max_pack_bytes,
         max_inflated_bytes=max_inflated_bytes,
         policy=policy,
+        credentials=credentials,
     )
 
 
@@ -1512,6 +1538,15 @@ async def parallel_ls_remote(
     return output
 
 
+def _host_key(repo_url: str) -> str:
+    """The host a token is for: the netloc after any userinfo, lower-cased."""
+    try:
+        netloc = urlparse(repo_url).netloc
+    except ValueError:
+        return ""
+    return netloc.rpartition("@")[2].lower()
+
+
 async def parallel_clone(
     repos: list[str],
     dest_dir: pathlib.Path,
@@ -1524,13 +1559,23 @@ async def parallel_clone(
     max_pack_bytes: int | None = DEFAULT_MAX_PACK_BYTES,
     max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES,
     policy: HttpPolicy | None = None,
+    credentials: CredentialManager | None = None,
 ) -> dict[str, NativeGitResult]:
     """Clone many repositories concurrently.
 
     ``max_bytes``, ``require_filter``, ``max_pack_bytes``, ``max_inflated_bytes`` and ``policy`` apply to each
     repository on its own, as they do to :func:`clone`.
+
+    A token is resolved once per distinct host (through ``credentials`` when given), before any clone starts,
+    not once per repository: a hundred repositories on one host cost one lookup, and no ``gh`` process each.
     """
     semaphore = asyncio.Semaphore(concurrency)
+    manager = credentials or CredentialManager()
+    tokens: dict[str, str | None] = {}
+    for repo in repos:
+        host = _host_key(repo)
+        if host not in tokens:
+            tokens[host] = manager.get_token_for_url(repo)
 
     async def _clone(repo: str) -> tuple[str, NativeGitResult]:
         async with semaphore:
@@ -1547,6 +1592,8 @@ async def parallel_clone(
                 max_pack_bytes=max_pack_bytes,
                 max_inflated_bytes=max_inflated_bytes,
                 policy=policy,
+                token=tokens[_host_key(repo)],
+                auto_resolve_token=False,
             )
             return repo, result
 

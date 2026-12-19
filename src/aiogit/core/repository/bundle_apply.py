@@ -52,6 +52,7 @@ from .fetch import (
 )
 
 if TYPE_CHECKING:
+    from ...auth.credentials import CredentialManager
     from ...ops import NativeGitResult
     from ...progress import ProgressCallback
 
@@ -441,6 +442,7 @@ async def clone_with_bundle(
     max_bundle_bytes: int | None = None,
     policy: HttpPolicy | None = None,
     fallback_to_fetch: bool = False,
+    credentials: CredentialManager | None = None,
 ) -> NativeGitResult:
     """Clone ``repo_url`` into ``dest``, downloading the bundles the server lists instead of a full pack.
 
@@ -450,6 +452,9 @@ async def clone_with_bundle(
     :class:`~aiogit.errors.SizeLimitError`. ``max_bundle_bytes`` bounds each bundle separately; a ``Content-Length``
     above the remaining budget or above it refuses the download before its body is read. What the bundles lack is fetched with their tips as ``have`` lines. A server that does not
     advertise ``bundle-uri`` or lists none gets a plain :func:`aiogit.ops.clone`.
+
+    ``credentials`` is the :class:`~aiogit.auth.credentials.CredentialManager` that resolves the token (once); it is
+    not consulted when ``token`` is given.
 
     ``policy`` is the :class:`~aiogit.core.transport.guarded.HttpPolicy` of the requests to the repository and, with
     cross-host redirects always allowed, of the bundle downloads (see :func:`~aiogit.fetch_bundle`).
@@ -462,11 +467,9 @@ async def clone_with_bundle(
     server's (:class:`BundleFormatError`) are never papered over: they fail the clone either way.
     """
     from ... import ops  # a module-level import would be circular
-    from ...auth.credentials import CredentialManager
     from ...progress import ProgressTracker
 
-    if token is None and auto_resolve_token:
-        token = CredentialManager().get_token_for_url(repo_url)
+    token = ops._resolve_token(repo_url, token, auto_resolve_token, credentials)
 
     async def plain() -> NativeGitResult:
         return await ops.clone(
