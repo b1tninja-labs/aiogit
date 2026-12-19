@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `max_bytes` on `fetch`, `fetch_pack`, `fetch_pack_set`, `fetch_missing_blobs`, `clone`, `clone_or_raise` and
   `blobless_clone`: pack bytes (side-band channel 1) are counted as they arrive and the transfer aborts with
   `SizeLimitError` the moment the total passes it.
+- `list_bundles(client)` and `fetch_bundle(uri, max_bytes=...)` (`aiogit.core.protocol.bundle`): the protocol-v2
+  `bundle-uri` command and the v2/v3 bundle file format. The repository token is sent only to the repository's host;
+  `max_bytes` aborts the download with `SizeLimitError`. Applying a bundle to a repository is not done here.
 - `FilterNotSupportedError`: a filtered fetch against a server that does not advertise `filter` now raises before any
   pack is requested. `require_filter=False` restores the old behaviour of dropping the filter and fetching in full.
 
