@@ -1223,7 +1223,7 @@ def test_a_bundle_header_with_a_million_refs_and_no_terminator_is_refused_in_lin
     header = b"# v2 git bundle\n" + b"".join(
         b"%040x refs/heads/b%d\n" % (i, i) for i in range(1_000_000)
     )
-    with pytest.raises(ProtocolError, match="not terminated"):
+    with pytest.raises(ProtocolError, match="object id"):
         bounded(lambda: parse_bundle_header(header), seconds=30)
     # with the terminator the same header parses in full
     version, _caps, refs, _prereq, offset = bounded(
@@ -1337,7 +1337,9 @@ def test_a_bundle_download_whose_header_never_ends_is_not_searched_again_from_th
     from aiogit.errors import ProtocolError
 
     monkeypatch.setattr(bundle_module, "_CHUNK", 256)
-    body = b"# v2 git bundle\n" + b"x" * (6 * 1024 * 1024)  # no newline at all: 24000 small chunks
+    # many short lines and no blank line, so the header never ends and no line is long: 24000 small chunks. (One
+    # endless line is refused while it streams; see test_bundle_guards.)
+    body = b"# v2 git bundle\n" + b"x\n" * (3 * 1024 * 1024)
 
     async def serve(_request: web.Request) -> web.Response:
         return web.Response(body=body)
@@ -1346,7 +1348,7 @@ def test_a_bundle_download_whose_header_never_ends_is_not_searched_again_from_th
         app = web.Application()
         app.router.add_get("/b", serve)
         async with TestServer(app) as server:
-            with pytest.raises(ProtocolError, match="not terminated"):
+            with pytest.raises(ProtocolError, match="object id"):
                 await bundle_module.fetch_bundle_or_list(
                     str(server.make_url("/b")), self_contained_only=True, max_list_bytes=20_000_000
                 )
