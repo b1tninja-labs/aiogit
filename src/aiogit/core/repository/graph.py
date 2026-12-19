@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ...errors import CommitNotFoundError, CorruptDataError
+from .boundedread import MAX_SHALLOW_BYTES, read_bounded_text
 from .checkout import ObjectExtractor
 
 _OID_RE = re.compile(r"^[0-9a-f]{40}$|^[0-9a-f]{64}$")
@@ -115,7 +116,7 @@ def read_shallow(git_dir: Path) -> frozenset[str]:
     """Return the OIDs in ``.git/shallow`` (empty if the file is absent)."""
     path = Path(git_dir) / "shallow"
     try:
-        text = path.read_text(encoding="ascii", errors="replace")
+        text = read_bounded_text(path, MAX_SHALLOW_BYTES, encoding="ascii")
     except OSError:
         return frozenset()
     return frozenset(line.strip() for line in text.splitlines() if line.strip())

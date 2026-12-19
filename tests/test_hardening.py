@@ -1148,7 +1148,7 @@ async def test_resolve_rev_on_hostile_head_and_ref_files(tmp_path: Any) -> None:
         (git_dir / "HEAD").write_bytes(content)
         try:
             await asyncio.wait_for(resolve_rev(git_dir, "HEAD"), CASE_SECONDS)
-        except CommitNotFoundError:
+        except (CommitNotFoundError, CorruptDataError):  # a HEAD over 4 KiB is corrupt data, unread
             pass
 
 
