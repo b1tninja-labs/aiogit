@@ -442,3 +442,47 @@ async def test_mode_any_with_a_single_incremental_bundle_fails_the_same_way(
         await server.close()
     assert not result.success and result.error_kind == "bundle-prerequisite"
     assert fake.downloads == ["inc"]
+
+
+# ------------------------------------------------------------------ (4) mode=all, a bundle that 404s
+
+
+async def test_a_bundle_that_404s_mid_list_stops_the_clone_with_nothing_half_applied(
+    tmp_path: pathlib.Path,
+) -> None:
+    repo, (c1, c2, c3) = _history()
+    files = {
+        "a": make_bundle(repo, {"refs/heads/main": c1}),
+        "b": make_bundle(repo, {"refs/heads/main": c2}, prerequisites=[c1]),
+        "c": make_bundle(repo, {"refs/heads/main": c3}, prerequisites=[c2]),
+    }
+    # listed newest first; creationToken puts a, b, c in that order, and b is gone
+    fake, server = await serve(
+        {NAME: repo},
+        files=files,
+        entries=[("c", "c", 3), ("b", "b", 2), ("a", "a", 1)],
+        broken={"b"},
+    )
+    dest = tmp_path / "w"
+    try:
+        result = await clone_with_bundle(fake.url(NAME), dest, auto_resolve_token=False)
+        assert not result.success and result.error_kind == "protocol"
+        assert "HTTP 404" in result.error and "/bundles/b" in result.error
+        # a was applied whole; b was never applied and c was never downloaded
+        assert fake.downloads == ["a", "b"]
+        git_dir = dest / ".git"
+        assert len(list((git_dir / "objects" / "pack").glob("*.idx"))) == 1
+        assert list_refs(git_dir, ("refs/heads/",)) == {}
+        assert fake.requests_for("fetch") == []
+        _fsck_sha1(dest)
+
+        # the failure is retryable: once b is back, the same destination clones through all three
+        fake.broken.clear()
+        fake.downloads.clear()
+        again = await clone_with_bundle(fake.url(NAME), dest, auto_resolve_token=False)
+        assert again.success, again.error
+        assert again.commit_oid == c3 and fake.downloads == ["a", "b", "c"]
+        assert (dest / "f2.txt").read_bytes() == b"file 2\n"
+        _fsck_sha1(dest)
+    finally:
+        await server.close()
