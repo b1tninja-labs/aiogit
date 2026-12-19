@@ -106,6 +106,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `read_bounded_bytes` and `read_bounded_text` asked the file object for `limit + 1` bytes, which allocates that
+  many before reading any: reading a 40-byte index with the 2 GiB pack-index limit, or a small `.git/index` with its
+  1 GiB limit, reserved gigabytes. They now allocate for what the file holds; the limits are unchanged.
 - The pack index writer put an offset of 4 GiB or more (one with bit 31 clear) in a 4-byte slot and failed with
   `struct.error`, so a pack past 4 GiB could not be indexed; every offset from 2 GiB up now goes in the 8-byte table.
 - `GhCliSource`: the `timeout` could be outlived. `subprocess.run` kills only the direct child and then waits for
