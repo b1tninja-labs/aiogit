@@ -385,3 +385,31 @@ def test_main_returns_the_exit_code_and_argparse_rejects_an_unknown_command(
         cli.main(["frobnicate"])
     assert caught.value.code == cli.EXIT_USAGE
     assert cli.main(["info", sys.argv[0]]) == cli.EXIT_LOCAL
+
+
+async def test_fetch_and_clone_many_pass_the_size_cap_and_filter_policy_on(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    seen: list[dict[str, object]] = []
+
+    async def fake_fetch(url: str, dest: object, **kwargs: object) -> ops.NativeGitResult:
+        seen.append(kwargs)
+        return ops.NativeGitResult(True, "", "", 0, commit_oid=OID)
+
+    async def fake_parallel(repos: list[str], dest_dir: object, **kwargs: object):
+        seen.append(kwargs)
+        return {r: ops.NativeGitResult(True, "", "", 0, commit_oid=OID) for r in repos}
+
+    monkeypatch.setattr(ops, "fetch_or_raise", fake_fetch)
+    monkeypatch.setattr(ops, "parallel_clone", fake_parallel)
+    urls = tmp_path / "urls.txt"
+    urls.write_text("http://x/a.git\n", encoding="utf-8")
+    assert (await _run("fetch", "http://x/r", "-q", "--max-bytes", "99", "--no-require-filter"))[
+        0
+    ] == 0
+    assert (await _run("fetch", "http://x/r", "-q"))[0] == 0
+    args = ("clone-many", str(urls), "--dest", str(tmp_path / "d"))
+    assert (await _run(*args, "--max-bytes", "7", "--no-require-filter"))[0] == 0
+    assert (await _run(*args))[0] == 0
+    caps = [(k["max_bytes"], k["require_filter"]) for k in seen]
+    assert caps == [(99, False), (None, True), (7, False), (None, True)]

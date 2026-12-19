@@ -179,6 +179,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--no-checkout", action="store_true", help="fetch objects, write no working tree"
     )
+    p.add_argument(
+        "--max-bytes",
+        type=int,
+        metavar="N",
+        help="abort once more than N pack bytes have arrived",
+    )
+    p.add_argument(
+        "--no-require-filter",
+        action="store_true",
+        help="accept the full pack when the server does not advertise filter support",
+    )
     p.add_argument("-q", "--quiet", action="store_true", help="no progress output")
     _add_network_options(p, timeout=300)
 
@@ -190,6 +201,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--depth", type=int, default=1, metavar="N", help="history depth (default 1)")
     p.add_argument("--concurrency", type=int, default=5, help="parallel clones (default 5)")
     p.add_argument("--timeout", type=int, default=300, help="seconds per clone (default 300)")
+    p.add_argument(
+        "--max-bytes",
+        type=int,
+        metavar="N",
+        help="abort once more than N pack bytes have arrived",
+    )
+    p.add_argument(
+        "--no-require-filter",
+        action="store_true",
+        help="accept the full pack when the server does not advertise filter support",
+    )
 
     p = sub.add_parser("info", help="describe a local repository")
     p.add_argument("repo", nargs="?", default=".", help="repository or .git directory (default: .)")
@@ -265,6 +287,8 @@ async def _cmd_fetch(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
             depth=args.depth,
             checkout=not args.no_checkout,
             on_progress=printer,
+            max_bytes=args.max_bytes,
+            require_filter=not args.no_require_filter,
             **_auth(args),  # type: ignore[arg-type]
         )
     except AiogitError as exc:
@@ -308,6 +332,8 @@ async def _cmd_clone_many(args: argparse.Namespace, out: TextIO, err: TextIO) ->
         concurrency=args.concurrency,
         depth=args.depth,
         timeout=args.timeout,
+        max_bytes=args.max_bytes,
+        require_filter=not args.no_require_filter,
     )
     failed = 0
     for url in urls:

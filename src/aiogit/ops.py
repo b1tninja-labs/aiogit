@@ -575,6 +575,8 @@ async def fetch(
     *,
     token: str | None = None,
     auto_resolve_token: bool = True,
+    max_bytes: int | None = None,
+    require_filter: bool = True,
 ) -> NativeGitResult:
     """Fetch the remote HEAD into an existing repository.
 
@@ -590,6 +592,8 @@ async def fetch(
         token: Optional GitHub personal access token for private repositories.
         auto_resolve_token: If True (default), automatically resolve a token
             from available sources when token is None.
+        max_bytes: Abort with :class:`SizeLimitError` once more than this many pack bytes have arrived.
+        require_filter: Raise :class:`FilterNotSupportedError` instead of dropping an unadvertised filter.
     """
     try:
         git_dir = dest / ".git"
@@ -605,6 +609,8 @@ async def fetch(
             on_progress=on_progress,
             token=token,
             auto_resolve_token=auto_resolve_token,
+            max_bytes=max_bytes,
+            require_filter=require_filter,
         )
 
     except AiogitError as exc:
@@ -623,6 +629,8 @@ async def fetch_or_raise(
     *,
     token: str | None = None,
     auto_resolve_token: bool = True,
+    max_bytes: int | None = None,
+    require_filter: bool = True,
 ) -> NativeGitResult:
     """Like :func:`fetch`, but raises :class:`AiogitError` instead.
 
@@ -636,6 +644,8 @@ async def fetch_or_raise(
         token: Optional GitHub personal access token for private repositories.
         auto_resolve_token: If True (default), automatically resolve a token
             from available sources when token is None.
+        max_bytes: Abort with :class:`SizeLimitError` once more than this many pack bytes have arrived.
+        require_filter: Raise :class:`FilterNotSupportedError` instead of dropping an unadvertised filter.
 
     Raises:
         NotARepositoryError: ``dest`` has no ``.git``.
@@ -662,6 +672,8 @@ async def fetch_or_raise(
         timeout=timeout,
         depth=depth,
         progress=tracker,
+        max_bytes=max_bytes,
+        require_filter=require_filter,
     )
 
     store = NativePackStore(git_dir / "objects" / "pack")
@@ -803,8 +815,14 @@ async def parallel_clone(
     concurrency: int = 5,
     depth: int = 1,
     timeout: int = 300,
+    *,
+    max_bytes: int | None = None,
+    require_filter: bool = True,
 ) -> dict[str, NativeGitResult]:
-    """Clone many repositories concurrently."""
+    """Clone many repositories concurrently.
+
+    ``max_bytes`` and ``require_filter`` apply to each repository on its own, as they do to :func:`clone`.
+    """
     semaphore = asyncio.Semaphore(concurrency)
 
     async def _clone(repo: str) -> tuple[str, NativeGitResult]:
@@ -812,7 +830,14 @@ async def parallel_clone(
             name = repo.rstrip("/").rsplit("/", 1)[-1]
             name = name.removesuffix(".git")
             dest = dest_dir / name
-            result = await clone(repo, dest, timeout=timeout, depth=depth)
+            result = await clone(
+                repo,
+                dest,
+                timeout=timeout,
+                depth=depth,
+                max_bytes=max_bytes,
+                require_filter=require_filter,
+            )
             return repo, result
 
     results = await asyncio.gather(*[_clone(repo) for repo in repos], return_exceptions=True)
