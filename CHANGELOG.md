@@ -21,6 +21,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ProtocolError`. Redirects were followed by `aiohttp` to any host, up to ten, and a bomb was inflated unbounded.
   The bundle download paths do not use it yet.
 
+- The opt-in limits reach the high-level API; each is keyword-only and off unless given. `max_pack_bytes`,
+  `max_inflated_bytes` and `policy: HttpPolicy | None` on `clone`, `clone_or_raise`, `fetch`, `fetch_or_raise`,
+  `blobless_clone` and `parallel_clone`; `max_pack_bytes` and `policy` on `fetch_pack_set`, `fetch_pack` and
+  `fetch_missing_blobs`; `policy` on `ls_remote` and `ls_remote_or_raise`. The policy goes to the discovery
+  request, the pack requests and the blob-fill rounds, and `max_inflated_bytes` to every pack the operation stores
+  (and, for a fetch, to the thin pack before it is completed). Pack data is still not capped by default. The CLI
+  `clone` and `fetch` take `--max-inflated-bytes`, `--max-redirects`, `--allow-cross-host-redirects` and
+  `--read-timeout` (`--max-bytes` was already there); a policy flag not given keeps the library default.
+
 ### Fixed
 
 - `WorkingDirectoryChecker.get_current_commit` read HEAD and the ref with the locale's encoding and followed any

@@ -28,7 +28,8 @@ from ...errors import (
 )
 from ...progress import PHASE_FETCH, PHASE_FILL, ProgressTracker
 from ..objects.format import DEFAULT_FORMAT, hash_object, raw_len, read_object_format
-from ..protocol.upload_pack import FetchResult, GitProtocolV2Client
+from ..protocol.upload_pack import DEFAULT_MAX_PACK_BYTES, FetchResult, GitProtocolV2Client
+from ..transport.guarded import HttpPolicy
 
 # How many missing delta bases to request per follow-up round. Small on
 # purpose: see fetch_pack_set.
@@ -730,6 +731,8 @@ async def fetch_pack(
     max_bytes: int | None = None,
     require_filter: bool = True,
     session: aiohttp.ClientSession | None = None,
+    max_pack_bytes: int | None = DEFAULT_MAX_PACK_BYTES,
+    policy: HttpPolicy | None = None,
 ) -> FetchResult:
     """Fetch a pack over protocol v2.
 
@@ -741,6 +744,9 @@ async def fetch_pack(
         filter_spec: Partial-clone filter, e.g. ``"blob:none"``.
         want_refs: Ref names to request (uses ``want-ref``).
         token: Optional GitHub personal access token for private repositories.
+        max_bytes: Abort with :class:`SizeLimitError` once more than this many pack bytes have arrived.
+        max_pack_bytes: The most one fetch buffers as pack data; off by default.
+        policy: The redirect, decompression and read-timeout limits (:class:`HttpPolicy`).
 
     Returns:
         The :class:`FetchResult`, whose ``pack_data`` is a valid pack file.
@@ -756,6 +762,8 @@ async def fetch_pack(
         max_bytes=max_bytes,
         require_filter=require_filter,
         session=session,
+        max_pack_bytes=max_pack_bytes,
+        policy=policy,
     )
     result = await client.fetch(
         want_oids=want_oids,
@@ -893,6 +901,8 @@ async def fetch_missing_blobs(
     require_filter: bool = True,
     session: aiohttp.ClientSession | None = None,
     client: GitProtocolV2Client | None = None,
+    max_pack_bytes: int | None = DEFAULT_MAX_PACK_BYTES,
+    policy: HttpPolicy | None = None,
 ) -> list[bytes]:
     """Fetch objects that a shallow pack references but does not contain.
 
@@ -915,7 +925,11 @@ async def fetch_missing_blobs(
         max_bytes: Abort with :class:`SizeLimitError` once more than this many pack bytes have arrived.
         require_filter: Raise :class:`FilterNotSupportedError` instead of dropping an unadvertised filter.
         client: An existing client to fetch with. It keeps its cached ``info/refs`` advertisement, its session
-            and its running byte total, so ``max_bytes`` here is ignored: the client's own cap is the budget.
+            and its running byte total, so ``max_bytes``, ``max_pack_bytes`` and ``policy`` here are ignored: the
+            client's own are the limits.
+        max_pack_bytes: The most one fetch buffers as pack data (off by default); used when no ``client`` is given.
+        policy: The redirect, decompression and read-timeout limits (:class:`HttpPolicy`); used when no
+            ``client`` is given.
 
     Returns:
         Any packs the server sent in response, possibly empty. The caller
@@ -930,6 +944,8 @@ async def fetch_missing_blobs(
             max_bytes=max_bytes,
             require_filter=require_filter,
             session=session,
+            max_pack_bytes=max_pack_bytes,
+            policy=policy,
         )
     missing = [oid for oid in needed if bytes.fromhex(oid) not in have.objects]
     if not missing:
@@ -984,6 +1000,8 @@ async def fetch_pack_set(
     session: aiohttp.ClientSession | None = None,
     client: GitProtocolV2Client | None = None,
     max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES,
+    max_pack_bytes: int | None = DEFAULT_MAX_PACK_BYTES,
+    policy: HttpPolicy | None = None,
 ) -> tuple[list[bytes], FetchResult]:
     """Fetch a pack plus any follow-up packs needed to resolve thin deltas.
 
@@ -1011,6 +1029,9 @@ async def fetch_pack_set(
             advertisement, session and byte total. ``max_bytes`` and ``require_filter`` are then the client's.
         max_inflated_bytes: Per-pack cap on the bytes a pack inflates to and its deltas reconstruct, applied
             while the follow-up rounds look for missing bases; :class:`SizeLimitError` past it. ``None`` lifts it.
+        max_pack_bytes: The most one fetch buffers as pack data (off by default); ignored when ``client`` is given.
+        policy: The redirect, decompression and read-timeout limits (:class:`HttpPolicy`); ignored when
+            ``client`` is given.
     """
     if session is None and client is None:
         async with aiohttp.ClientSession() as shared:
@@ -1027,6 +1048,8 @@ async def fetch_pack_set(
                 require_filter=require_filter,
                 session=shared,
                 max_inflated_bytes=max_inflated_bytes,
+                max_pack_bytes=max_pack_bytes,
+                policy=policy,
             )
     if client is None:
         client = GitProtocolV2Client(
@@ -1037,6 +1060,8 @@ async def fetch_pack_set(
             max_bytes=max_bytes,
             require_filter=require_filter,
             session=session,
+            max_pack_bytes=max_pack_bytes,
+            policy=policy,
         )
 
     algo = await client.object_format()

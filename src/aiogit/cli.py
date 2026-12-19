@@ -23,6 +23,7 @@ from typing import TextIO
 from . import __version__, ops
 from .core.objects.format import read_object_format
 from .core.repository.checkout import ObjectExtractor, WorkingDirectoryChecker
+from .core.transport.guarded import HttpPolicy
 from .errors import AiogitError, NotARepositoryError
 from .progress import PHASE_DONE, Progress
 
@@ -66,7 +67,7 @@ _EXIT_BY_KIND: dict[str, int] = {
 #: A hint printed under an error, because the message alone does not say what to do next.
 _HINT_BY_KIND: dict[str, str] = {
     "filter-unsupported": "the server ignores partial-clone filters; pass --no-require-filter to accept the full pack",
-    "size-limit": "raise --max-bytes, or clone with --depth 1 / --filter blob:none to transfer less",
+    "size-limit": "raise --max-bytes or --max-inflated-bytes, or clone with --depth 1 / --filter blob:none to transfer less",
     "timeout": "raise --timeout; the default is per call, not per clone",
     "not-found": "the repository is missing or private; set GH_TOKEN or pass --token",
     "unsupported-scheme": "only http:// and https:// URLs are supported",
@@ -140,6 +141,53 @@ def _add_network_options(p: argparse.ArgumentParser, *, timeout: int) -> None:
     )
 
 
+def _non_negative_int(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a whole number") from None
+    if value < 0:
+        raise argparse.ArgumentTypeError("must not be negative")
+    return value
+
+
+def _non_negative_float(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a number") from None
+    if not value >= 0:
+        raise argparse.ArgumentTypeError("must not be negative")
+    return value
+
+
+def _add_limit_options(p: argparse.ArgumentParser) -> None:
+    """The opt-in limits of ``clone`` and ``fetch`` beyond ``--max-bytes``; each is off (the library default) unless given."""
+    p.add_argument(
+        "--max-inflated-bytes",
+        type=_non_negative_int,
+        metavar="N",
+        help="refuse a pack that inflates to, or whose deltas reconstruct, more than N bytes (default: no limit)",
+    )
+    p.add_argument(
+        "--max-redirects",
+        type=_non_negative_int,
+        metavar="N",
+        help="follow at most N redirects per request (default 5)",
+    )
+    p.add_argument(
+        "--allow-cross-host-redirects",
+        action="store_true",
+        help="follow a redirect to another host or port (the token is still never sent there)",
+    )
+    p.add_argument(
+        "--read-timeout",
+        type=_non_negative_float,
+        metavar="SECONDS",
+        help="give up when the connection is silent this long (default: only the total --timeout)",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="aiogit",
@@ -192,6 +240,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="also fetch every tag (annotated tags with their tag objects)",
     )
     p.add_argument("-q", "--quiet", action="store_true", help="no progress output")
+    _add_limit_options(p)
     _add_network_options(p, timeout=300)
 
     p = sub.add_parser(
@@ -240,6 +289,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="remove remote-tracking branches (and, with --tags, tags fetched earlier) the server no longer has",
     )
     p.add_argument("-q", "--quiet", action="store_true", help="no progress output")
+    _add_limit_options(p)
     _add_network_options(p, timeout=300)
 
     p = sub.add_parser("clone-many", help="shallow-clone every URL listed in a file")
@@ -273,6 +323,23 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _auth(args: argparse.Namespace) -> dict[str, object]:
     return {"token": args.token, "auto_resolve_token": not args.no_auto_token}
+
+
+def _limits(args: argparse.Namespace) -> dict[str, object]:
+    """``max_inflated_bytes`` and ``policy`` for ``clone`` and ``fetch``; a flag not given keeps the library default."""
+    policy: HttpPolicy | None = None
+    if (
+        args.max_redirects is not None
+        or args.allow_cross_host_redirects
+        or args.read_timeout is not None
+    ):
+        base = HttpPolicy()
+        policy = HttpPolicy(
+            max_redirects=base.max_redirects if args.max_redirects is None else args.max_redirects,
+            allow_cross_host_redirects=args.allow_cross_host_redirects,
+            read_timeout=args.read_timeout,
+        )
+    return {"max_inflated_bytes": args.max_inflated_bytes, "policy": policy}
 
 
 def _default_dest(url: str) -> pathlib.Path:
@@ -312,6 +379,7 @@ async def _cmd_clone(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
             remote_name=args.remote_name,
             branches=args.branches,
             tags=args.tags,
+            **_limits(args),  # type: ignore[arg-type]
             **_auth(args),  # type: ignore[arg-type]
         )
     except AiogitError as exc:
@@ -345,6 +413,7 @@ async def _cmd_fetch(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
             branches=args.branches,
             tags=args.tags,
             prune=args.prune,
+            **_limits(args),  # type: ignore[arg-type]
             **_auth(args),  # type: ignore[arg-type]
         )
     except AiogitError as exc:

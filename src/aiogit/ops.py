@@ -27,10 +27,12 @@ from .core.objects.format import check_format, read_object_format, require_same_
 from .core.repository.checkout import ObjectExtractor
 from .core.repository.bundle_apply import _complete_thin_pack
 from .core.repository.fetch import (
+    DEFAULT_MAX_INFLATED_BYTES,
     NativePackStore,
     ObjectSet,
     fetch_missing_blobs,
     fetch_pack_set,
+    missing_delta_bases,
     store_loose_objects,
 )
 from .core.repository.graph import CommitGraph, read_shallow
@@ -47,7 +49,8 @@ from .core.repository.incremental import (
     update_shallow,
 )
 from .core.repository.refs import delete_ref, list_refs
-from .core.protocol.upload_pack import GitProtocolV2Client
+from .core.protocol.upload_pack import DEFAULT_MAX_PACK_BYTES, GitProtocolV2Client
+from .core.transport.guarded import HttpPolicy
 from .core.transport.http import GitHTTPClient
 from .errors import (
     AiogitError,
@@ -145,12 +148,16 @@ def _failure(exc: BaseException, url: str | None = None) -> NativeGitResult:
     )
 
 
-async def ls_remote(repo_url: str, timeout: int = 60) -> dict[str, str]:
+async def ls_remote(
+    repo_url: str, timeout: int = 60, *, policy: HttpPolicy | None = None
+) -> dict[str, str]:
     """List remote refs over the HTTP smart protocol.
 
     Args:
         repo_url: Repository URL (``https://`` or ``http://``).
         timeout: Total timeout in seconds.
+        policy: Redirect, decompression and read-timeout limits (:class:`HttpPolicy`); the defaults refuse a
+            redirect to another host.
 
     Returns:
         Mapping of ref name to object ID.
@@ -162,7 +169,7 @@ async def ls_remote(repo_url: str, timeout: int = 60) -> dict[str, str]:
     *why*.
     """
     try:
-        return await ls_remote_or_raise(repo_url, timeout=timeout)
+        return await ls_remote_or_raise(repo_url, timeout=timeout, policy=policy)
     except AiogitError:
         return {}
 
@@ -173,6 +180,7 @@ async def ls_remote_or_raise(
     *,
     token: str | None = None,
     auto_resolve_token: bool = True,
+    policy: HttpPolicy | None = None,
 ) -> dict[str, str]:
     """Like :func:`ls_remote`, but raises :class:`AiogitError` on failure.
 
@@ -183,6 +191,7 @@ async def ls_remote_or_raise(
             When provided, sent as ``Authorization: Bearer <token>``.
         auto_resolve_token: If True (default), automatically resolve a token
             from available sources (env vars, gh CLI, keyring) when token is None.
+        policy: Redirect, decompression and read-timeout limits (:class:`HttpPolicy`).
 
     Raises:
         UnsupportedSchemeError: The scheme is not http or https.
@@ -202,7 +211,7 @@ async def ls_remote_or_raise(
         token = manager.get_token_for_url(repo_url)
 
     try:
-        client = GitHTTPClient(repo_url, timeout, token=token)
+        client = GitHTTPClient(repo_url, timeout, token=token, policy=policy)
         return await client.ls_refs()
     except AiogitError as exc:
         if not exc.url:
@@ -309,6 +318,9 @@ async def _fill_missing_and_checkout(
     session: aiohttp.ClientSession | None = None,
     client: GitProtocolV2Client | None = None,
     token: str | None = None,
+    max_pack_bytes: int | None = DEFAULT_MAX_PACK_BYTES,
+    max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES,
+    policy: HttpPolicy | None = None,
 ) -> int:
     """Check out a commit, fetching any objects the server never sent.
 
@@ -326,12 +338,13 @@ async def _fill_missing_and_checkout(
     ``max_bytes`` is what the fill rounds may still receive, in all (see :func:`clone`); each round's fetch is
     given what the earlier rounds left. With ``client``, every round runs over that client instead: it keeps
     its advertisement (no second ``info/refs`` GET per round) and its byte total, which already counts what
-    the first fetch received, so ``max_bytes`` is not consulted. Without one, ``token`` is sent with each round.
+    the first fetch received, so ``max_bytes``, ``max_pack_bytes`` and ``policy`` are not consulted. Without one,
+    ``token`` is sent with each round. ``max_inflated_bytes`` bounds what each pack stored here inflates to.
 
     Returns the number of objects available after the final round.
     """
     spent = 0
-    store = NativePackStore(git_dir / "objects" / "pack")
+    store = NativePackStore(git_dir / "objects" / "pack", max_inflated_bytes=max_inflated_bytes)
     store.save(packs[0], extra_packs=packs[1:])
 
     if progress is not None:
@@ -352,7 +365,7 @@ async def _fill_missing_and_checkout(
                 rounds=round_no,
             )
 
-        have = _object_set_for(packs, read_object_format(git_dir))
+        have = _object_set_for(packs, read_object_format(git_dir), max_inflated_bytes)
         extra = await fetch_missing_blobs(
             repo_url,
             needed=extractor.missing_blobs,
@@ -365,6 +378,8 @@ async def _fill_missing_and_checkout(
             session=session,
             client=client,
             token=token,
+            max_pack_bytes=max_pack_bytes,
+            policy=policy,
         )
         spent += sum(len(pack) for pack in extra)
         if not extra:
@@ -382,15 +397,20 @@ async def _fill_missing_and_checkout(
             extra,
             only=extractor.missing_blobs,
             alongside=packs,
+            max_inflated_bytes=max_inflated_bytes,
         )
 
     extractor = ObjectExtractor(git_dir)
     return len(await extractor.list_objects())
 
 
-def _object_set_for(packs: list[bytes], algo: str = "sha1") -> ObjectSet:
+def _object_set_for(
+    packs: list[bytes],
+    algo: str = "sha1",
+    max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES,
+) -> ObjectSet:
     """Build the object set for a list of packs in the repository's object format."""
-    return ObjectSet.from_packs(packs, algo)
+    return ObjectSet.from_packs(packs, algo, max_inflated_bytes=max_inflated_bytes)
 
 
 def _clear_pack_dir(git_dir: pathlib.Path) -> None:
@@ -597,6 +617,9 @@ async def clone(
     branches: str | Sequence[str] | None = None,
     tags: bool = False,
     prune: bool = False,
+    max_pack_bytes: int | None = DEFAULT_MAX_PACK_BYTES,
+    max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES,
+    policy: HttpPolicy | None = None,
 ) -> NativeGitResult:
     """Clone a repository: fetch a pack, write the working tree.
 
@@ -624,6 +647,11 @@ async def clone(
         prune: Remove ``refs/remotes/<remote_name>/*`` refs the remote does not have, as :func:`fetch_or_raise`
             does. Only matters when ``dest`` already holds remote-tracking refs from an earlier clone; the
             removed refs are in ``NativeGitResult.pruned``.
+        max_pack_bytes: The most one fetch request buffers as pack data; off by default (a pack may be tens of
+            gigabytes). :class:`SizeLimitError` past it. ``max_bytes`` is the total over the whole clone.
+        max_inflated_bytes: Per pack, the most it may inflate to and, separately, its deltas reconstruct;
+            off by default. :class:`SizeLimitError` past it, before the memory is spent.
+        policy: Redirect, decompression and read-timeout limits (:class:`HttpPolicy`) for every request.
 
     Returns:
         :class:`NativeGitResult` describing what happened. On failure,
@@ -639,7 +667,9 @@ async def clone(
 
     try:
         check_remote_name(remote_name)
-        refs = await ls_remote_or_raise(repo_url, timeout, token=token, auto_resolve_token=False)
+        refs = await ls_remote_or_raise(
+            repo_url, timeout, token=token, auto_resolve_token=False, policy=policy
+        )
     except AiogitError as exc:
         return _failure(exc, url=repo_url)
 
@@ -657,6 +687,8 @@ async def clone(
         max_bytes=max_bytes,
         require_filter=require_filter,
         session=session,
+        max_pack_bytes=max_pack_bytes,
+        policy=policy,
     )
     try:
         branch, head_oid = _pick_branch(refs)
@@ -680,6 +712,7 @@ async def clone(
             filter_spec=filter_spec,
             progress=tracker,
             session=session,
+            max_inflated_bytes=max_inflated_bytes,
             client=client,
         )
 
@@ -710,11 +743,16 @@ async def clone(
                 filter_spec,
                 progress=tracker,
                 session=session,
+                max_pack_bytes=max_pack_bytes,
+                max_inflated_bytes=max_inflated_bytes,
+                policy=policy,
                 client=client,
                 token=token,
             )
         else:
-            store = NativePackStore(git_dir / "objects" / "pack")
+            store = NativePackStore(
+                git_dir / "objects" / "pack", max_inflated_bytes=max_inflated_bytes
+            )
             store.save(packs[0], extra_packs=packs[1:])
 
         tracker.done(object_count)
@@ -756,6 +794,9 @@ async def clone_or_raise(
     branches: str | Sequence[str] | None = None,
     tags: bool = False,
     prune: bool = False,
+    max_pack_bytes: int | None = DEFAULT_MAX_PACK_BYTES,
+    max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES,
+    policy: HttpPolicy | None = None,
 ) -> NativeGitResult:
     """Like :func:`clone`, but raises :class:`AiogitError` instead.
 
@@ -778,6 +819,7 @@ async def clone_or_raise(
         require_filter: If True (default), a ``filter_spec`` the server does not advertise raises
             :class:`FilterNotSupportedError` before any pack is requested; False fetches in full instead.
         remote_name, branches, tags, prune: As for :func:`clone`.
+        max_pack_bytes, max_inflated_bytes, policy: As for :func:`clone`.
 
     Raises:
         AiogitError: On any failure.
@@ -788,7 +830,9 @@ async def clone_or_raise(
     # Resolved once: the same token goes to ls-remote, the pack requests and the fill rounds.
     token = _resolve_token(repo_url, token, auto_resolve_token)
 
-    refs = await ls_remote_or_raise(repo_url, timeout, token=token, auto_resolve_token=False)
+    refs = await ls_remote_or_raise(
+        repo_url, timeout, token=token, auto_resolve_token=False, policy=policy
+    )
     tracker.discovered(len(refs))
 
     branch, head_oid = _pick_branch(refs)
@@ -804,6 +848,8 @@ async def clone_or_raise(
             max_bytes=max_bytes,
             require_filter=require_filter,
             session=session,
+            max_pack_bytes=max_pack_bytes,
+            policy=policy,
         )
         plan = await _plan_clone_refs(client, refs, branch, head_oid, branches, tags)
         head_oid = plan.primary_oid
@@ -818,6 +864,7 @@ async def clone_or_raise(
             filter_spec=filter_spec,
             progress=tracker,
             session=session,
+            max_inflated_bytes=max_inflated_bytes,
             client=client,
         )
 
@@ -843,11 +890,16 @@ async def clone_or_raise(
                 filter_spec,
                 progress=tracker,
                 session=session,
+                max_pack_bytes=max_pack_bytes,
+                max_inflated_bytes=max_inflated_bytes,
+                policy=policy,
                 client=client,
                 token=token,
             )
         else:
-            store = NativePackStore(git_dir / "objects" / "pack")
+            store = NativePackStore(
+                git_dir / "objects" / "pack", max_inflated_bytes=max_inflated_bytes
+            )
             store.save(packs[0], extra_packs=packs[1:])
 
     tracker.done(object_count)
@@ -883,6 +935,9 @@ async def fetch(
     tags: bool = False,
     prune: bool = False,
     prune_empty: bool = False,
+    max_pack_bytes: int | None = DEFAULT_MAX_PACK_BYTES,
+    max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES,
+    policy: HttpPolicy | None = None,
 ) -> NativeGitResult:
     """Fetch the remote HEAD (or the ``branches`` and ``tags`` asked for) into an existing repository.
 
@@ -901,6 +956,7 @@ async def fetch(
         max_bytes: Abort with :class:`SizeLimitError` once more than this many pack bytes have arrived.
         require_filter: Raise :class:`FilterNotSupportedError` instead of dropping an unadvertised filter.
         remote_name, branches, tags, prune: See :func:`fetch_or_raise`.
+        max_pack_bytes, max_inflated_bytes, policy: See :func:`fetch_or_raise`.
     """
     try:
         git_dir = dest / ".git"
@@ -924,6 +980,9 @@ async def fetch(
             tags=tags,
             prune=prune,
             prune_empty=prune_empty,
+            max_pack_bytes=max_pack_bytes,
+            max_inflated_bytes=max_inflated_bytes,
+            policy=policy,
         )
 
     except AiogitError as exc:
@@ -950,6 +1009,9 @@ async def fetch_or_raise(
     tags: bool = False,
     prune: bool = False,
     prune_empty: bool = False,
+    max_pack_bytes: int | None = DEFAULT_MAX_PACK_BYTES,
+    max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES,
+    policy: HttpPolicy | None = None,
 ) -> NativeGitResult:
     """Like :func:`fetch`, but raises :class:`AiogitError` instead.
 
@@ -998,6 +1060,12 @@ async def fetch_or_raise(
             pruned when the fetch fails. The refs removed are listed in ``NativeGitResult.pruned``.
         prune_empty: With ``prune``, a server that advertises no branches while remote-tracking branches exist is
             refused (:class:`ServerError`, nothing changed) instead of having them all deleted; ``True`` allows it.
+        max_pack_bytes: The most one fetch request buffers as pack data; off by default (a pack may be tens of
+            gigabytes). :class:`SizeLimitError` past it. ``max_bytes`` is the total over the whole fetch.
+        max_inflated_bytes: Per pack, the most it may inflate to and, separately, its deltas reconstruct (checked
+            before the pack is completed and indexed, and for the packs of the blob fill); off by default.
+            :class:`SizeLimitError` past it.
+        policy: Redirect, decompression and read-timeout limits (:class:`HttpPolicy`) for every request.
 
     Returns:
         The result; ``pack_size`` is the bytes received and ``object_count`` the objects that arrived (the
@@ -1016,7 +1084,9 @@ async def fetch_or_raise(
 
     patterns = None if branches is None else branch_patterns(branches)
     token = _resolve_token(repo_url, token, auto_resolve_token)
-    refs = await ls_remote_or_raise(repo_url, timeout, token=token, auto_resolve_token=False)
+    refs = await ls_remote_or_raise(
+        repo_url, timeout, token=token, auto_resolve_token=False, policy=policy
+    )
     tracker.discovered(len(refs))
     if prune and not prune_empty:
         _refuse_empty_prune(git_dir, remote_name, refs, repo_url)
@@ -1041,6 +1111,8 @@ async def fetch_or_raise(
             max_bytes=max_bytes,
             require_filter=require_filter,
             session=session,
+            max_pack_bytes=max_pack_bytes,
+            policy=policy,
         )
         # One repository has one hash algorithm for good: refuse a server of the other before anything moves.
         require_same_format(
@@ -1081,7 +1153,7 @@ async def fetch_or_raise(
         missing = [oid for oid in wants if not await holds_tip(git_dir, oid)]
         if missing:
             pack_size, object_count = await _fetch_new_objects(
-                client, git_dir, missing, depth, filter_spec
+                client, git_dir, missing, depth, filter_spec, max_inflated_bytes
             )
             fetched = True
             for oid in missing:
@@ -1126,7 +1198,7 @@ async def fetch_or_raise(
                 tracker.checkout_started()
             # The working tree goes first: a checkout that would lose local work raises before the branch moves.
             object_count += await _checkout_filling(
-                git_dir, dest, primary_oid, repo_url, client, tracker, timeout
+                git_dir, dest, primary_oid, repo_url, client, tracker, timeout, max_inflated_bytes
             )
         if moved:
             _write_ref(git_dir / "refs" / "heads" / str(local_branch), primary_oid)
@@ -1178,6 +1250,7 @@ async def _fetch_new_objects(
     want_oids: list[str],
     depth: int | None,
     filter_spec: str | None,
+    max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES,
 ) -> tuple[int, int]:
     """Request ``want_oids`` in one go, telling the server what ``git_dir`` holds, and index what comes back.
 
@@ -1201,7 +1274,16 @@ async def _fetch_new_objects(
         )
         count = pack_object_count(result.pack_data)
         if count:
-            NativePackStore(pack_dir).save(_complete_thin_pack(git_dir, result.pack_data))
+            if max_inflated_bytes is not None:
+                # the thin pack is completed (and so resolved) before the store sees it: bound it first
+                missing_delta_bases(
+                    result.pack_data,
+                    read_object_format(git_dir),
+                    max_inflated_bytes=max_inflated_bytes,
+                )
+            NativePackStore(pack_dir, max_inflated_bytes=max_inflated_bytes).save(
+                _complete_thin_pack(git_dir, result.pack_data)
+            )
     except EmptyPackError:
         if not haves:
             raise
@@ -1218,8 +1300,11 @@ async def _fetch_new_objects(
             filter_spec=filter_spec,
             progress=client.progress,
             client=client,
+            max_inflated_bytes=max_inflated_bytes,
         )
-        NativePackStore(pack_dir).save(packs[0], extra_packs=packs[1:])
+        NativePackStore(pack_dir, max_inflated_bytes=max_inflated_bytes).save(
+            packs[0], extra_packs=packs[1:]
+        )
         count = sum(pack_object_count(p) for p in packs)
 
     update_shallow(git_dir, result.shallow_oids, result.unshallow_oids)
@@ -1258,6 +1343,7 @@ async def _checkout_filling(
     client: GitProtocolV2Client,
     tracker: ProgressTracker,
     timeout: int,
+    max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES,
     rounds: int = 6,
 ) -> int:
     """Check out ``commit_oid``, fetching as loose objects the blobs the pack left out. Returns blobs fetched."""
@@ -1277,7 +1363,12 @@ async def _checkout_filling(
         )
         if not extra:
             break
-        fetched += store_loose_objects(git_dir / "objects", extra, only=extractor.missing_blobs)
+        fetched += store_loose_objects(
+            git_dir / "objects",
+            extra,
+            only=extractor.missing_blobs,
+            max_inflated_bytes=max_inflated_bytes,
+        )
     return fetched
 
 
@@ -1298,6 +1389,9 @@ async def blobless_clone(
     *,
     max_bytes: int | None = None,
     require_filter: bool = True,
+    max_pack_bytes: int | None = DEFAULT_MAX_PACK_BYTES,
+    max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES,
+    policy: HttpPolicy | None = None,
 ) -> NativeGitResult:
     """Clone commits and trees without file contents (``blob:none``).
 
@@ -1312,6 +1406,9 @@ async def blobless_clone(
         checkout=False,
         max_bytes=max_bytes,
         require_filter=require_filter,
+        max_pack_bytes=max_pack_bytes,
+        max_inflated_bytes=max_inflated_bytes,
+        policy=policy,
     )
 
 
@@ -1392,10 +1489,14 @@ async def parallel_clone(
     *,
     max_bytes: int | None = None,
     require_filter: bool = True,
+    max_pack_bytes: int | None = DEFAULT_MAX_PACK_BYTES,
+    max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES,
+    policy: HttpPolicy | None = None,
 ) -> dict[str, NativeGitResult]:
     """Clone many repositories concurrently.
 
-    ``max_bytes`` and ``require_filter`` apply to each repository on its own, as they do to :func:`clone`.
+    ``max_bytes``, ``require_filter``, ``max_pack_bytes``, ``max_inflated_bytes`` and ``policy`` apply to each
+    repository on its own, as they do to :func:`clone`.
     """
     semaphore = asyncio.Semaphore(concurrency)
 
@@ -1411,6 +1512,9 @@ async def parallel_clone(
                 depth=depth,
                 max_bytes=max_bytes,
                 require_filter=require_filter,
+                max_pack_bytes=max_pack_bytes,
+                max_inflated_bytes=max_inflated_bytes,
+                policy=policy,
             )
             return repo, result
 
