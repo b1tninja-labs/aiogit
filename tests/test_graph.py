@@ -135,8 +135,8 @@ async def test_missing_parent_outside_shallow_is_an_error(repo):
         await _oids(repo, tip)
 
 
-async def test_non_oid_tip_names_remedy(repo):
-    with pytest.raises(CommitNotFoundError, match="full object id"):
+async def test_unborn_head_names_remedy(repo):
+    with pytest.raises(CommitNotFoundError, match="hint"):
         await _oids(repo, "HEAD")
 
 
