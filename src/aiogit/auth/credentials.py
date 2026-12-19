@@ -208,8 +208,12 @@ class CredentialManager:
         Returns:
             Token string if found, None otherwise
         """
-        parsed = urlparse(repo_url)
-        hostname = parsed.netloc or "github.com"
+        try:
+            netloc = urlparse(repo_url).netloc
+        except ValueError:
+            return None
+        # ``user:secret@host`` names the host after the last ``@``; the userinfo is not part of it.
+        hostname = netloc.rpartition("@")[2] or "github.com"
         return self.get_token(hostname)
 
     def clear_cache(self) -> None:

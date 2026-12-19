@@ -61,6 +61,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `GhCliSource`, `KeyringSource` and `CredentialManager` now strip surrounding whitespace and ignore anything else
   (`aiogit.auth.base.normalize_token`). A source whose `is_available()` raised made `get_token`,
   `get_available_sources` and `get_source_info` raise; it is now unavailable.
+- `CredentialManager.get_token_for_url` looked a token up under the URL's whole network location, so
+  `https://user:secret@ghe.example/o/r` asked for the host `user:secret@ghe.example` and found nothing; it now uses the
+  part after the last `@`. A URL `urlparse` rejects (`http://[::1/x`) gives no token instead of raising `ValueError`.
 
 ## [0.3.0] - 2026-12-19
 
