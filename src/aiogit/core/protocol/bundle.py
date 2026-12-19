@@ -417,6 +417,7 @@ async def fetch_bundle_or_list(
     received = bytearray()
     kind = ""  # "", "bundle" or "list" once sniffed
     header_checked = False
+    scan_from = 0
     try:
         async with aiohttp.ClientSession() as session:
             async with session.get(
@@ -456,7 +457,10 @@ async def fetch_bundle_or_list(
                             url=uri,
                         )
                     if kind == "bundle" and self_contained_only and not header_checked:
-                        end = received.find(b"\n\n")
+                        # resume where the last chunk stopped: searching from the start made a header that
+                        # never ends cost time quadratic in its size
+                        end = received.find(b"\n\n", scan_from)
+                        scan_from = max(len(received) - 1, 0)
                         if end >= 0:
                             header_checked = True
                             prerequisites = parse_bundle_header(bytes(received[: end + 2]))[3]

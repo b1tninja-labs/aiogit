@@ -1325,3 +1325,30 @@ def test_hostile_ref_names_in_a_bundle_header_are_kept_as_text_for_the_installer
     body = b"".join(f"{i:040x} {n}\n".encode() for i, n in enumerate(names))
     _version, _caps, refs, _pre, _offset = parse_bundle_header(b"# v2 git bundle\n" + body + b"\n")
     assert list(refs) == names
+
+
+def test_a_bundle_download_whose_header_never_ends_is_not_searched_again_from_the_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    from aiogit.core.protocol import bundle as bundle_module
+    from aiogit.errors import ProtocolError
+
+    monkeypatch.setattr(bundle_module, "_CHUNK", 256)
+    body = b"# v2 git bundle\n" + b"x" * (6 * 1024 * 1024)  # no newline at all: 24000 small chunks
+
+    async def serve(_request: web.Request) -> web.Response:
+        return web.Response(body=body)
+
+    async def main() -> None:
+        app = web.Application()
+        app.router.add_get("/b", serve)
+        async with TestServer(app) as server:
+            with pytest.raises(ProtocolError, match="not terminated"):
+                await bundle_module.fetch_bundle_or_list(
+                    str(server.make_url("/b")), self_contained_only=True, max_list_bytes=20_000_000
+                )
+
+    bounded(lambda: asyncio.run(main()), seconds=8)
