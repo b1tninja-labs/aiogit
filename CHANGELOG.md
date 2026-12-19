@@ -18,6 +18,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ProtocolError`. Redirects were followed by `aiohttp` to any host, up to ten, and a bomb was inflated unbounded.
   The bundle download paths do not use it yet.
 
+### Fixed
+
+- `WorkingDirectoryChecker.get_current_commit` read HEAD and the ref with the locale's encoding and followed any
+  `ref:` target, so `ref: ../../x` or an absolute path read a file outside the git directory, and a non-UTF-8
+  file raised `UnicodeDecodeError`. A target must now be a plain `refs/` path that stays inside the git directory,
+  a file over 4 KiB, with a NUL, or not UTF-8 is `CorruptDataError`, symbolic refs are followed at most 5 deep, and
+  an empty HEAD or a ref that is not a file is `None`.
+
 ## [0.3.0] - 2026-12-19
 
 ### Added

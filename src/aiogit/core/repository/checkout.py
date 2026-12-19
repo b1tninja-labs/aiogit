@@ -864,6 +864,10 @@ def read_index(git_dir: Path, algo: str | None = None) -> dict[str, TreeEntry] |
     return out
 
 
+_MAX_REF_FILE = 4096
+_MAX_SYMREF_DEPTH = 5
+
+
 class WorkingDirectoryChecker:
     """Inspect the state of a working directory."""
 
@@ -872,20 +876,61 @@ class WorkingDirectoryChecker:
         self.repo_root = git_dir.parent
 
     async def get_current_commit(self) -> str | None:
-        """Return the OID HEAD points at, resolving symbolic refs."""
-        head_file = self.git_dir / "HEAD"
-        if not head_file.exists():
+        """Return the OID HEAD points at, resolving symbolic refs.
+
+        ``None`` when HEAD, or the ref it names, does not exist (or is not a file). A HEAD or ref file that is
+        not UTF-8, is larger than 4 KiB, holds a NUL, or names a symbolic target that is not a plain ``refs/``
+        path inside the git directory (absolute, containing ``..``, ``.`` or empty components, a backslash or a
+        NUL) is :class:`CorruptDataError`, so a crafted repository cannot make this read a file outside it.
+        """
+        content = self._read_small(self.git_dir / "HEAD")
+        for _ in range(_MAX_SYMREF_DEPTH):
+            if content is None:
+                return None
+            if not content.startswith("ref:"):
+                return content
+            target = self._checked_ref_target(content[4:].strip())
+            content = self._read_small(self.git_dir / target)
+        raise CorruptDataError(f"symbolic refs nest more than {_MAX_SYMREF_DEPTH} deep from HEAD")
+
+    @staticmethod
+    def _read_small(path: Path) -> str | None:
+        """The first line of a small UTF-8 file, stripped; ``None`` if it is not a regular file."""
+        try:
+            if not path.is_file():
+                return None
+            with path.open("rb") as handle:
+                raw = handle.read(_MAX_REF_FILE + 1)
+        except OSError:
             return None
+        if len(raw) > _MAX_REF_FILE:
+            raise CorruptDataError(
+                f"{path.name} is larger than {_MAX_REF_FILE} bytes; not a ref file"
+            )
+        if b"\0" in raw:
+            raise CorruptDataError(f"{path.name} contains a NUL byte")
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise CorruptDataError(f"{path.name} is not valid UTF-8") from exc
+        lines = text.strip().splitlines()
+        return lines[0].strip() if lines else None
 
-        content = head_file.read_text().strip()
-
-        if content.startswith("ref: "):
-            ref_file = self.git_dir / content[5:]
-            if ref_file.exists():
-                return ref_file.read_text().strip()
-            return None
-
-        return content
+    def _checked_ref_target(self, target: str) -> str:
+        parts = target.split("/")
+        if (
+            not target.startswith("refs/")
+            or "\0" in target
+            or "\\" in target
+            or any(part in ("", ".", "..") for part in parts)
+        ):
+            raise CorruptDataError(
+                f"HEAD names a symbolic ref that is not a plain refs/ path: {target!r}"
+            )
+        root = self.git_dir.resolve()
+        if not (root / target).resolve().is_relative_to(root):
+            raise CorruptDataError(f"symbolic ref {target!r} resolves outside the git directory")
+        return target
 
     async def set_current_commit(self, oid: str) -> None:
         """Point HEAD directly at ``oid`` (detached HEAD)."""
