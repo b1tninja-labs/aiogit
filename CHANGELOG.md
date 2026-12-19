@@ -31,6 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `fetch_bundle_or_list` with `max_bundle_bytes=None` refused a bundle over 1 MB from its `Content-Length` (the early
+  check used `max_list_bytes`) while the streaming check let it through. A bundle is now bounded only by
+  `max_bytes`, `max_bundle_bytes` and `max_download_bytes` (`None` is no bound), a list file only by `max_bytes`
+  and `max_list_bytes`, and the `Content-Length` is refused up front only when it is over both.
 - `WorkingDirectoryChecker.get_current_commit` read HEAD and the ref with the locale's encoding and followed any
   `ref:` target, so `ref: ../../x` or an absolute path read a file outside the git directory, and a non-UTF-8
   file raised `UnicodeDecodeError`. A target must now be a plain `refs/` path that stays inside the git directory,

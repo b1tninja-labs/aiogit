@@ -531,7 +531,9 @@ async def fetch_bundle_or_list(
     result is exact. ``max_download_bytes`` (off by default) is a ceiling on a bundle
     when neither ``max_bytes`` nor ``max_bundle_bytes`` is tighter.
 
-    The request runs under ``policy`` with
+    A bundle is bounded only by ``max_bytes``, ``max_bundle_bytes`` and ``max_download_bytes`` (``None`` is no bound)
+    and a list file only by ``max_bytes`` and ``max_list_bytes``; before the first bytes say which it is, the
+    ``Content-Length`` is refused only when it is over both bounds. The request runs under ``policy`` with
     cross-host redirects allowed (see :func:`_bundle_policy`); an ``http`` URI for an ``https`` ``repo_url`` is
     refused.
     """
@@ -559,9 +561,13 @@ async def fetch_bundle_or_list(
                     raise ProtocolError(
                         f"the bundle answered HTTP {resp.status}", url=uri, status=resp.status
                     )
+                bundle_limit = _tighter(max_bytes, bundle_bound)
+                list_limit = _tighter(max_bytes, max_list_bytes)
                 _refuse_early(
                     resp,
-                    _tighter(max_bytes, max(max_bundle_bytes or 0, max_list_bytes)),
+                    None
+                    if bundle_limit is None or list_limit is None
+                    else max(bundle_limit, list_limit),
                     uri,
                     "download",
                 )

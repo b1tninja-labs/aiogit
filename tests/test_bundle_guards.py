@@ -158,3 +158,34 @@ async def test_list_bundles_follows_the_client_policy_for_its_post() -> None:
         assert len(posts) == 3
         with pytest.raises(ProtocolError, match="more than 1 redirects"):
             await list_bundles(client, policy=HttpPolicy(max_redirects=1))
+
+
+MB3 = 3 * 1024 * 1024
+
+
+async def test_a_bundle_over_the_list_limit_is_not_refused_by_its_content_length() -> None:
+    body = BUNDLE + b"\x00" * MB3
+    async with serve(_static(body, [])) as server:
+        uri = _url(server, "/b")
+        got = await fetch_bundle_or_list(uri)
+        assert getattr(got, "received_bytes", 0) == len(body)
+        # a bound that was asked for still refuses it, from the headers
+        with pytest.raises(SizeLimitError, match="Content-Length"):
+            await fetch_bundle_or_list(uri, max_bundle_bytes=2 * 1024 * 1024)
+        with pytest.raises(SizeLimitError, match="Content-Length"):
+            await fetch_bundle_or_list(uri, max_bytes=2 * 1024 * 1024)
+        with pytest.raises(SizeLimitError, match="Content-Length"):
+            await fetch_bundle_or_list(uri, max_download_bytes=2 * 1024 * 1024)
+
+
+async def test_a_list_over_the_list_limit_is_refused_and_one_under_a_raised_limit_is_read() -> None:
+    body = b"[bundle]\n\tversion = 1\n" + (b"# " + b"p" * 97 + b"\n") * (MB3 // 100)
+    async with serve(_static(body, [])) as server:
+        uri = _url(server, "/l")
+        with pytest.raises(SizeLimitError, match="bundle list is larger"):
+            await fetch_bundle_or_list(uri)
+        got = await fetch_bundle_or_list(uri, max_list_bytes=4 * 1024 * 1024)
+        assert getattr(got, "received_bytes", 0) == len(body)
+        # a list is not helped by a generous bundle bound
+        with pytest.raises(SizeLimitError):
+            await fetch_bundle_or_list(uri, max_bundle_bytes=None, max_list_bytes=1_000_000)
