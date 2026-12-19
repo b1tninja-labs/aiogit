@@ -14,7 +14,8 @@ from __future__ import annotations
 import hashlib
 import struct
 import zlib
-from dataclasses import dataclass
+from array import array
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import aiohttp
@@ -70,7 +71,7 @@ def _digest(algo: str, data: bytes) -> bytes:
     return hashlib.new(algo, data).digest()
 
 
-@dataclass
+@dataclass(slots=True)
 class _PackEntry:
     """One entry of a pack file, with its base reference resolved."""
 
@@ -101,6 +102,11 @@ class ObjectSet:
     algo: str = DEFAULT_FORMAT
     # the per-pack ceiling on inflated bytes and on delta output; ``None`` lifts it
     max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES
+    # What :meth:`from_packs` learned about each pack while it walked it, so that indexing the pack, or asking which
+    # bases it lacks, need not walk it again: per pack number the ``offset, end`` of every entry (flat, in pack
+    # order), and the names its REF_DELTA entries ask for.
+    _spans: dict[int, array[int]] = field(default_factory=dict, repr=False, compare=False)
+    _ref_bases: dict[int, list[bytes]] = field(default_factory=dict, repr=False, compare=False)
 
     @classmethod
     def from_packs(
@@ -125,6 +131,17 @@ class ObjectSet:
             _walk_pack_entries(pack, algo, max_inflated_bytes=max_inflated_bytes) for pack in packs
         ]
         delta_output = [0] * len(packs)
+        for pi, entries in enumerate(all_entries):
+            spans = array("Q")
+            for entry in entries:
+                spans.append(entry.offset)
+                spans.append(entry.end)
+            set_._spans[pi] = spans
+            set_._ref_bases[pi] = [
+                entry.base_oid
+                for entry in entries
+                if entry.obj_type == OBJ_REF_DELTA and entry.base_oid is not None
+            ]
 
         # Seed with complete objects: entries that are not deltas.
         for pi, entries in enumerate(all_entries):
@@ -179,12 +196,16 @@ class ObjectSet:
 
     def add(self, pi: int, offset: int, obj_type: int, body: bytes) -> bytes:
         """Record a reconstructed entry and return its object id."""
-        self.resolved[(pi, offset)] = (obj_type, body)
+        value = (
+            obj_type,
+            body,
+        )  # one tuple for both tables: a pack of millions of objects holds millions
+        self.resolved[(pi, offset)] = value
         # An OID names exactly one object, so whichever reconstruction produced
         # it is authoritative. setdefault keeps the first, which is fine because
         # resolution now happens in dependency order.
         oid = _hash_object(_git_type(obj_type), body, self.algo)
-        self.objects.setdefault(oid, (obj_type, body))
+        self.objects.setdefault(oid, value)
         return oid
 
     def base_for(self, pi: int, entry: _PackEntry) -> tuple[int, bytes] | None:
@@ -235,31 +256,40 @@ def build_pack_index(
     algo = algo or (object_set.algo if object_set is not None else DEFAULT_FORMAT)
     if pack_data[:4] == b"PACK":
         verify_pack_trailer(pack_data, algo)
-    entries = _walk_pack_entries(pack_data, algo, max_inflated_bytes=max_inflated_bytes)
-
-    if not entries:
-        raise CorruptDataError("pack contains no entries")
 
     if object_set is None:
         object_set = ObjectSet.from_packs([pack_data], algo, max_inflated_bytes=max_inflated_bytes)
 
-    blocked = object_set.blocked(pack_index, pack_data)
-    if blocked:
-        entry = blocked[0]
-        raise ThinPackError(
-            "pack is thin: entry at offset "
-            f"{entry.offset} has a base that could not be reconstructed"
-        )
+    # Where each entry begins and ends. A set made by from_packs has already walked this pack and remembers; one
+    # built by hand has not, and the pack is walked here.
+    spans = object_set._spans.get(pack_index)
+    if spans is None:
+        spans = array("Q")
+        for entry in _walk_pack_entries(pack_data, algo, max_inflated_bytes=max_inflated_bytes):
+            spans.append(entry.offset)
+            spans.append(entry.end)
+
+    if not spans:
+        raise CorruptDataError("pack contains no entries")
+
+    for position in range(0, len(spans), 2):
+        if (pack_index, spans[position]) not in object_set.resolved:
+            raise ThinPackError(
+                "pack is thin: entry at offset "
+                f"{spans[position]} has a base that could not be reconstructed"
+            )
 
     indexed: list[tuple[bytes, int, int]] = []  # (raw oid, crc32, offset)
-    for entry in entries:
-        obj_type, body = object_set.resolved[(pack_index, entry.offset)]
-        oid = _hash_object(_git_type(obj_type), body, algo)
+    with memoryview(pack_data) as view:
+        for position in range(0, len(spans), 2):
+            offset, end = spans[position], spans[position + 1]
+            obj_type, body = object_set.resolved[(pack_index, offset)]
+            oid = _hash_object(_git_type(obj_type), body, algo)
 
-        # Git's per-entry CRC covers the entry header through the end of its
-        # compressed data -- exactly pack[offset:end].
-        crc = zlib.crc32(pack_data[entry.offset : entry.end]) & 0xFFFFFFFF
-        indexed.append((oid, crc, entry.offset))
+            # Git's per-entry CRC covers the entry header through the end of its
+            # compressed data -- exactly pack[offset:end].
+            crc = zlib.crc32(view[offset:end]) & 0xFFFFFFFF
+            indexed.append((oid, crc, offset))
 
     if not indexed:
         raise CorruptDataError("could not resolve any pack entries")
@@ -836,19 +866,9 @@ def missing_delta_bases(
     turned into index rows without their bases, so the caller needs to know
     which OIDs to ask for.
     """
-    entries = _walk_pack_entries(pack_data, algo, max_inflated_bytes=max_inflated_bytes)
     # A delta in the pack is a base too, once it resolves: a REF_DELTA chain names each link by oid.
-    present = set(
-        ObjectSet.from_packs([pack_data], algo, max_inflated_bytes=max_inflated_bytes).objects
-    )
-
-    return [
-        entry.base_oid
-        for entry in entries
-        if entry.obj_type == OBJ_REF_DELTA
-        and entry.base_oid is not None
-        and entry.base_oid not in present
-    ]
+    object_set = ObjectSet.from_packs([pack_data], algo, max_inflated_bytes=max_inflated_bytes)
+    return [base for base in object_set._ref_bases[0] if base not in object_set.objects]
 
 
 def store_loose_objects(

@@ -461,3 +461,59 @@ async def test_a_commit_graph_keeps_a_bounded_number_of_commits(
     walked = [c.oid async for c in graph.walk([oids[-1]])]
     assert walked == oids[::-1]
     assert len(graph._cache) <= 20
+
+
+# --------------------------------------------------------------------------
+# indexing a pack walks (and inflates) it once
+# --------------------------------------------------------------------------
+
+
+def test_saving_a_pack_and_asking_for_its_missing_bases_walk_it_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import zlib
+
+    from aiogit.core.repository import fetch
+    from aiogit.core.repository.fetch import NativePackStore, missing_delta_bases
+
+    body = bytearray(b"PACK" + struct.pack(">II", 2, 3))
+    base = b"hello base\n" * 20
+    body += _hdr(3, len(base)) + zlib.compress(base)
+    missing = hashlib.sha1(b"not here").digest()
+    delta = _append_delta(base, b"!")
+    body += _hdr(7, len(delta)) + missing + zlib.compress(delta)
+    delta2 = _append_delta(base, b"?")
+    body += _hdr(7, len(delta2)) + hashlib.sha1(b"blob %d\0" % len(base) + base).digest()
+    body += zlib.compress(delta2)
+    pack = bytes(body) + hashlib.sha1(bytes(body)).digest()
+
+    walks = []
+    real = fetch._walk_pack_entries
+
+    def counted(*args: object, **kwargs: object) -> object:
+        walks.append(1)
+        return real(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(fetch, "_walk_pack_entries", counted)
+    assert missing_delta_bases(pack) == [missing]
+    assert len(walks) == 1
+    walks.clear()
+    # the pack is thin (its first delta's base is nowhere): saving it fails, after walking it once
+    with pytest.raises(fetch.ThinPackError):
+        NativePackStore(tmp_path / "objects" / "pack", "sha1").save(pack)
+    assert len(walks) == 1
+    # a complete pack is indexed from that one walk
+    complete = fetch.build_pack_index(pack_of_plain := _plain_pack(), None)
+    walks.clear()
+    path, idx = NativePackStore(tmp_path / "again" / "pack", "sha1").save(pack_of_plain)
+    assert len(walks) == 1 and idx.read_bytes() == complete
+
+
+def _plain_pack() -> bytes:
+    import zlib
+
+    objects = [b"one\n" * 30, b"two\n" * 30, b"three\n" * 30]
+    body = b"PACK" + struct.pack(">II", 2, len(objects))
+    for data in objects:
+        body += _hdr(3, len(data)) + zlib.compress(data)
+    return body + hashlib.sha1(body).digest()

@@ -88,6 +88,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Indexing a pack inflated it three times (`ObjectSet.from_packs`, then `build_pack_index`, then `ObjectSet.blocked`),
+  and `missing_delta_bases` twice more. `ObjectSet.from_packs` now records where every entry begins and ends and
+  which bases its REF_DELTAs ask for, and `build_pack_index` and `missing_delta_bases` use that: one walk of a pack.
+  The set keeps one tuple per object for its two tables, `build_pack_index` takes each entry's CRC from a
+  `memoryview` instead of a copy, and `_PackEntry` has slots. Behaviour and errors are unchanged (a hand-built
+  `ObjectSet` still has its pack walked by `build_pack_index`).
 - `ObjectExtractor` reads an object from the repository's packs through each pack's `.idx`: it inflates that entry
   and the chain of deltas under it from a mapped pack and keeps a 64 MiB cache of the bases it rebuilt, instead of
   reading every pack whole and resolving every object of it in memory the first time anything was asked for.
