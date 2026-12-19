@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `gzip`, `deflate` or `identity`, a corrupt or truncated compressed body, and a refused redirect are
   `ProtocolError`. Redirects were followed by `aiohttp` to any host, up to ten, and a bomb was inflated unbounded.
   The bundle download paths do not use it yet.
+- `--loopback` on `verify_large.py`, `verify_progress.py` and `verify_with_git.py`, and `examples/offline_clone.py`: the
+  same checks against the test suite's local git server, with no network. `tests/test_scripts.py` runs them.
 
 ### Fixed
 
@@ -71,6 +73,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   did not say the `env` source answers for every host; its samples are now checked by `tests/test_credential_guide.py`.
 - `.github/workflows/OVERVIEW.md` and `QUICK_SETUP.md` said the test matrix runs Python 3.9; it is 3.10 to 3.13, as
   `requires-python` says.
+- `publish.py` ran its commands through a shell with a string and printed them one character at a time; it now
+  uses argument lists and `sys.executable`. `verify_large.py`, `verify_progress.py` and `verify_with_git.py` took
+  `--help` as a URL or as a directory to delete (`verify_progress.py` removed an existing destination) and ran on
+  import; they now have an argument parser, find `src/` relative to the file, and `verify_progress.py` refuses a
+  destination that exists.
 
 ### Changed
 - A `CredentialConfig` source that is neither a name nor a `CredentialSource` raises `ConfigurationError` (an

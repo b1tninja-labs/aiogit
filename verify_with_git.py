@@ -4,11 +4,14 @@ This is the definitive cross-check: if `git fsck` and `git log` accept
 what we wrote, our pack, index, refs and objects are genuinely correct --
 not merely self-consistent.
 
-Usage: python verify_with_git.py [repo_url]
+Usage:
+    python verify_with_git.py [repo_url]   # needs the network (default: octocat/Hello-World on GitHub)
+    python verify_with_git.py --loopback   # no network: a local server from the test fixture (dev checkout)
 """
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import shutil
 import subprocess
@@ -16,9 +19,12 @@ import sys
 import tempfile
 from pathlib import Path
 
-from aiogit import clone
+# Run from a checkout without installing: the package lives in src/.
+sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 
-REPO = sys.argv[1] if len(sys.argv) > 1 else "https://github.com/octocat/Hello-World.git"
+from aiogit import clone  # noqa: E402
+
+DEFAULT_REPO = "https://github.com/octocat/Hello-World.git"
 
 
 def git(*args: str, cwd: Path) -> subprocess.CompletedProcess:
@@ -30,7 +36,7 @@ def git(*args: str, cwd: Path) -> subprocess.CompletedProcess:
     )
 
 
-async def main() -> int:
+async def main(REPO: str) -> int:
     workdir = Path(tempfile.mkdtemp(prefix="aiogit_verify_"))
     dest = workdir / "clone"
 
@@ -109,5 +115,19 @@ async def main() -> int:
     return 1 if failures else 0
 
 
+async def run() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    parser.add_argument("repo_url", nargs="?", default=DEFAULT_REPO)
+    parser.add_argument("--loopback", action="store_true", help="serve a repository locally; no network")
+    args = parser.parse_args()
+    if args.loopback:
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "examples"))
+        from _loopback import serve
+
+        async with serve() as server:
+            return await main(server.url("octocat/Hello-World"))
+    return await main(args.repo_url)
+
+
 if __name__ == "__main__":
-    sys.exit(asyncio.run(main()))
+    sys.exit(asyncio.run(run()))

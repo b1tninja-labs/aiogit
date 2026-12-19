@@ -1,6 +1,8 @@
 """Verify a shallow clone of a large repository against the real git binary.
 
-Usage: python verify_large.py [repo_url]
+Usage:
+    python verify_large.py [repo_url]   # needs the network (default: git/git on GitHub, about 14 MB)
+    python verify_large.py --loopback   # no network: a small repository from the test fixture
 
 This is the end-to-end check that matters. It clones with aiogit and then asks
 git whether the result is a sound repository, reporting every disagreement
@@ -12,6 +14,7 @@ every check passed. `git fsck` reported no corrupt and no missing objects.
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import hashlib
 import shutil
@@ -20,21 +23,21 @@ import sys
 import tempfile
 from pathlib import Path
 
-sys.path.insert(0, "src")
+# Run from a checkout without installing: the package lives in src/.
+sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 
-from aiogit import clone
+from aiogit import clone  # noqa: E402
 
 DEFAULT = "https://github.com/git/git.git"
 
 
 def git(*args: str, cwd: Path):
     return subprocess.run(
-        ["git", *args], cwd=cwd, capture_output=True, text=True
+        ["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace"
     )
 
 
-async def main() -> int:
-    url = sys.argv[1] if len(sys.argv) > 1 else DEFAULT
+async def main(url: str) -> int:
     work = Path(tempfile.mkdtemp(prefix="aiogit_verify_"))
     dest = work / "clone"
 
@@ -126,4 +129,19 @@ async def main() -> int:
     return 0
 
 
-sys.exit(asyncio.run(main()))
+async def run() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    parser.add_argument("repo_url", nargs="?", default=DEFAULT)
+    parser.add_argument("--loopback", action="store_true", help="serve a repository locally; no network")
+    args = parser.parse_args()
+    if args.loopback:
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "examples"))
+        from _loopback import serve
+
+        async with serve() as server:
+            return await main(server.url("octocat/Hello-World"))
+    return await main(args.repo_url)
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(run()))
