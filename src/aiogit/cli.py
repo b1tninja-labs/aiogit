@@ -59,6 +59,7 @@ _EXIT_BY_KIND: dict[str, int] = {
     "object-not-found": EXIT_LOCAL,
     "commit-not-found": EXIT_LOCAL,
     "corrupt-data": EXIT_LOCAL,
+    "worktree-conflict": EXIT_LOCAL,
 }
 
 #: A hint printed under an error, because the message alone does not say what to do next.
@@ -68,6 +69,7 @@ _HINT_BY_KIND: dict[str, str] = {
     "timeout": "raise --timeout; the default is per call, not per clone",
     "not-found": "the repository is missing or private; set GH_TOKEN or pass --token",
     "unsupported-scheme": "only http:// and https:// URLs are supported",
+    "worktree-conflict": "commit, move or delete the named paths, or fetch with --no-checkout",
 }
 
 
@@ -169,10 +171,32 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="accept the full pack when the server does not advertise filter support",
     )
+    p.add_argument(
+        "--remote-name",
+        default="origin",
+        metavar="NAME",
+        help="record remote-tracking branches under refs/remotes/NAME (default origin)",
+    )
+    p.add_argument(
+        "--branch",
+        action="append",
+        dest="branches",
+        metavar="NAME",
+        help="fetch this branch (a name or glob such as 'release/*', or '*' for all; repeatable); "
+        "default: the remote HEAD only",
+    )
+    p.add_argument(
+        "--tags",
+        action="store_true",
+        help="also fetch every tag (annotated tags with their tag objects)",
+    )
     p.add_argument("-q", "--quiet", action="store_true", help="no progress output")
     _add_network_options(p, timeout=300)
 
-    p = sub.add_parser("fetch", help="fetch the remote HEAD into an existing repository")
+    p = sub.add_parser(
+        "fetch",
+        help="fetch the remote HEAD (or chosen branches and tags) into an existing repository",
+    )
     p.add_argument("url")
     p.add_argument("dest", nargs="?", default=".", help="the repository (default: .)")
     p.add_argument("--depth", type=int, metavar="N", help="shallow history of N commits")
@@ -189,6 +213,25 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-require-filter",
         action="store_true",
         help="accept the full pack when the server does not advertise filter support",
+    )
+    p.add_argument(
+        "--remote-name",
+        default="origin",
+        metavar="NAME",
+        help="record remote-tracking branches under refs/remotes/NAME (default origin)",
+    )
+    p.add_argument(
+        "--branch",
+        action="append",
+        dest="branches",
+        metavar="NAME",
+        help="fetch this branch (a name or glob such as 'release/*', or '*' for all; repeatable); "
+        "default: the remote HEAD only",
+    )
+    p.add_argument(
+        "--tags",
+        action="store_true",
+        help="also fetch every tag (annotated tags with their tag objects)",
     )
     p.add_argument("-q", "--quiet", action="store_true", help="no progress output")
     _add_network_options(p, timeout=300)
@@ -260,6 +303,9 @@ async def _cmd_clone(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
             on_progress=printer,
             max_bytes=args.max_bytes,
             require_filter=not args.no_require_filter,
+            remote_name=args.remote_name,
+            branches=args.branches,
+            tags=args.tags,
             **_auth(args),  # type: ignore[arg-type]
         )
     except AiogitError as exc:
@@ -289,6 +335,9 @@ async def _cmd_fetch(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
             on_progress=printer,
             max_bytes=args.max_bytes,
             require_filter=not args.no_require_filter,
+            remote_name=args.remote_name,
+            branches=args.branches,
+            tags=args.tags,
             **_auth(args),  # type: ignore[arg-type]
         )
     except AiogitError as exc:

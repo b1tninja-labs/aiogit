@@ -63,6 +63,30 @@ commit and tree are readable. The local branch is fast-forwarded (and the workin
 the branch `HEAD` names, has the remote branch's name and descends from the old tip; a diverged branch keeps
 its ref and files. `max_bytes`, `require_filter` and `filter_spec` apply as for `clone`.
 
+### Other branches, tags and remote names
+
+```python
+await fetch_or_raise(url, dest, remote_name="upstream")              # refs/remotes/upstream/<branch>
+await fetch_or_raise(url, dest, branches="*", tags=True)             # every branch and every tag
+await fetch_or_raise(url, dest, branches=["main", "release/*"])      # names or globs
+await clone_or_raise(url, dest, branches=["main", "dev"], tags=True)
+```
+
+`branches=None` (the default) is the remote HEAD alone, as before. A list or `'*'` learns the tips with one
+protocol-v2 `ls-refs` request (`ref-prefix`), asks for all of them in one `fetch` request with the `have` lines,
+and writes `refs/remotes/<remote_name>/<branch>` and `refs/tags/<tag>` only once the pack is indexed and every tip
+is readable. Annotated tags are followed to their commits and the tag objects are stored; a tag the repository
+already has at another object is left alone and reported in `NativeGitResult.refs_rejected` (`refs_updated`
+lists what was written). A plain branch name the remote lacks is a `FetchError`. The local branch fast-forwards
+as before, only when it is the one `HEAD` names. The `[remote "<name>"]` section of `.git/config` is written by
+`clone` and never by `fetch`.
+
+A checkout makes the working tree and `.git/index` match the target commit exactly: a tracked file the commit
+no longer has is deleted, and so is a directory that leaves empty. It never deletes an untracked file, and it
+refuses (`WorktreeConflictError`, which names the paths, before anything is written or the branch moves) to
+overwrite or delete a file with local modifications or to overwrite an untracked one. A file the commit shares
+unchanged with the index is not rewritten, so local edits to it survive.
+
 ## Commit history and bundles
 
 ```python
@@ -165,8 +189,9 @@ A rejected token never locks you out of a public repository: if GitHub answers
 ```bash
 aiogit ls-remote URL
 aiogit clone URL [DEST] [--depth N] [--filter blob:none] [--no-checkout] \
-    [--max-bytes N] [--no-require-filter]
-aiogit fetch URL [DEST] [--depth N] [--no-checkout] [--max-bytes N] [--no-require-filter]
+    [--max-bytes N] [--no-require-filter] [--remote-name NAME] [--branch NAME]... [--tags]
+aiogit fetch URL [DEST] [--depth N] [--no-checkout] [--max-bytes N] [--no-require-filter] \
+    [--remote-name NAME] [--branch NAME]... [--tags]
 aiogit clone-many urls.txt --dest DIR [--depth N] [--concurrency N]
 aiogit info [REPO]
 aiogit verify [REPO]       # fsck, status, and a file-vs-blob sample, via the real git

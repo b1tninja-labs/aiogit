@@ -37,7 +37,7 @@ v2 flow over HTTP:
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
@@ -109,6 +109,20 @@ class FetchResult:
     @property
     def ok(self) -> bool:
         return bool(self.pack_data)
+
+
+@dataclass(frozen=True)
+class RemoteRef:
+    """One ref from a protocol-v2 ``ls-refs`` answer.
+
+    ``peeled`` is the object an annotated tag finally points at (the ``peeled:`` attribute); it is ``None`` for
+    every other ref. ``symref_target`` is set on a symbolic ref such as ``HEAD``.
+    """
+
+    name: str
+    oid: str
+    peeled: str | None = None
+    symref_target: str | None = None
 
 
 class GitProtocolV2Client:
@@ -322,6 +336,79 @@ class GitProtocolV2Client:
 
         return bytes(body)
 
+    async def ls_refs(
+        self,
+        ref_prefixes: Sequence[str] = (),
+        *,
+        peel: bool = True,
+        symrefs: bool = True,
+    ) -> list[RemoteRef]:
+        """Run the v2 ``ls-refs`` command: the refs whose names start with one of ``ref_prefixes``.
+
+        With no prefixes every ref is listed. ``peel`` asks for the object an annotated tag points at and
+        ``symrefs`` for the target of symbolic refs. Raises :class:`ProtocolError` when the server does not
+        advertise ``ls-refs``.
+        """
+        server_caps = await self.discover_capabilities()
+        if "ls-refs" not in server_caps:
+            raise ProtocolError(
+                "the server does not advertise the protocol-v2 'ls-refs' command", url=self.repo_url
+            )
+
+        body = bytearray()
+        body += encode_pkt(b"command=ls-refs\n")
+        body += encode_pkt(f"agent={AGENT}\n".encode())
+        object_format = server_caps.get("object-format", "")
+        if object_format:
+            body += encode_pkt(f"object-format={object_format}\n".encode())
+        body += b"0001"
+        if peel:
+            body += encode_pkt(b"peel\n")
+        if symrefs:
+            body += encode_pkt(b"symrefs\n")
+        for prefix in ref_prefixes:
+            body += encode_pkt(f"ref-prefix {prefix}\n".encode())
+        body += FLUSH_PKT
+
+        url = self._upload_pack_url()
+        refs: list[RemoteRef] = []
+        try:
+            async with self._use_session() as session:
+                headers = {
+                    "Content-Type": "application/x-git-upload-pack-request",
+                    "Accept": "application/x-git-upload-pack-result",
+                    "Git-Protocol": "version=2",
+                    "User-Agent": AGENT,
+                    **self._auth_headers(),
+                }
+                async with session.post(
+                    url,
+                    data=bytes(body),
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=self.timeout),
+                ) as resp:
+                    if resp.status != 200:
+                        text = await resp.text()
+                        raise _status_error(resp.status, url, text[:200])
+                    reader = PktLineReader(resp.content)
+                    while True:
+                        res = await reader.read()
+                        if res is not PktLineResult.DATA:
+                            if res is PktLineResult.DELIMITER:
+                                continue
+                            break
+                        line = reader.last_payload.decode(errors="replace").strip()
+                        if line.startswith("ERR "):
+                            raise ServerSideError(line[4:], url=self.repo_url)
+                        parsed = _parse_ls_refs_line(line)
+                        if parsed is not None:
+                            refs.append(parsed)
+        except FetchError:
+            raise
+        except Exception as exc:
+            raise translate(exc, url=url) from exc
+        return refs
+
     async def fetch(
         self,
         want_oids: list[str],
@@ -404,59 +491,6 @@ class GitProtocolV2Client:
             )
 
         return result
-
-    async def ls_refs(self, prefixes: list[str] | None = None) -> dict[str, str]:
-        """Run the protocol-v2 ``ls-refs`` command and return ``{ref name: object id}``.
-
-        ``prefixes`` become ``ref-prefix`` arguments (``["refs/heads/"]`` lists branches only). Raises
-        :class:`ProtocolError` before anything is requested if the server does not advertise ``ls-refs``.
-        """
-        caps = await self.discover_capabilities()
-        if "ls-refs" not in caps:
-            raise ProtocolError("the server does not advertise ls-refs", url=self.repo_url)
-        body = encode_pkt(b"command=ls-refs\n") + encode_pkt(f"agent={AGENT}\n".encode())
-        if caps.get("object-format"):
-            body += encode_pkt(f"object-format={caps['object-format']}\n".encode())
-        body += b"0001"
-        for prefix in prefixes or []:
-            body += encode_pkt(f"ref-prefix {prefix}\n".encode())
-        body += FLUSH_PKT
-        url = self._upload_pack_url()
-        refs: dict[str, str] = {}
-        try:
-            async with self._use_session() as session:
-                headers = {
-                    "Content-Type": "application/x-git-upload-pack-request",
-                    "Accept": "application/x-git-upload-pack-result",
-                    "Git-Protocol": "version=2",
-                    "User-Agent": AGENT,
-                    **self._auth_headers(),
-                }
-                async with session.post(
-                    url,
-                    data=body,
-                    headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=self.timeout),
-                ) as resp:
-                    if resp.status != 200:
-                        text = await resp.text()
-                        raise _status_error(resp.status, url, text[:200])
-                    reader = PktLineReader(resp.content)
-                    while True:
-                        res = await reader.read()
-                        if res is PktLineResult.DATA:
-                            line = reader.last_payload.decode("utf-8", "replace").rstrip("\n")
-                            oid, _, rest = line.partition(" ")
-                            name = rest.split(" ", 1)[0]
-                            if name and oid != "unborn":
-                                refs[name] = oid
-                        elif res in (PktLineResult.FLUSH, PktLineResult.EOF):
-                            break
-        except FetchError:
-            raise
-        except Exception as exc:
-            raise translate(exc, url=url) from exc
-        return refs
 
     async def _read_response(self, reader: PktLineReader, result: FetchResult) -> None:
         """Parse the v2 response, which is a sequence of sections."""
@@ -580,3 +614,17 @@ class GitProtocolV2Client:
                 raise ServerSideError(data.decode(errors="replace"), url=self.repo_url)
 
         result.pack_data = bytes(pack)
+
+
+def _parse_ls_refs_line(line: str) -> RemoteRef | None:
+    """``<oid> <name> [symref-target:<ref>] [peeled:<oid>]``, or ``None`` for a line that is not a ref."""
+    parts = line.split(" ")
+    if len(parts) < 2 or parts[0] in ("unborn",):
+        return None
+    peeled = symref = None
+    for attr in parts[2:]:
+        if attr.startswith("peeled:"):
+            peeled = attr[len("peeled:") :]
+        elif attr.startswith("symref-target:"):
+            symref = attr[len("symref-target:") :]
+    return RemoteRef(name=parts[1], oid=parts[0], peeled=peeled, symref_target=symref)

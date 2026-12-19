@@ -32,10 +32,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Exact download budget for bundle clones: `Bundle.received_bytes` and `BundleList.received_bytes` (default 0);
   `max_bundle_bytes` keyword on `fetch_bundle` and `clone_with_bundle`; a `Content-Length` above the remaining budget
   or `max_bundle_bytes` raises `SizeLimitError` before the body is read.
-- `GitProtocolV2Client.ls_refs(prefixes)`; after a bundle clone `refs/remotes/origin/<branch>` follows the server's
+- After a bundle clone `refs/remotes/origin/<branch>` follows the server's
   current tip for every branch, fetched with the head in one request; stale remote branches from the bundles are removed.
 - `Bundle.object_format` and `Bundle.filter` (v3 `@object-format`, `@filter`); `apply_bundle(..., object_format=)`
   refuses a bundle of another hash algorithm with `ProtocolError`; a filtered bundle is noted in the clone result.
+- `fetch`, `fetch_or_raise`, `clone` and `clone_or_raise` take keyword-only `remote_name='origin'`, `branches=None`
+  (`None` is the remote HEAD as before; `'*'` or a list of names and globs fetches those branches) and
+  `tags=False` (`True` fetches every tag, annotated tags followed to their commits with the tag objects stored).
+  The tips come from a protocol-v2 `ls-refs` with `ref-prefix`, all of them are wanted in one `fetch` request
+  with the `have` lines, and `refs/remotes/<remote_name>/<branch>` and `refs/tags/<tag>` are written only after
+  the pack is indexed and every tip is readable. A tag already present at another object is not overwritten.
+  `FETCH_HEAD` lists every fetched ref, all but the first marked `not-for-merge`.
+- `NativeGitResult.refs_updated` and `refs_rejected`; `GitProtocolV2Client.ls_refs(ref_prefixes, peel=, symrefs=)`
+  and `RemoteRef`; `aiogit fetch` and `aiogit clone` take `--remote-name`, `--branch` (repeatable) and `--tags`.
+
+### Fixed
+
+- Checkout (`checkout`, `checkout_or_raise`, and the fast-forward in `fetch`) now makes the working tree and
+  `.git/index` match the target commit: files the commit removed are deleted, directories that leaves empty are
+  removed, and a commit with no files writes an empty index. It never deletes an untracked file; a tracked file
+  with local modifications that would be overwritten or deleted, and an untracked file in the way of a new path,
+  raise the new `WorktreeConflictError` (kind `worktree-conflict`, CLI exit 10) naming the paths, before any file
+  is written. A file the commit shares unchanged with the index is no longer rewritten. Executable bits and
+  symlinks follow the commit, including a file turning into a symlink and back.
+- `fetch` moves the local branch only after the working tree was written, so a refused checkout leaves the
+  branch where it was.
+
+### Added (checkout)
+
+- `aiogit.core.repository.checkout.read_index(git_dir)`: the entries of a version 2 or 3 SHA-1 index.
 
 ### Changed
 

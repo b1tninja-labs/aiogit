@@ -16,7 +16,8 @@ from __future__ import annotations
 import asyncio
 import os
 import pathlib
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
 import aiohttp
@@ -33,11 +34,15 @@ from .core.repository.fetch import (
 )
 from .core.repository.graph import CommitGraph, read_shallow
 from .core.repository.incremental import (
+    branch_patterns,
+    check_remote_name,
     collect_haves,
     current_branch,
-    holds_commit_and_tree,
+    holds_tip,
     pack_object_count,
+    ref_prefixes,
     remote_branch_for,
+    select_remote_refs,
     update_shallow,
 )
 from .core.repository.refs import list_refs
@@ -94,6 +99,12 @@ class NativeGitResult:
     # Set by fetch when the repository already held everything the remote's HEAD reaches: nothing was
     # downloaded and no working tree file was touched.
     up_to_date: bool = False
+    # Set by clone and fetch: every ref that was written or moved, as ``{ref name: new oid}`` (remote-tracking
+    # branches and tags; the local branch too when a clone or a fast-forward moved it).
+    refs_updated: dict[str, str] = field(default_factory=dict)
+    # Set by fetch: tags that were not moved because the repository already has that name at another object
+    # (a tag is never overwritten), as ``{ref name: oid the remote has}``.
+    refs_rejected: dict[str, str] = field(default_factory=dict)
 
     def raise_for_error(self) -> None:
         """Re-raise the caught exception, if there was one.
@@ -209,7 +220,9 @@ def _resolve_token(repo_url: str, token: str | None, auto_resolve_token: bool) -
     return token
 
 
-async def _init_repo_layout(dest: pathlib.Path, repo_url: str) -> pathlib.Path:
+async def _init_repo_layout(
+    dest: pathlib.Path, repo_url: str, remote_name: str = "origin"
+) -> pathlib.Path:
     """Create the directory structure of a git repository."""
     dest.mkdir(parents=True, exist_ok=True)
     git_dir = dest / ".git"
@@ -219,7 +232,7 @@ async def _init_repo_layout(dest: pathlib.Path, repo_url: str) -> pathlib.Path:
     (git_dir / "objects" / "info").mkdir(parents=True, exist_ok=True)
     (git_dir / "refs" / "heads").mkdir(parents=True, exist_ok=True)
     (git_dir / "refs" / "tags").mkdir(parents=True, exist_ok=True)
-    (git_dir / "refs" / "remotes" / "origin").mkdir(parents=True, exist_ok=True)
+    (git_dir / "refs" / "remotes" / remote_name).mkdir(parents=True, exist_ok=True)
 
     # filemode reflects what the filesystem can actually represent. On Windows
     # there is no executable bit, so claiming true makes git report every
@@ -233,9 +246,9 @@ async def _init_repo_layout(dest: pathlib.Path, repo_url: str) -> pathlib.Path:
         "\tbare = false\n"
         "\tlogallrefupdates = true\n"
         "\tsymlinks = false\n"
-        '[remote "origin"]\n'
+        f'[remote "{remote_name}"]\n'
         f"\turl = {repo_url}\n"
-        "\tfetch = +refs/heads/*:refs/remotes/origin/*\n"
+        f"\tfetch = +refs/heads/*:refs/remotes/{remote_name}/*\n"
     )
     _write_ref(git_dir / "HEAD", "ref: refs/heads/master")
 
@@ -377,6 +390,83 @@ def _clear_pack_dir(git_dir: pathlib.Path) -> None:
                 pass
 
 
+@dataclass
+class _RefPlan:
+    """The refs one clone or fetch will write: what to ask for and where each tip lands."""
+
+    wants: list[str]
+    branches: dict[str, str]  # remote branch name -> tip
+    tags: dict[str, str]  # tag name -> oid the tag ref holds (the tag object when annotated)
+    primary_branch: str | None  # the branch the result and the working tree follow
+    primary_oid: str
+
+
+def _prefer_branch(names: Sequence[str]) -> str:
+    for candidate in ("main", "master"):
+        if candidate in names:
+            return candidate
+    return sorted(names)[0]
+
+
+async def _select_refs(
+    client: GitProtocolV2Client, patterns: list[str] | None, tags: bool
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Ask the remote (``ls-refs`` with ``ref-prefix``) for the branches ``patterns`` name and, if wanted, tags."""
+    listing = await client.ls_refs(ref_prefixes(patterns or [], tags))
+    return select_remote_refs([(r.name, r.oid) for r in listing], patterns, tags)
+
+
+def _unique(oids: Sequence[str]) -> list[str]:
+    return list(dict.fromkeys(oids))
+
+
+async def _plan_clone_refs(
+    client: GitProtocolV2Client,
+    refs: dict[str, str],
+    branch: str,
+    head_oid: str,
+    branches: str | Sequence[str] | None,
+    tags: bool,
+) -> _RefPlan:
+    """The refs a clone writes. With neither ``branches`` nor ``tags`` that is the picked HEAD branch alone."""
+    patterns = None if branches is None else branch_patterns(branches)
+    if patterns is None and not tags:
+        return _RefPlan([head_oid], {branch: head_oid}, {}, branch, head_oid)
+    chosen_branches, chosen_tags = await _select_refs(client, patterns, tags)
+    if patterns is None:
+        chosen_branches = {branch: head_oid, **chosen_branches}
+    elif not chosen_branches:
+        raise FetchError(
+            f"no branch on the remote matches {patterns}. hint: list them with 'aiogit ls-remote'",
+            url=client.repo_url,
+        )
+    primary = branch if branch in chosen_branches else _prefer_branch(list(chosen_branches))
+    wants = _unique(
+        ([head_oid] if patterns is None else [])
+        + list(chosen_branches.values())
+        + list(chosen_tags.values())
+    )
+    return _RefPlan(wants, chosen_branches, chosen_tags, primary, chosen_branches[primary])
+
+
+def _write_clone_refs(git_dir: pathlib.Path, remote_name: str, plan: _RefPlan) -> dict[str, str]:
+    """Write the local branch, ``HEAD``, the remote-tracking branches and the tags of a clone."""
+    updated: dict[str, str] = {}
+    primary = str(plan.primary_branch)
+    _write_ref(git_dir / "refs" / "heads" / primary, plan.primary_oid)
+    updated[f"refs/heads/{primary}"] = plan.primary_oid
+    for name, oid in plan.branches.items():
+        ref = f"refs/remotes/{remote_name}/{name}"
+        _write_ref(git_dir / ref, oid)
+        updated[ref] = oid
+    for name, oid in plan.tags.items():
+        ref = f"refs/tags/{name}"
+        _write_ref(git_dir / ref, oid)
+        updated[ref] = oid
+    _write_ref(git_dir / "HEAD", f"ref: refs/heads/{primary}")
+    return updated
+
+
 async def clone(
     repo_url: str,
     dest: pathlib.Path,
@@ -390,6 +480,9 @@ async def clone(
     auto_resolve_token: bool = True,
     max_bytes: int | None = None,
     require_filter: bool = True,
+    remote_name: str = "origin",
+    branches: str | Sequence[str] | None = None,
+    tags: bool = False,
 ) -> NativeGitResult:
     """Clone a repository: fetch a pack, write the working tree.
 
@@ -409,6 +502,11 @@ async def clone(
             needs ``repo`` scope (or ``public_repo`` for public repos only).
         auto_resolve_token: If True (default), automatically resolve a token
             from available sources (env vars, gh CLI, keyring) when token is None.
+        remote_name: The name the remote-tracking refs live under (``refs/remotes/<remote_name>/<branch>``).
+        branches: ``None`` (default) fetches the remote HEAD's branch only; ``'*'`` or a list of branch names
+            and globs fetches those branches. The branch the working tree follows is the HEAD branch when it
+            is among them, else ``main``, ``master`` or the first by name.
+        tags: Also fetch every tag (annotated tags with their tag objects) into ``refs/tags``.
 
     Returns:
         :class:`NativeGitResult` describing what happened. On failure,
@@ -423,6 +521,7 @@ async def clone(
     token = _resolve_token(repo_url, token, auto_resolve_token)
 
     try:
+        check_remote_name(remote_name)
         refs = await ls_remote_or_raise(repo_url, timeout, token=token, auto_resolve_token=False)
     except AiogitError as exc:
         return _failure(exc, url=repo_url)
@@ -444,17 +543,19 @@ async def clone(
     )
     try:
         branch, head_oid = _pick_branch(refs)
-        if not head_oid:
+        if not head_oid and branches is None:
             return _failure(AiogitError("no HEAD ref in the advertisement"), url=repo_url)
 
-        git_dir = await _init_repo_layout(dest, repo_url)
+        plan = await _plan_clone_refs(client, refs, branch, head_oid, branches, tags)
+        head_oid = plan.primary_oid
+        git_dir = await _init_repo_layout(dest, repo_url, remote_name)
 
         # A shallow fetch of a large repository comes back thin: the server
         # sends deltas whose bases it withholds, in several packs. Chase those
         # bases and index the whole set together.
         packs, result = await fetch_pack_set(
             repo_url,
-            want_oids=[head_oid],
+            want_oids=plan.wants,
             timeout=timeout,
             depth=depth,
             filter_spec=filter_spec,
@@ -469,9 +570,7 @@ async def clone(
         # Ref files hold a bare OID followed by a single LF. git warns on a
         # missing LF, and on any trailing content after it -- so write bytes
         # directly rather than text, which would translate \n on Windows.
-        _write_ref(git_dir / "refs" / "heads" / branch, head_oid)
-        _write_ref(git_dir / "refs" / "remotes" / "origin" / branch, head_oid)
-        _write_ref(git_dir / "HEAD", f"ref: refs/heads/{branch}")
+        updated = _write_clone_refs(git_dir, remote_name, plan)
 
         # Writing the packs happens inside the fill step, which owns the pack
         # directory so that every rewrite leaves one coherent set.
@@ -504,6 +603,7 @@ async def clone(
             commit_oid=head_oid,
             pack_size=len(result.pack_data),
             object_count=object_count,
+            refs_updated=updated,
         )
 
     except AiogitError as exc:
@@ -527,6 +627,9 @@ async def clone_or_raise(
     auto_resolve_token: bool = True,
     max_bytes: int | None = None,
     require_filter: bool = True,
+    remote_name: str = "origin",
+    branches: str | Sequence[str] | None = None,
+    tags: bool = False,
 ) -> NativeGitResult:
     """Like :func:`clone`, but raises :class:`AiogitError` instead.
 
@@ -548,10 +651,12 @@ async def clone_or_raise(
             all, counting every request of the clone.
         require_filter: If True (default), a ``filter_spec`` the server does not advertise raises
             :class:`FilterNotSupportedError` before any pack is requested; False fetches in full instead.
+        remote_name, branches, tags: As for :func:`clone`.
 
     Raises:
         AiogitError: On any failure.
     """
+    check_remote_name(remote_name)
     tracker = ProgressTracker(on_progress, url=repo_url)
 
     # Resolved once: the same token goes to ls-remote, the pack requests and the fill rounds.
@@ -561,10 +666,8 @@ async def clone_or_raise(
     tracker.discovered(len(refs))
 
     branch, head_oid = _pick_branch(refs)
-    if not head_oid:
+    if not head_oid and branches is None:
         raise AiogitError("no HEAD ref in the advertisement", url=repo_url)
-
-    git_dir = await _init_repo_layout(dest, repo_url)
 
     async with aiohttp.ClientSession() as session:
         client = GitProtocolV2Client(
@@ -576,9 +679,12 @@ async def clone_or_raise(
             require_filter=require_filter,
             session=session,
         )
+        plan = await _plan_clone_refs(client, refs, branch, head_oid, branches, tags)
+        head_oid = plan.primary_oid
+        git_dir = await _init_repo_layout(dest, repo_url, remote_name)
         packs, result = await fetch_pack_set(
             repo_url,
-            want_oids=[head_oid],
+            want_oids=plan.wants,
             timeout=timeout,
             depth=depth,
             filter_spec=filter_spec,
@@ -590,9 +696,7 @@ async def clone_or_raise(
         if result.shallow_oids:
             (git_dir / "shallow").write_text("\n".join(result.shallow_oids) + "\n")
 
-        _write_ref(git_dir / "refs" / "heads" / branch, head_oid)
-        _write_ref(git_dir / "refs" / "remotes" / "origin" / branch, head_oid)
-        _write_ref(git_dir / "HEAD", f"ref: refs/heads/{branch}")
+        updated = _write_clone_refs(git_dir, remote_name, plan)
 
         object_count = 0
         if checkout:
@@ -623,6 +727,7 @@ async def clone_or_raise(
         commit_oid=head_oid,
         pack_size=len(result.pack_data),
         object_count=object_count,
+        refs_updated=updated,
     )
 
 
@@ -639,8 +744,11 @@ async def fetch(
     max_bytes: int | None = None,
     require_filter: bool = True,
     filter_spec: str | None = None,
+    remote_name: str = "origin",
+    branches: str | Sequence[str] | None = None,
+    tags: bool = False,
 ) -> NativeGitResult:
-    """Fetch the remote HEAD into an existing repository.
+    """Fetch the remote HEAD (or the ``branches`` and ``tags`` asked for) into an existing repository.
 
     See :func:`fetch_or_raise` for the raising variant.
 
@@ -656,6 +764,7 @@ async def fetch(
             from available sources when token is None.
         max_bytes: Abort with :class:`SizeLimitError` once more than this many pack bytes have arrived.
         require_filter: Raise :class:`FilterNotSupportedError` instead of dropping an unadvertised filter.
+        remote_name, branches, tags: See :func:`fetch_or_raise`.
     """
     try:
         git_dir = dest / ".git"
@@ -674,6 +783,9 @@ async def fetch(
             max_bytes=max_bytes,
             require_filter=require_filter,
             filter_spec=filter_spec,
+            remote_name=remote_name,
+            branches=branches,
+            tags=tags,
         )
 
     except AiogitError as exc:
@@ -695,6 +807,9 @@ async def fetch_or_raise(
     max_bytes: int | None = None,
     require_filter: bool = True,
     filter_spec: str | None = None,
+    remote_name: str = "origin",
+    branches: str | Sequence[str] | None = None,
+    tags: bool = False,
 ) -> NativeGitResult:
     """Like :func:`fetch`, but raises :class:`AiogitError` instead.
 
@@ -724,6 +839,18 @@ async def fetch_or_raise(
         max_bytes: Abort with :class:`SizeLimitError` once more than this many pack bytes have arrived.
         require_filter: Raise :class:`FilterNotSupportedError` instead of dropping an unadvertised filter.
         filter_spec: Partial-clone filter for the new objects, e.g. ``"blob:none"``.
+        remote_name: The remote the refs are recorded under: ``refs/remotes/<remote_name>/<branch>``. The
+            repository's configuration is not touched.
+        branches: ``None`` (default) fetches the remote HEAD only, as before. ``'*'`` fetches every branch; a
+            list of names and globs (``['main', 'release/*']``) fetches the branches that match. A plain name the
+            remote lacks raises :class:`FetchError`; a glob that matches nothing is not an error. The tips are
+            learnt with one protocol-v2 ``ls-refs`` request (``ref-prefix``), asked for in one ``fetch`` request
+            with the ``have`` lines, and each ``refs/remotes/<remote_name>/<branch>`` moves only once every tip
+            is readable. The local branch still fast-forwards only when it is the one ``HEAD`` names and the
+            remote has it among the fetched branches.
+        tags: ``True`` also fetches every tag into ``refs/tags/<tag>``. An annotated tag is followed to its
+            commit and the tag object is stored. A tag the repository already has at another object is left as
+            it is and reported in ``refs_rejected``; ``refs_updated`` lists every ref that was written.
 
     Returns:
         The result; ``pack_size`` is the bytes received and ``object_count`` the objects that arrived (the
@@ -733,26 +860,29 @@ async def fetch_or_raise(
         NotARepositoryError: ``dest`` has no ``.git``.
         AiogitError: anything else that went wrong.
     """
+    check_remote_name(remote_name)
     tracker = ProgressTracker(on_progress, url=repo_url)
 
     git_dir = dest / ".git"
     if not git_dir.exists():
         raise NotARepositoryError("not a git repository")
 
+    patterns = None if branches is None else branch_patterns(branches)
     token = _resolve_token(repo_url, token, auto_resolve_token)
     refs = await ls_remote_or_raise(repo_url, timeout, token=token, auto_resolve_token=False)
     tracker.discovered(len(refs))
 
-    head_oid = refs.get("HEAD")
-    if not head_oid:
+    head_oid = refs.get("HEAD", "")
+    if not head_oid and patterns is None:
         raise AiogitError("no HEAD ref in the advertisement", url=repo_url)
 
     local_branch = current_branch(git_dir)
-    branch = remote_branch_for(refs, head_oid, local_branch)
 
     pack_size = 0
     object_count = 0
     fetched = False
+    refs_updated: dict[str, str] = {}
+    refs_rejected: dict[str, str] = {}
     async with aiohttp.ClientSession() as session:
         client = GitProtocolV2Client(
             repo_url,
@@ -763,30 +893,79 @@ async def fetch_or_raise(
             require_filter=require_filter,
             session=session,
         )
-        if not await holds_commit_and_tree(git_dir, head_oid):
+        if patterns is None and not tags:
+            # The remote HEAD alone, as always: one tip, and the branch it is (if any) names the tracking ref.
+            branch = remote_branch_for(refs, head_oid, local_branch)
+            chosen_branches = {branch: head_oid} if branch is not None else {}
+            chosen_tags: dict[str, str] = {}
+            wants = [head_oid]
+        else:
+            chosen_branches, chosen_tags = await _select_refs(client, patterns, tags)
+            if patterns is None:
+                branch = remote_branch_for(refs, head_oid, local_branch)
+                if branch is not None:
+                    chosen_branches = {branch: head_oid, **chosen_branches}
+            wants = _unique(
+                ([head_oid] if patterns is None else [])
+                + list(chosen_branches.values())
+                + list(chosen_tags.values())
+            )
+
+        # The tip the result reports and the working tree follows: the checked-out branch's counterpart if it
+        # was fetched, else the remote HEAD, else the first branch by name.
+        if patterns is None:
+            primary_branch, primary_oid = remote_branch_for(refs, head_oid, local_branch), head_oid
+        elif local_branch in chosen_branches:
+            primary_branch, primary_oid = local_branch, chosen_branches[str(local_branch)]
+        elif chosen_branches:
+            primary_branch = _prefer_branch(list(chosen_branches))
+            primary_oid = chosen_branches[primary_branch]
+        else:
+            primary_branch, primary_oid = None, (wants[0] if wants else "")
+
+        missing = [oid for oid in wants if not await holds_tip(git_dir, oid)]
+        if missing:
             pack_size, object_count = await _fetch_new_objects(
-                client, git_dir, head_oid, depth, filter_spec
+                client, git_dir, missing, depth, filter_spec
             )
             fetched = True
-            if not await holds_commit_and_tree(git_dir, head_oid):
-                raise FetchError(
-                    f"the fetch finished but {head_oid} (or its tree) is not in the repository; "
-                    "no ref was changed",
-                    url=repo_url,
-                )
+            for oid in missing:
+                if not await holds_tip(git_dir, oid):
+                    raise FetchError(
+                        f"the fetch finished but {oid} (or an object it needs) is not in the repository; "
+                        "no ref was changed",
+                        url=repo_url,
+                    )
 
-        # From here every object the new tip needs is on disk: move the refs.
-        if branch is not None:
-            _write_ref(git_dir / "refs" / "remotes" / "origin" / branch, head_oid)
-        _write_fetch_head(git_dir, head_oid, branch, repo_url)
+        # From here every object the new tips need is on disk: move the refs.
+        for name, oid in chosen_branches.items():
+            ref = f"refs/remotes/{remote_name}/{name}"
+            _write_ref(git_dir / ref, oid)
+            refs_updated[ref] = oid
+        existing_tags = list_refs(git_dir, ("refs/tags/",))
+        for name, oid in chosen_tags.items():
+            ref = f"refs/tags/{name}"
+            if existing_tags.get(ref, oid) != oid:
+                refs_rejected[ref] = oid
+                continue
+            _write_ref(git_dir / ref, oid)
+            refs_updated[ref] = oid
+        if wants:
+            _write_fetch_head(
+                git_dir, primary_oid, primary_branch, repo_url, chosen_branches, chosen_tags
+            )
 
-        moved = await _advance_local_branch(git_dir, local_branch, branch, head_oid)
+        moved = await _can_advance_local_branch(git_dir, local_branch, primary_branch, primary_oid)
         if checkout and moved:
             if tracker.callback is not None:
                 tracker.checkout_started()
+            # The working tree goes first: a checkout that would lose local work raises before the branch moves.
             object_count += await _checkout_filling(
-                git_dir, dest, head_oid, repo_url, client, tracker, timeout
+                git_dir, dest, primary_oid, repo_url, client, tracker, timeout
             )
+        if moved:
+            _write_ref(git_dir / "refs" / "heads" / str(local_branch), primary_oid)
+            refs_updated[f"refs/heads/{local_branch}"] = primary_oid
 
     up_to_date = not fetched
     tracker.done(object_count)
@@ -796,31 +975,49 @@ async def fetch_or_raise(
         output=f"{repo_url} is already up to date" if up_to_date else f"fetched {repo_url}",
         error="",
         returncode=0,
-        commit_oid=head_oid,
+        commit_oid=primary_oid,
         pack_size=pack_size,
         object_count=object_count,
         up_to_date=up_to_date,
+        refs_updated=refs_updated,
+        refs_rejected=refs_rejected,
     )
 
 
-def _write_fetch_head(git_dir: pathlib.Path, oid: str, branch: str | None, repo_url: str) -> None:
-    """``FETCH_HEAD`` as git writes it for one fetched ref: oid, not-for-merge marker blank, description."""
+def _write_fetch_head(
+    git_dir: pathlib.Path,
+    oid: str,
+    branch: str | None,
+    repo_url: str,
+    branches: dict[str, str] | None = None,
+    tags: dict[str, str] | None = None,
+) -> None:
+    """``FETCH_HEAD`` as git writes it: the merge candidate first, the other fetched refs marked not-for-merge.
+
+    With one ref this is the single line it always was: oid, a blank not-for-merge column, description.
+    """
     what = f"branch '{branch}' of {repo_url}" if branch else repo_url
-    (git_dir / "FETCH_HEAD").write_bytes(f"{oid}\t\t{what}\n".encode())
+    lines = [f"{oid}\t\t{what}\n"]
+    for name, tip in (branches or {}).items():
+        if name != branch:
+            lines.append(f"{tip}\tnot-for-merge\tbranch '{name}' of {repo_url}\n")
+    for name, tip in (tags or {}).items():
+        lines.append(f"{tip}\tnot-for-merge\ttag '{name}' of {repo_url}\n")
+    (git_dir / "FETCH_HEAD").write_bytes("".join(lines).encode())
 
 
 async def _fetch_new_objects(
     client: GitProtocolV2Client,
     git_dir: pathlib.Path,
-    head_oid: str,
+    want_oids: list[str],
     depth: int | None,
     filter_spec: str | None,
 ) -> tuple[int, int]:
-    """Request ``head_oid`` telling the server what ``git_dir`` holds, and index what comes back.
+    """Request ``want_oids`` in one go, telling the server what ``git_dir`` holds, and index what comes back.
 
     Returns ``(bytes received, objects received)``. A thin pack is completed from the repository's own
     objects. When that cannot be done (a base is not here) or a server answers nothing to a request that had
-    ``have`` lines, the whole history of ``head_oid`` is fetched instead, as a clone would, and indexed beside
+    ``have`` lines, the whole history of ``want_oids`` is fetched instead, as a clone would, and indexed beside
     what is already stored.
     """
     haves = await collect_haves(git_dir)
@@ -830,7 +1027,7 @@ async def _fetch_new_objects(
     result = None
     try:
         result = await client.fetch(
-            want_oids=[head_oid],
+            want_oids=want_oids,
             have_oids=haves,
             deepen=depth,
             filter_spec=filter_spec,
@@ -849,7 +1046,7 @@ async def _fetch_new_objects(
     if result is None:
         packs, result = await fetch_pack_set(
             client.repo_url,
-            [head_oid],
+            want_oids,
             timeout=client.timeout,
             depth=depth,
             filter_spec=filter_spec,
@@ -874,20 +1071,17 @@ async def _is_ancestor(git_dir: pathlib.Path, ancestor: str, descendant: str) ->
     return False
 
 
-async def _advance_local_branch(
+async def _can_advance_local_branch(
     git_dir: pathlib.Path, local_branch: str | None, remote_branch: str | None, head_oid: str
 ) -> bool:
-    """Move the checked-out branch to ``head_oid`` when that is a fast-forward; True if the tree should follow."""
+    """True when the checked-out branch should move to ``head_oid``: a fast-forward, or an unborn branch."""
     if local_branch is None or local_branch != remote_branch:
         return False
     ref = f"refs/heads/{local_branch}"
     current = list_refs(git_dir, ("refs/heads/",)).get(ref)
     if current == head_oid:
         return False
-    if current is not None and not await _is_ancestor(git_dir, current, head_oid):
-        return False
-    _write_ref(git_dir / "refs" / "heads" / local_branch, head_oid)
-    return True
+    return current is None or await _is_ancestor(git_dir, current, head_oid)
 
 
 async def _checkout_filling(

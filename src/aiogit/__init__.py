@@ -19,7 +19,7 @@ from .auth.credentials import (
 )
 from .core.objects.pack import PackFile, PackIndex, PackObject
 from .core.protocol.pkt_line import PktLineReader, PktLineResult, PktLineWriter
-from .core.protocol.upload_pack import FetchResult, GitProtocolV2Client
+from .core.protocol.upload_pack import FetchResult, GitProtocolV2Client, RemoteRef
 from .core.repository.checkout import (
     ObjectExtractor,
     TreeEntry,
@@ -73,6 +73,7 @@ from .errors import (
     TimeoutError_,
     TransportError,
     UnsupportedSchemeError,
+    WorktreeConflictError,
     translate,
 )
 
@@ -140,6 +141,7 @@ __all__ = [
     "GitHTTPClient",
     # Protocol plumbing
     "GitProtocolV2Client",
+    "RemoteRef",
     "KeyringSource",
     "NativeGitResult",
     "NativePackStore",
@@ -167,6 +169,7 @@ __all__ = [
     "TransportError",
     "TreeEntry",
     "UnsupportedSchemeError",
+    "WorktreeConflictError",
     "WorkingDirectoryChecker",
     "blobless_clone",
     "build_pack_index",

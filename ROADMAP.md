@@ -8,7 +8,7 @@ Verified, not asserted. `python -m pytest tests/` is the reference, and
 - [x] Ref discovery over HTTP smart protocol (`ls_remote`)
 - [x] Clone: full, shallow (`depth`), filtered (`blob:none`)
 - [x] Fetch into an existing repository, incremental (`have` lines)
-- [x] Checkout a commit, with index written
+- [x] Checkout a commit, with index written; files and directories the commit removed are deleted, and local work is never overwritten or deleted (`tests/test_checkout_deletions.py`)
 - [x] Protocol v2 `git-upload-pack`, incl. thin-pack base chasing
 - [x] Pack parsing, delta resolution (OFS and REF), index building
 - [x] Parallel batch operations
@@ -53,6 +53,7 @@ local repository, 11 verify failed, 12 no git binary, 13 clone-many partial.
 - [x] Incremental fetch against a local repository (`tests/test_incremental_fetch.py`)
 - [x] Bundle clone through bundle lists, exact byte budget, every branch's remote ref, v3 capabilities
       (`tests/test_bundle_lists.py`, `tests/test_bundle_apply.py`, `tests/test_bundle_uri.py`)
+- [x] Fetch and clone other branches and tags, and a remote under another name: `remote_name`, `branches`, `tags` on `fetch`/`clone`, `--remote-name`/`--branch`/`--tags` on the CLI, tips from protocol-v2 `ls-refs` (`tests/test_fetch_refs.py`)
 - [ ] Object writing, if authoring history ever becomes a goal
 - [x] Connection reuse: `GitProtocolV2Client` and `GitHTTPClient` take `session=` or `async with client:`; the capability advertisement is cached per client; `clone` and `fetch_pack_set` run over one session (`tests/test_connection_reuse.py`)
 

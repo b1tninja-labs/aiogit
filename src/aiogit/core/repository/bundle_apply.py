@@ -379,7 +379,10 @@ async def _server_branches(
     """The server's branches (``refs/heads/*``) and their current tips: ``ls-refs`` when the server has it, else
     the branches of the ref advertisement already read."""
     try:
-        listed = await client.ls_refs(["refs/heads/"])
+        listed = {
+            ref.name: ref.oid
+            for ref in await client.ls_refs(["refs/heads/"], peel=False, symrefs=False)
+        }
     except ProtocolError:
         listed = advertised
     return {n: o for n, o in listed.items() if n.startswith("refs/heads/")}
