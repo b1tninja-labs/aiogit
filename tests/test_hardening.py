@@ -1387,3 +1387,101 @@ def test_read_shallow_survives_a_hostile_file(tmp_path: Any) -> None:
         b"\xff\xfe\0\r\n" + OID_A.encode() + b"\r\n\n\n" + b"x" * 1_000_000
     )
     assert OID_A in bounded(lambda: read_shallow(git_dir))
+
+
+# --------------------------------------------------------------------------
+# a damaged pack on disk, read through the extractor
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("seed", range(3))
+async def test_a_damaged_pack_on_disk_only_raises_aiogit_errors_through_the_extractor(
+    tmp_path: Any, seed: int
+) -> None:
+    from aiogit.core.repository.checkout import ObjectExtractor
+    from aiogit.core.repository.fetch import build_pack_index
+
+    pack = _pack_with_deltas()
+    idx = build_pack_index(pack)
+    git_dir = tmp_path / ".git"
+    pack_dir = git_dir / "objects" / "pack"
+    pack_dir.mkdir(parents=True)
+    for damaged in mutations(pack, seed, 60):
+        (pack_dir / "pack-x.pack").write_bytes(damaged)
+        (pack_dir / "pack-x.idx").write_bytes(idx)
+        extractor = ObjectExtractor(git_dir)
+        try:
+            await asyncio.wait_for(extractor.extract_object("a" * 40), CASE_SECONDS)
+            await asyncio.wait_for(extractor.extract_all_objects(), CASE_SECONDS)
+        except AiogitError:
+            pass
+
+
+# --------------------------------------------------------------------------
+# a whole exchange with a server that answers with damaged bytes
+# --------------------------------------------------------------------------
+
+
+def _advert() -> bytes:
+    return (
+        encode_pkt(b"version 2\n")
+        + encode_pkt(b"agent=git/test\n")
+        + encode_pkt(b"ls-refs=unborn\n")
+        + encode_pkt(b"fetch=shallow filter\n")
+        + encode_pkt(b"object-format=sha1\n")
+        + b"0000"
+    )
+
+
+def _ls_refs_answer() -> bytes:
+    body = encode_pkt(f"{OID_A} HEAD symref-target:refs/heads/main\n".encode())
+    body += encode_pkt(f"{OID_A} refs/heads/main\n".encode())
+    body += encode_pkt(f"{OID_B} refs/tags/v1 peeled:{OID_A}\n".encode())
+    return body + b"0000"
+
+
+def test_a_server_answering_with_damaged_bytes_only_ever_raises_aiogit_errors() -> None:
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    from aiogit.core.protocol.upload_pack import GitProtocolV2Client
+
+    answers: list[bytes] = [_ls_refs_answer()]
+    fetch_answers: list[bytes] = [_v2_response()]
+
+    async def info_refs(_request: web.Request) -> web.Response:
+        return web.Response(body=_advert())
+
+    async def upload_pack(request: web.Request) -> web.Response:
+        command = (await request.read()).split(b"\n", 1)[0]
+        pool = answers if b"ls-refs" in command else fetch_answers
+        return web.Response(body=pool[0])
+
+    async def main() -> None:
+        app = web.Application()
+        app.router.add_get("/r.git/info/refs", info_refs)
+        app.router.add_post("/r.git/git-upload-pack", upload_pack)
+        async with TestServer(app) as server:
+            client = GitProtocolV2Client(str(server.make_url("/r")), timeout=10)
+            assert [r.name for r in await client.ls_refs()] == [
+                "HEAD",
+                "refs/heads/main",
+                "refs/tags/v1",
+            ]
+            fetched = await client.fetch([OID_A])
+            assert fetched.pack_data.startswith(b"PACK")
+            for seed in range(2):
+                for damaged in mutations(_ls_refs_answer(), seed, 60):
+                    answers[0] = damaged
+                    try:
+                        await client.ls_refs()
+                    except AiogitError:
+                        pass
+                for damaged in mutations(_v2_response(), seed, 60):
+                    fetch_answers[0] = damaged
+                    try:
+                        await client.fetch([OID_A])
+                    except AiogitError:
+                        pass
+
+    bounded(lambda: asyncio.run(main()), seconds=60)
