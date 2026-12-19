@@ -379,8 +379,8 @@ def test_delta_copy_operands_are_little_endian_by_bit():
     """
     from aiogit.core.repository.fetch import _apply_delta
 
-    # Base long enough that both readings stay in range.
-    base = bytes(range(256)) * 40  # 10,240 bytes
+    # Base long enough that both readings stay in range (the offset is 65,759).
+    base = bytes(range(251)) * 300  # 75,300 bytes
 
     # A delta with one copy: opcode 0x95 (bits 0 and 2), then a size byte.
     # offset bytes df 01, size byte 1d.
@@ -397,7 +397,7 @@ def test_delta_copy_operands_are_little_endian_by_bit():
 
     body = bytearray()
     body.extend(varint(len(base)))  # source size
-    body.extend(varint(65_759 + 29))  # target size (large enough to matter)
+    body.extend(varint(29))  # target size: the one copy
     body.append(0x95)  # copy: bits 0 and 2
     body.extend(bytes([0xDF, 0x01]))  # offset operands
     body.extend(bytes([0x1D]))  # size = 29
@@ -405,6 +405,6 @@ def test_delta_copy_operands_are_little_endian_by_bit():
     result = _apply_delta(base, bytes(body))
 
     # The reconstruction must read from the per-bit offset, not the per-byte one.
-    assert result == base[65_759 : 65_759 + 29], (
+    assert len(result) == 29 and result == base[65_759 : 65_759 + 29], (
         "copy operand was decoded per-byte instead of per-bit"
     )

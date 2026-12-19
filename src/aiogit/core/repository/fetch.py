@@ -359,8 +359,12 @@ def _apply_delta(base: bytes, delta: bytes) -> bytes:
     pos = 0
 
     # Source size, then target size (both variable-length).
-    _src_size, pos = _read_varint(delta, pos)
+    src_size, pos = _read_varint(delta, pos)
     target_size, pos = _read_varint(delta, pos)
+    if src_size != len(base):
+        raise CorruptDataError(
+            f"delta was made against a {src_size}-byte base but the base is {len(base)} bytes"
+        )
 
     out = bytearray()
     while pos < len(delta):
@@ -399,7 +403,11 @@ def _apply_delta(base: bytes, delta: bytes) -> bytes:
             pos += cmd
         # cmd == 0 is reserved.
 
-    return bytes(out[:target_size])
+    if len(out) != target_size:
+        raise CorruptDataError(
+            f"delta produces {len(out)} bytes but declares a target of {target_size}"
+        )
+    return bytes(out)
 
 
 def _read_varint(data: bytes, pos: int) -> tuple[int, int]:

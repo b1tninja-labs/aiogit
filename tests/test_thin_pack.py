@@ -21,9 +21,11 @@ from aiogit.core.protocol.upload_pack import FetchResult, GitProtocolV2Client
 from aiogit.core.repository.fetch import (
     NativePackStore,
     ObjectSet,
+    _apply_delta,
     build_pack_index,
     missing_delta_bases,
 )
+from aiogit.errors import CorruptDataError
 
 NAME = "thin/blob"
 BIG = b"".join(
@@ -233,3 +235,43 @@ def test_a_delta_against_an_ofs_delta_in_the_pack_is_not_thin() -> None:
     )
 
     assert missing_delta_bases(pack) == []
+
+
+@pytest.mark.parametrize("what", ["short", "long", "source"])
+def test_a_delta_with_the_wrong_size_is_refused(what: str) -> None:
+    base = b"0123456789" * 10
+    target = base + b"tail\n"
+    good = _make_delta(base, target)
+    assert _apply_delta(base, good) == target
+    if what == "short":  # promises more than the instructions produce
+        bad = _varint_swap(good, len(base), len(target), len(base), len(target) + 7)
+    elif what == "long":  # promises less than the instructions produce
+        bad = _varint_swap(good, len(base), len(target), len(base), len(target) - 3)
+    else:  # built against a base of another size
+        bad = _varint_swap(good, len(base), len(target), len(base) + 1, len(target))
+    with pytest.raises(CorruptDataError):
+        _apply_delta(base, bad)
+
+
+def _varint_swap(delta: bytes, src: int, tgt: int, new_src: int, new_tgt: int) -> bytes:
+    from conftest import _varint
+
+    head = len(_varint(src)) + len(_varint(tgt))
+    return _varint(new_src) + _varint(new_tgt) + delta[head:]
+
+
+def test_a_pack_with_a_wrong_size_delta_is_not_indexed() -> None:
+    base = b"0123456789" * 10
+    target = base + b"tail\n"
+    bad = _varint_swap(
+        _make_delta(base, target), len(base), len(target), len(base), len(target) - 3
+    )
+    pack = assemble_pack(
+        [
+            PackEntry(BLOB, base, _oid(base)),
+            PackEntry(REF_DELTA, bad, "00" * 20, base=_oid(base)),
+        ]
+    )
+
+    with pytest.raises(CorruptDataError):
+        build_pack_index(pack)
