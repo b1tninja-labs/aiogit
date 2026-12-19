@@ -908,3 +908,68 @@ async def test_an_ordinary_nested_tree_still_collects(tmp_path: Any) -> None:
     out: list[Any] = []
     await ex._collect_tree(outer, "", out)
     assert [e.name for e in out] == ["d", "d/f.txt", ".gitignore"]
+
+
+def _signed_index(entries: list[tuple[str, str]], count: int | None = None) -> bytes:
+    """A version-2 index for ``(path, oid)`` pairs, written by hand so a hostile path can be put in it."""
+    import hashlib
+    import struct
+
+    body = b""
+    for path, oid in entries:
+        raw = path.encode("utf-8", "surrogateescape")
+        fixed = struct.pack(">10I", 0, 0, 0, 0, 0, 0, 0o100644, 0, 0, 0) + bytes.fromhex(oid)
+        entry = fixed + struct.pack(">H", min(len(raw), 0xFFF)) + raw + b"\0"
+        body += entry + b"\0" * (-len(entry) % 8)
+    head = b"DIRC" + struct.pack(">II", 2, len(entries) if count is None else count)
+    return (head + body) + hashlib.sha1(head + body).digest()
+
+
+def _resign(data: bytes) -> bytes:
+    import hashlib
+
+    return data[:-20] + hashlib.sha1(data[:-20]).digest()
+
+
+def test_read_index_reads_an_index_and_refuses_hostile_paths(tmp_path: Any) -> None:
+    from aiogit.core.repository.checkout import read_index
+
+    git_dir = tmp_path / ".git"
+    git_dir.mkdir()
+    oid = "6" * 40
+    (git_dir / "index").write_bytes(_signed_index([("a.txt", oid), ("d/b.txt", oid)]))
+    entries = read_index(git_dir)
+    assert entries is not None and sorted(entries) == ["a.txt", "d/b.txt"]
+    for bad in (
+        "../outside",
+        "a/../../b",
+        "/abs",
+        ".git/hooks/post-checkout",
+        "d/.GIT/x",
+        "a//b",
+        "",
+    ):
+        (git_dir / "index").write_bytes(_signed_index([("ok", oid), (bad, oid)]))
+        assert read_index(git_dir) is None, bad
+
+
+def test_read_index_with_a_count_of_four_billion_gives_up_quickly(tmp_path: Any) -> None:
+    from aiogit.core.repository.checkout import read_index
+
+    git_dir = tmp_path / ".git"
+    git_dir.mkdir()
+    (git_dir / "index").write_bytes(_signed_index([("a", "7" * 40)], count=2**32 - 1))
+    assert bounded(lambda: read_index(git_dir)) is None
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_mutated_index_is_read_or_refused_never_a_crash(tmp_path: Any, seed: int) -> None:
+    from aiogit.core.repository.checkout import read_index
+
+    git_dir = tmp_path / ".git"
+    git_dir.mkdir()
+    oid = "8" * 40
+    valid = _signed_index([("a.txt", oid), ("dir/b.txt", oid), ("z", oid)])
+    for damaged in mutations(valid[:-20], seed, 200):
+        (git_dir / "index").write_bytes(_resign(damaged + bytes(20)))
+        bounded(lambda: read_index(git_dir))

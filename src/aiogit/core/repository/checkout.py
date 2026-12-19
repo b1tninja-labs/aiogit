@@ -803,6 +803,8 @@ def read_index(git_dir: Path) -> dict[str, TreeEntry] | None:
         if nul == -1:
             return None
         name = data[cursor:nul].decode("utf-8", errors="surrogateescape")
+        if not all(_safe_component(part) for part in name.split("/")):
+            return None
         kind = mode & 0o170000
         if kind == 0o120000:
             tree_mode = MODE_SYMLINK
