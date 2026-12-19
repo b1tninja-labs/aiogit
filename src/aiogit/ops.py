@@ -57,6 +57,7 @@ from .errors import (
     FetchError,
     NotARepositoryError,
     ObjectNotFoundError,
+    ServerError,
     UnsupportedSchemeError,
     translate,
 )
@@ -508,6 +509,27 @@ def _record_tags(
         _write_tag_record(git_dir, remote_name, record)
 
 
+def _refuse_empty_prune(
+    git_dir: pathlib.Path, remote_name: str, advertised: dict[str, str], url: str
+) -> None:
+    """Refuse to prune against an advertisement with no branches while remote-tracking branches exist.
+
+    A server that answers with nothing (a failing proxy, a repository mid-migration, a truncated reply) would
+    otherwise have every ``refs/remotes/<remote_name>/*`` branch deleted as "no longer advertised".
+    """
+    if any(name.startswith("refs/heads/") for name in advertised):
+        return
+    prefix = f"refs/remotes/{remote_name}/"
+    local = [ref for ref in list_refs(git_dir, (prefix,)) if ref != f"{prefix}HEAD"]
+    if local:
+        raise ServerError(
+            f"the server advertised no branches, so prune would delete all {len(local)} remote-tracking "
+            f"branches of {remote_name!r}; nothing was changed. If the remote really is empty, pass "
+            "prune_empty=True, or fetch without prune",
+            url=url,
+        )
+
+
 def _prune_remote_refs(
     git_dir: pathlib.Path, remote_name: str, advertised: dict[str, str], tags: bool
 ) -> list[str]:
@@ -860,6 +882,7 @@ async def fetch(
     branches: str | Sequence[str] | None = None,
     tags: bool = False,
     prune: bool = False,
+    prune_empty: bool = False,
 ) -> NativeGitResult:
     """Fetch the remote HEAD (or the ``branches`` and ``tags`` asked for) into an existing repository.
 
@@ -900,6 +923,7 @@ async def fetch(
             branches=branches,
             tags=tags,
             prune=prune,
+            prune_empty=prune_empty,
         )
 
     except AiogitError as exc:
@@ -925,6 +949,7 @@ async def fetch_or_raise(
     branches: str | Sequence[str] | None = None,
     tags: bool = False,
     prune: bool = False,
+    prune_empty: bool = False,
 ) -> NativeGitResult:
     """Like :func:`fetch`, but raises :class:`AiogitError` instead.
 
@@ -971,6 +996,8 @@ async def fetch_or_raise(
             ``tags`` the tags that an earlier fetch with ``tags`` stored from this remote and the remote has since
             dropped. Local branches, other remotes and tags a person made or moved are never touched, and nothing is
             pruned when the fetch fails. The refs removed are listed in ``NativeGitResult.pruned``.
+        prune_empty: With ``prune``, a server that advertises no branches while remote-tracking branches exist is
+            refused (:class:`ServerError`, nothing changed) instead of having them all deleted; ``True`` allows it.
 
     Returns:
         The result; ``pack_size`` is the bytes received and ``object_count`` the objects that arrived (the
@@ -991,6 +1018,8 @@ async def fetch_or_raise(
     token = _resolve_token(repo_url, token, auto_resolve_token)
     refs = await ls_remote_or_raise(repo_url, timeout, token=token, auto_resolve_token=False)
     tracker.discovered(len(refs))
+    if prune and not prune_empty:
+        _refuse_empty_prune(git_dir, remote_name, refs, repo_url)
 
     head_oid = refs.get("HEAD", "")
     if not head_oid and patterns is None:

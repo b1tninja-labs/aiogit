@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `prune_empty: bool = False` (keyword-only) on `fetch` and `fetch_or_raise`: with `prune`, a server that advertises
+  no branches while remote-tracking branches exist is refused with `ServerError` and nothing is deleted; before, a
+  failing proxy or an emptied repository made `prune` delete every `refs/remotes/<remote>/*` branch.
 - `HttpPolicy` (`aiogit.core.transport.guarded`) and a keyword-only `policy=` on `GitProtocolV2Client` and
   `GitHTTPClient`: at most 5 redirects, none to another host or from https to http unless
   `allow_cross_host_redirects` / `allow_insecure_redirects`, `Authorization` never sent to another host or port,

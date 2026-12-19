@@ -208,3 +208,86 @@ def test_delete_ref_removes_the_loose_file_the_packed_line_and_its_peel_line(
         delete_ref(git_dir, "HEAD")
     with pytest.raises(ValueError):
         delete_ref(git_dir, "refs/../config")
+
+
+# ---- a server that advertises nothing
+
+
+async def _empty_server():  # noqa: ANN202
+    """A loopback server whose advertisement and ``ls-refs`` answer hold no refs at all."""
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    def pkt(data: bytes) -> bytes:
+        return f"{len(data) + 4:04x}".encode() + data
+
+    async def handler(request: web.Request) -> web.Response:
+        if request.method == "POST":
+            return web.Response(body=b"0000")
+        if "version=2" in request.headers.get("Git-Protocol", ""):
+            body = pkt(b"version 2\n") + pkt(b"ls-refs\n") + pkt(b"fetch=shallow\n") + b"0000"
+        else:
+            body = pkt(b"# service=git-upload-pack\n") + b"0000" + b"0000"
+        return web.Response(body=body)
+
+    app = web.Application()
+    app.router.add_route("*", "/{tail:.*}", handler)
+    server = TestServer(app)
+    await server.start_server()
+    return server
+
+
+async def test_prune_refuses_an_empty_advertisement_and_deletes_nothing(
+    git_server, tmp_path
+) -> None:  # noqa: ANN001
+    from aiogit.errors import AiogitError
+
+    dest = tmp_path / "c"
+    await _cloned(git_server, dest)
+    before = _remote_refs(dest)
+    assert len(before) == 3
+    server = await _empty_server()
+    try:
+        url = f"http://{server.host}:{server.port}/r.git"
+        with pytest.raises(AiogitError, match="prune_empty=True"):
+            await fetch_or_raise(url, dest, timeout=60, branches="*", prune=True)
+        result = await fetch(url, dest, timeout=60, branches="*", prune=True)
+        assert not result.success and "prune_empty=True" in (result.error or "")
+        assert _remote_refs(dest) == before
+        # without prune the same server changes nothing and is not an error of this kind
+        plain = await fetch_or_raise(url, dest, timeout=60, branches="nomatch*")
+        assert plain.pruned == [] and _remote_refs(dest) == before
+    finally:
+        await server.close()
+
+
+async def test_prune_empty_true_allows_pruning_everything(git_server, tmp_path) -> None:  # noqa: ANN001
+    dest = tmp_path / "c"
+    await _cloned(git_server, dest)
+    server = await _empty_server()
+    try:
+        url = f"http://{server.host}:{server.port}/r.git"
+        result = await fetch_or_raise(
+            url, dest, timeout=60, branches="nomatch*", prune=True, prune_empty=True
+        )
+        assert len(result.pruned) == 3
+        assert _remote_refs(dest) == {}
+    finally:
+        await server.close()
+
+
+async def test_prune_with_no_remote_tracking_branches_is_not_refused_for_an_empty_server(
+    git_server,  # noqa: ANN001
+    tmp_path,  # noqa: ANN001
+) -> None:
+    dest = tmp_path / "c"
+    await _cloned(git_server, dest)
+    for ref in list(_remote_refs(dest)):
+        (dest / ".git" / ref).unlink()
+    server = await _empty_server()
+    try:
+        url = f"http://{server.host}:{server.port}/r.git"
+        result = await fetch_or_raise(url, dest, timeout=60, branches="nomatch*", prune=True)
+        assert result.pruned == []
+    finally:
+        await server.close()
