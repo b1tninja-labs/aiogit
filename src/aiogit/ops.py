@@ -178,6 +178,17 @@ async def ls_remote_or_raise(
         raise translate(exc, url=repo_url) from exc
 
 
+def _resolve_token(repo_url: str, token: str | None, auto_resolve_token: bool) -> str | None:
+    """The token every request of one operation carries: the explicit one, else the resolved one.
+
+    Resolved once, so that discovery, the pack requests and the fill rounds cannot disagree about whether
+    (or as whom) they are authenticated. The token is only ever sent to the host of ``repo_url``.
+    """
+    if token is None and auto_resolve_token:
+        return CredentialManager().get_token_for_url(repo_url)
+    return token
+
+
 async def _init_repo_layout(dest: pathlib.Path, repo_url: str) -> pathlib.Path:
     """Create the directory structure of a git repository."""
     dest.mkdir(parents=True, exist_ok=True)
@@ -248,6 +259,7 @@ async def _fill_missing_and_checkout(
     require_filter: bool = True,
     session: aiohttp.ClientSession | None = None,
     client: GitProtocolV2Client | None = None,
+    token: str | None = None,
 ) -> int:
     """Check out a commit, fetching any objects the server never sent.
 
@@ -265,7 +277,7 @@ async def _fill_missing_and_checkout(
     ``max_bytes`` is what the fill rounds may still receive, in all (see :func:`clone`); each round's fetch is
     given what the earlier rounds left. With ``client``, every round runs over that client instead: it keeps
     its advertisement (no second ``info/refs`` GET per round) and its byte total, which already counts what
-    the first fetch received, so ``max_bytes`` is not consulted.
+    the first fetch received, so ``max_bytes`` is not consulted. Without one, ``token`` is sent with each round.
 
     Returns the number of objects available after the final round.
     """
@@ -303,6 +315,7 @@ async def _fill_missing_and_checkout(
             require_filter=require_filter,
             session=session,
             client=client,
+            token=token,
         )
         spent += sum(len(pack) for pack in extra)
         if not extra:
@@ -386,10 +399,11 @@ async def clone(
     """
     tracker = ProgressTracker(on_progress, url=repo_url)
 
+    # Resolved once: the same token goes to ls-remote, the pack requests and the fill rounds.
+    token = _resolve_token(repo_url, token, auto_resolve_token)
+
     try:
-        refs = await ls_remote_or_raise(
-            repo_url, timeout, token=token, auto_resolve_token=auto_resolve_token
-        )
+        refs = await ls_remote_or_raise(repo_url, timeout, token=token, auto_resolve_token=False)
     except AiogitError as exc:
         return _failure(exc, url=repo_url)
 
@@ -454,6 +468,7 @@ async def clone(
                 progress=tracker,
                 session=session,
                 client=client,
+                token=token,
             )
         else:
             store = NativePackStore(git_dir / "objects" / "pack")
@@ -519,9 +534,10 @@ async def clone_or_raise(
     """
     tracker = ProgressTracker(on_progress, url=repo_url)
 
-    refs = await ls_remote_or_raise(
-        repo_url, timeout, token=token, auto_resolve_token=auto_resolve_token
-    )
+    # Resolved once: the same token goes to ls-remote, the pack requests and the fill rounds.
+    token = _resolve_token(repo_url, token, auto_resolve_token)
+
+    refs = await ls_remote_or_raise(repo_url, timeout, token=token, auto_resolve_token=False)
     tracker.discovered(len(refs))
 
     branch, head_oid = _pick_branch(refs)
@@ -530,41 +546,52 @@ async def clone_or_raise(
 
     git_dir = await _init_repo_layout(dest, repo_url)
 
-    packs, result = await fetch_pack_set(
-        repo_url,
-        want_oids=[head_oid],
-        timeout=timeout,
-        depth=depth,
-        filter_spec=filter_spec,
-        progress=tracker,
-        max_bytes=max_bytes,
-        require_filter=require_filter,
-    )
-
-    if result.shallow_oids:
-        (git_dir / "shallow").write_text("\n".join(result.shallow_oids) + "\n")
-
-    _write_ref(git_dir / "refs" / "heads" / branch, head_oid)
-    _write_ref(git_dir / "refs" / "remotes" / "origin" / branch, head_oid)
-    _write_ref(git_dir / "HEAD", f"ref: refs/heads/{branch}")
-
-    object_count = 0
-    if checkout:
-        object_count = await _fill_missing_and_checkout(
+    async with aiohttp.ClientSession() as session:
+        client = GitProtocolV2Client(
             repo_url,
-            git_dir,
-            head_oid,
-            dest,
-            packs,
-            timeout,
-            filter_spec,
+            timeout=timeout,
             progress=tracker,
-            max_bytes=None if max_bytes is None else max(max_bytes - sum(map(len, packs)), 0),
+            token=token,
+            max_bytes=max_bytes,
             require_filter=require_filter,
+            session=session,
         )
-    else:
-        store = NativePackStore(git_dir / "objects" / "pack")
-        store.save(packs[0], extra_packs=packs[1:])
+        packs, result = await fetch_pack_set(
+            repo_url,
+            want_oids=[head_oid],
+            timeout=timeout,
+            depth=depth,
+            filter_spec=filter_spec,
+            progress=tracker,
+            session=session,
+            client=client,
+        )
+
+        if result.shallow_oids:
+            (git_dir / "shallow").write_text("\n".join(result.shallow_oids) + "\n")
+
+        _write_ref(git_dir / "refs" / "heads" / branch, head_oid)
+        _write_ref(git_dir / "refs" / "remotes" / "origin" / branch, head_oid)
+        _write_ref(git_dir / "HEAD", f"ref: refs/heads/{branch}")
+
+        object_count = 0
+        if checkout:
+            object_count = await _fill_missing_and_checkout(
+                repo_url,
+                git_dir,
+                head_oid,
+                dest,
+                packs,
+                timeout,
+                filter_spec,
+                progress=tracker,
+                session=session,
+                client=client,
+                token=token,
+            )
+        else:
+            store = NativePackStore(git_dir / "objects" / "pack")
+            store.save(packs[0], extra_packs=packs[1:])
 
     tracker.done(object_count)
 

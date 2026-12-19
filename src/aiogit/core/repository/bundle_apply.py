@@ -393,6 +393,7 @@ async def clone_with_bundle(
                 progress=tracker,
                 max_bytes=remaining,
                 require_filter=require_filter,
+                token=token,
             )
         tracker.done(object_count)
         return ops.NativeGitResult(
