@@ -16,8 +16,17 @@ from aiohttp.test_utils import TestServer
 from conftest import FLUSH, FakeGitServer, FakeRepo, SeenRequest, _pkt
 from test_sha256 import _fsck as _fsck_sha256
 
-from aiogit import clone_with_bundle, fetch_or_raise
+from aiogit import (
+    BundlePrerequisiteError,
+    ObjectNotFoundError,
+    apply_bundle,
+    clone_with_bundle,
+    fetch_or_raise,
+    parse_bundle,
+)
 from aiogit.core.objects.format import read_object_format
+from aiogit.core.objects.pack import PackIndex
+from aiogit.core.repository.fetch import missing_delta_bases
 from aiogit.core.repository.refs import list_refs
 
 
@@ -216,3 +225,117 @@ async def test_a_bundle_of_the_other_hash_is_refused_and_nothing_is_applied(
     assert list((dest / ".git" / "objects" / "pack").glob("*")) == []
     assert list_refs(dest / ".git") == {}
     assert fake.requests_for("fetch") == []
+
+
+# ------------------------------------------------------------------ (2) thin bundles
+
+
+def _git_dir(root: pathlib.Path, algo: str) -> pathlib.Path:
+    git_dir = root / ".git"
+    (git_dir / "objects" / "pack").mkdir(parents=True)
+    (git_dir / "refs" / "heads").mkdir(parents=True)
+    (git_dir / "HEAD").write_bytes(b"ref: refs/heads/main\n")
+    config = "[core]\n\trepositoryformatversion = %d\n\tbare = false\n" % (algo == "sha256")
+    if algo == "sha256":
+        config += "[extensions]\n\tobjectformat = sha256\n"
+    (git_dir / "config").write_text(config)
+    return git_dir
+
+
+def _fsck_for(algo: str, dest: pathlib.Path) -> None:
+    (_fsck_sha256 if algo == "sha256" else _fsck_sha1)(dest)
+
+
+def _thin_history(algo: str) -> tuple[FakeRepo, str, str, bytes, bytes]:
+    """c1 holds ``big.txt``; c2 changes it, stored as a delta against c1's blob. Returns the repository, both
+    commits, a full bundle of c1 and a thin bundle of c2 (REF_DELTA against an object the full bundle holds)."""
+    repo = FakeRepo(algo)
+    big = b"".join(b"line %d of a file that changes a little\n" % i for i in range(300))
+    base = repo.blob(big)
+    c1 = repo.commit(repo.snapshot({"big.txt": base}), [], "one", 1_300_000_000)
+    repo.set_branch("main", c1)
+    caps = [f"object-format={algo}"]
+    full = make_bundle(repo, {"refs/heads/main": c1}, caps=caps)
+    changed = repo.blob(big + b"one more line\n", delta_against=base)
+    c2 = repo.commit(repo.snapshot({"big.txt": changed}), [c1], "two", 1_300_000_100)
+    repo.set_branch("main", c2)
+    thin = make_bundle(repo, {"refs/heads/main": c2}, prerequisites=[c1], caps=caps, thin=True)
+    return repo, c1, c2, full, thin
+
+
+@pytest.mark.parametrize("algo", ["sha1", "sha256"])
+def test_a_thin_bundle_applies_into_a_repository_that_holds_its_prerequisites(
+    tmp_path: pathlib.Path, algo: str
+) -> None:
+    repo, c1, c2, full, thin = _thin_history(algo)
+    parsed = parse_bundle(thin)
+    assert parsed.prerequisites == [c1] and parsed.object_format == algo
+    # the pack really is thin: it names a delta base it does not carry
+    assert missing_delta_bases(parsed.pack_data, algo)
+    git_dir = _git_dir(tmp_path, algo)
+    apply_bundle(git_dir, parse_bundle(full))
+    written = apply_bundle(git_dir, parsed)
+    assert written == {"refs/heads/main": c2}
+    held = set()
+    for idx in (git_dir / "objects" / "pack").glob("*.idx"):
+        held |= set(PackIndex(idx, algo).oids)
+    assert set(repo.objects) <= held
+    _fsck_for(algo, tmp_path)
+
+
+@pytest.mark.parametrize("algo", ["sha1", "sha256"])
+def test_a_thin_bundle_without_its_prerequisites_is_refused_and_nothing_is_written(
+    tmp_path: pathlib.Path, algo: str
+) -> None:
+    _, c1, _, _, thin = _thin_history(algo)
+    git_dir = _git_dir(tmp_path, algo)
+    with pytest.raises(BundlePrerequisiteError, match="requires 1 object") as info:
+        apply_bundle(git_dir, parse_bundle(thin))
+    assert info.value.missing == [c1] and "apply the bundle that contains them first" in str(
+        info.value
+    )
+    assert list((git_dir / "objects" / "pack").iterdir()) == []
+    assert not (git_dir / "refs" / "heads" / "main").exists()
+
+
+@pytest.mark.parametrize("algo", ["sha1", "sha256"])
+def test_a_thin_bundle_whose_delta_base_is_absent_is_refused_and_nothing_is_written(
+    tmp_path: pathlib.Path, algo: str
+) -> None:
+    """The prerequisite commit is there but the blob the delta is built on is not (a blobless history)."""
+    repo, c1, _, _, thin = _thin_history(algo)
+    git_dir = _git_dir(tmp_path, algo)
+    blobless = make_bundle(
+        repo,
+        {"refs/heads/main": c1},
+        caps=[f"object-format={algo}", "filter=blob:none"],
+        blobless=True,
+    )
+    apply_bundle(git_dir, parse_bundle(blobless))
+    packs = sorted((git_dir / "objects" / "pack").iterdir())
+    with pytest.raises(ObjectNotFoundError, match="built on 1 object"):
+        apply_bundle(git_dir, parse_bundle(thin))
+    assert sorted((git_dir / "objects" / "pack").iterdir()) == packs
+    assert (git_dir / "refs" / "heads" / "main").read_bytes() == c1.encode() + b"\n"
+
+
+@pytest.mark.parametrize("algo", ["sha1", "sha256"])
+async def test_a_clone_through_a_full_bundle_and_a_thin_one_completes(
+    tmp_path: pathlib.Path, algo: str
+) -> None:
+    repo, c1, c2, full, thin = _thin_history(algo)
+    fake, server = await serve(
+        {NAME: repo},
+        files={"full": full, "thin": thin},
+        entries=[("thin", "thin", 2), ("full", "full", 1)],
+    )
+    dest = tmp_path / "w"
+    try:
+        result = await clone_with_bundle(fake.url(NAME), dest, auto_resolve_token=False)
+    finally:
+        await server.close()
+    assert result.success, result.error
+    assert fake.downloads == ["full", "thin"] and fake.requests_for("fetch") == []
+    assert result.commit_oid == c2
+    assert (dest / "big.txt").read_bytes().endswith(b"one more line\n")
+    _fsck_for(algo, dest)
