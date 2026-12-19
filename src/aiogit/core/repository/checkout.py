@@ -30,6 +30,7 @@ from ..objects.format import (
     read_object_format,
     require_same_format,
 )
+from .atomic import atomic_symlink, atomic_write_bytes, locked_write_bytes
 from .fetch import ObjectSet
 
 # Git tree modes.
@@ -434,12 +435,14 @@ class ObjectExtractor:
             _write_symlink(path, _decode_path(blob))
             return
 
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if path.is_symlink():
-            # write_bytes would follow the link and overwrite its target.
-            path.unlink()
-        path.write_bytes(blob)
-        _set_executable(path, entry.is_executable)
+        # Written beside the target and renamed over it (which also replaces a symlink rather than following
+        # it), with the mode set first: the file is never half-written, nor briefly without its executable bit.
+        atomic_write_bytes(
+            path,
+            blob,
+            fsync=False,
+            before_replace=lambda tmp: _set_executable(tmp, entry.is_executable),
+        )
 
     # Back-compat alias for callers expecting the old dict-shaped helper.
     async def extract_tree_dict(self, tree_oid: str) -> dict[str, tuple[str, str]]:
@@ -465,15 +468,10 @@ def _decode_path(data: bytes) -> str:
 
 def _write_symlink(path: Path, target: str) -> None:
     """Create a symlink, falling back to a plain file if the OS refuses."""
-    if path.is_symlink() or path.exists():
-        path.unlink()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        path.symlink_to(target)
-    except (OSError, NotImplementedError):
+    if not atomic_symlink(path, target):
         # Windows without developer mode, or a filesystem without symlinks.
         # Record the target as text so the content is not silently lost.
-        path.write_bytes(target.encode("utf-8", errors="surrogateescape"))
+        atomic_write_bytes(path, target.encode("utf-8", errors="surrogateescape"), fsync=False)
 
 
 def _set_executable(path: Path, executable: bool) -> None:
@@ -727,7 +725,7 @@ def write_index(git_dir: Path, entries: Iterable[TreeEntry], algo: str | None = 
     checksum = hashlib.new(algo, index).digest()
 
     path = git_dir / "index"
-    path.write_bytes(index + checksum)
+    locked_write_bytes(path, index + checksum)
     return path
 
 
@@ -934,7 +932,7 @@ class WorkingDirectoryChecker:
 
     async def set_current_commit(self, oid: str) -> None:
         """Point HEAD directly at ``oid`` (detached HEAD)."""
-        (self.git_dir / "HEAD").write_bytes(oid.encode("ascii") + b"\n")
+        locked_write_bytes(self.git_dir / "HEAD", oid.encode("ascii") + b"\n")
 
     async def is_clean(self) -> bool:
         """Whether HEAD resolves to a commit.

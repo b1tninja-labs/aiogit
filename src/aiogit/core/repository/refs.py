@@ -18,6 +18,7 @@ import re
 from pathlib import Path
 
 from ...errors import CommitNotFoundError
+from .atomic import locked_write_bytes, ref_lock
 from .boundedread import MAX_PACKED_REFS_BYTES, MAX_REF_FILE_BYTES, read_bounded_text
 from .checkout import ObjectExtractor
 
@@ -160,9 +161,6 @@ def delete_ref(git_dir: str | Path, name: str, *, keep_dir: str | None = None) -
         raise ValueError(f"not a ref name that can be deleted: {name!r}")
     existed = False
     path = git_dir / name
-    if path.is_file():
-        path.unlink()
-        existed = True
     packed_path = git_dir / "packed-refs"
     if name in _read_packed(git_dir):
         existed = True
@@ -177,7 +175,12 @@ def delete_ref(git_dir: str | Path, name: str, *, keep_dir: str | None = None) -
                 skip_peel = True
                 continue
             kept.append(line)
-        packed_path.write_bytes(b"".join(kept))
+        # packed first, as git does: a crash between the two leaves the loose ref, which is still a whole ref
+        locked_write_bytes(packed_path, b"".join(kept))
+    if path.is_file():
+        with ref_lock(path):
+            path.unlink(missing_ok=True)
+        existed = True
     parent = path.parent
     refs_root = git_dir / "refs"
     kept_dirs = {refs_root, *refs_root.iterdir()} if refs_root.is_dir() else {refs_root}

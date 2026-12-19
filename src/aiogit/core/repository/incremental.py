@@ -15,6 +15,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from ...errors import CommitNotFoundError, ConfigurationError, CorruptDataError, FetchError
+from .atomic import locked_write_bytes, ref_lock
 from .checkout import ObjectExtractor
 from .graph import CommitGraph, read_shallow
 from .refs import list_refs
@@ -109,9 +110,10 @@ def update_shallow(git_dir: Path, new: list[str], unshallow: list[str]) -> None:
         return
     path = git_dir / "shallow"
     if updated:
-        path.write_bytes(("\n".join(sorted(updated)) + "\n").encode("ascii"))
+        locked_write_bytes(path, ("\n".join(sorted(updated)) + "\n").encode("ascii"))
     else:
-        path.unlink(missing_ok=True)
+        with ref_lock(path):
+            path.unlink(missing_ok=True)
 
 
 def current_branch(git_dir: Path) -> str | None:

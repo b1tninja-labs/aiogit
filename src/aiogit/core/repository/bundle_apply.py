@@ -39,6 +39,7 @@ from ..protocol.bundle import (
     list_bundles,
 )
 from ..protocol.upload_pack import GitProtocolV2Client
+from .atomic import locked_write_bytes, ref_lock
 from .fetch import (
     NativePackStore,
     ObjectSet,
@@ -278,8 +279,7 @@ def apply_bundle(
     for name, path in targets.items():
         if path is None:
             continue
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(bundle.refs[name].encode("ascii") + b"\n")
+        locked_write_bytes(path, bundle.refs[name].encode("ascii") + b"\n")
         written[str(path.relative_to(git_dir).as_posix())] = bundle.refs[name]
     return written
 
@@ -412,7 +412,8 @@ def _update_remote_branches(
         kept.add(path)
     for stale in remote_dir.rglob("*"):
         if stale.is_file() and stale not in kept:
-            stale.unlink()
+            with ref_lock(stale):
+                stale.unlink(missing_ok=True)
 
 
 async def clone_with_bundle(
@@ -523,7 +524,9 @@ async def clone_with_bundle(
                 NativePackStore(pack_dir).save(extra)
             except (EmptyPackError, ObjectNotFoundError):
                 # the server's answer cannot be completed from what we hold: take the whole history instead
-                ops._clear_pack_dir(git_dir)
+                # fetched whole first, written, and only then are the old packs dropped: removing them
+                # before the new ones are on disk leaves refs naming objects that no pack holds
+                old_packs = {*pack_dir.glob("pack-*.idx"), *pack_dir.glob("pack-*.pack")}
                 packs, _ = await fetch_pack_set(
                     repo_url,
                     wanted,
@@ -533,7 +536,13 @@ async def clone_with_bundle(
                     max_bytes=remaining,
                     require_filter=require_filter,
                 )
-                NativePackStore(pack_dir).save(packs[0], extra_packs=packs[1:])
+                kept = {
+                    path
+                    for pair in NativePackStore(pack_dir).save_set(packs[0], extra_packs=packs[1:])
+                    for path in pair
+                }
+                for old in sorted(old_packs - kept, key=lambda path: path.suffix != ".idx"):
+                    old.unlink(missing_ok=True)
 
         _update_remote_branches(git_dir, branches, _pack_oids(pack_dir))
         packs = [p.read_bytes() for p in sorted(pack_dir.glob("pack-*.pack"))]
