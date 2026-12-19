@@ -1352,3 +1352,38 @@ def test_a_bundle_download_whose_header_never_ends_is_not_searched_again_from_th
                 )
 
     bounded(lambda: asyncio.run(main()), seconds=8)
+
+
+# --------------------------------------------------------------------------
+# incremental: .git/shallow
+# --------------------------------------------------------------------------
+
+
+def test_update_shallow_writes_ids_and_refuses_anything_else(tmp_path: Any) -> None:
+    from aiogit.core.repository.graph import read_shallow
+    from aiogit.core.repository.incremental import update_shallow
+
+    git_dir = tmp_path / ".git"
+    git_dir.mkdir()
+    update_shallow(git_dir, [OID_A, OID_B], [])
+    assert read_shallow(git_dir) == {OID_A, OID_B}
+    update_shallow(git_dir, [], [OID_A])
+    assert read_shallow(git_dir) == {OID_B}
+    before = (git_dir / "shallow").read_bytes()
+    for bad in ["\u00e9" * 40, "zz", "", OID_A + "\n" + OID_B, "../x", "A" * 40, "a" * 39]:
+        with pytest.raises(CorruptDataError):
+            update_shallow(git_dir, [OID_A, bad], [])
+    assert (git_dir / "shallow").read_bytes() == before  # nothing half-written
+    update_shallow(git_dir, [], [OID_B])
+    assert not (git_dir / "shallow").exists()
+
+
+def test_read_shallow_survives_a_hostile_file(tmp_path: Any) -> None:
+    from aiogit.core.repository.graph import read_shallow
+
+    git_dir = tmp_path / ".git"
+    git_dir.mkdir()
+    (git_dir / "shallow").write_bytes(
+        b"\xff\xfe\0\r\n" + OID_A.encode() + b"\r\n\n\n" + b"x" * 1_000_000
+    )
+    assert OID_A in bounded(lambda: read_shallow(git_dir))
