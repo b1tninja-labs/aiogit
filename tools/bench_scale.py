@@ -470,6 +470,9 @@ SCENARIOS = [
     "haves",
     "delta_extract",
     "delta_save",
+    "blobs_save",
+    "blobs_read",
+    "blobs_extract",
 ]
 
 
