@@ -1,6 +1,7 @@
 """Tests for the subprocess-free git implementation.
 
-These hit real repositories over the network. The important assertions are
+These run against the loopback git server in ``conftest.py`` (see ``git_server``), a real repository
+served over the smart HTTP protocol, so they need no network. The important assertions are
 the ones that verify a clone produced *usable* content: a valid pack, an
 index that agrees with it, and files on disk whose bytes match the objects
 in that pack.
@@ -29,8 +30,6 @@ from aiogit import (
     shallow_clone,
 )
 
-HELLO = "https://github.com/octocat/Hello-World.git"
-
 
 # --------------------------------------------------------------------------
 # Ref discovery
@@ -38,8 +37,8 @@ HELLO = "https://github.com/octocat/Hello-World.git"
 
 
 @pytest.mark.asyncio
-async def test_ls_remote_returns_refs():
-    refs = await ls_remote(HELLO, timeout=60)
+async def test_ls_remote_returns_refs(hello_url):
+    refs = await ls_remote(hello_url, timeout=60)
     assert isinstance(refs, dict)
     assert refs, "expected at least one ref"
     assert "HEAD" in refs
@@ -61,8 +60,8 @@ async def test_ls_remote_bad_host_is_empty():
 
 
 @pytest.mark.asyncio
-async def test_parallel_ls_remote():
-    repos = [HELLO, "https://github.com/git/git.git"]
+async def test_parallel_ls_remote(hello_url, git_server):
+    repos = [hello_url, git_server.url("git/git")]
     results = await parallel_ls_remote(repos, concurrency=2, timeout=90)
     assert len(results) == 2
     for refs in results.values():
@@ -76,11 +75,11 @@ async def test_parallel_ls_remote():
 
 
 @pytest.mark.asyncio
-async def test_v2_fetch_returns_valid_pack():
-    refs = await ls_remote(HELLO, timeout=60)
+async def test_v2_fetch_returns_valid_pack(hello_url):
+    refs = await ls_remote(hello_url, timeout=60)
     head = refs["HEAD"]
 
-    client = GitProtocolV2Client(HELLO, timeout=120)
+    client = GitProtocolV2Client(hello_url, timeout=120)
     result = await client.fetch(want_oids=[head], deepen=1)
 
     assert result.pack_data, "server returned no pack data"
@@ -97,36 +96,37 @@ async def test_v2_fetch_returns_valid_pack():
 
 
 @pytest.mark.asyncio
-async def test_v2_fetch_reports_shallow_boundary():
-    refs = await ls_remote(HELLO, timeout=60)
+async def test_v2_fetch_reports_shallow_boundary(hello_url):
+    refs = await ls_remote(hello_url, timeout=60)
     head = refs["HEAD"]
 
-    client = GitProtocolV2Client(HELLO, timeout=120)
+    client = GitProtocolV2Client(hello_url, timeout=120)
     result = await client.fetch(want_oids=[head], deepen=1)
 
     assert head in result.shallow_oids
 
 
 @pytest.mark.asyncio
-async def test_v2_capabilities_advertised():
-    client = GitProtocolV2Client(HELLO, timeout=60)
+async def test_v2_capabilities_advertised(hello_url):
+    client = GitProtocolV2Client(hello_url, timeout=60)
     caps = await client.discover_capabilities()
 
     assert "agent" in caps
     assert "fetch" in caps
-    # GitHub reports SHA-1 for this repo.
+    # The fixture reports SHA-1 for this repo, as GitHub does.
     assert caps.get("object-format") == "sha1"
 
 
 @pytest.mark.asyncio
-async def test_v2_fetch_echoes_sha256_object_format():
+async def test_v2_fetch_echoes_sha256_object_format(git_server):
     """A SHA-256 repository must be fetched with object-format=sha256 in the request.
 
     GitHub answers a fetch that does not name the format with HTTP 200 and an
-    empty body, which reads as an empty repository. Verified against
-    BilibiliSponsorBlock/server_list, a SHA-256 repo (64-hex OIDs).
+    empty body, which reads as an empty repository. Originally verified against
+    BilibiliSponsorBlock/server_list, a SHA-256 repo (64-hex OIDs); the fixture's
+    ``sha256/server_list`` answers a fetch that omits the format the same way.
     """
-    sha256_repo = "https://github.com/BilibiliSponsorBlock/server_list.git"
+    sha256_repo = git_server.url("sha256/server_list")
     refs = await ls_remote(sha256_repo, timeout=60)
     head = refs["HEAD"]
     assert len(head) == 64, "expected a SHA-256 repository"
@@ -138,13 +138,15 @@ async def test_v2_fetch_echoes_sha256_object_format():
     result = await client.fetch(want_oids=[head])
     assert result.pack_data, "sha256 repo returned no pack data"
     assert result.pack_data[:4] == b"PACK"
+    # The request named the format.
+    assert "object-format=sha256" in git_server.requests_for("fetch")[0].lines
 
 
 @pytest.mark.asyncio
-async def test_fetch_pack_raises_on_empty():
+async def test_fetch_pack_raises_on_empty(hello_url):
     # A ref that does not exist should not silently yield an empty pack.
     with pytest.raises(FetchError):
-        await fetch_pack(HELLO, want_oids=["0" * 40], timeout=60)
+        await fetch_pack(hello_url, want_oids=["0" * 40], timeout=60)
 
 
 # --------------------------------------------------------------------------
@@ -152,8 +154,9 @@ async def test_fetch_pack_raises_on_empty():
 # --------------------------------------------------------------------------
 
 
-def test_build_pack_index_shape():
-    refs_data = __import__("asyncio").run(_fetch_small_pack())
+@pytest.mark.asyncio
+async def test_build_pack_index_shape(hello_url):
+    refs_data = await _fetch_small_pack(hello_url)
     idx = build_pack_index(refs_data)
 
     assert idx[:4] == b"\377tOc", "bad idx magic"
@@ -167,9 +170,9 @@ def test_build_pack_index_shape():
     assert hashlib.sha1(idx[:-20]).digest() == idx[-20:], "idx checksum mismatch"
 
 
-async def _fetch_small_pack() -> bytes:
-    refs = await ls_remote(HELLO, timeout=60)
-    client = GitProtocolV2Client(HELLO, timeout=120)
+async def _fetch_small_pack(hello_url) -> bytes:
+    refs = await ls_remote(hello_url, timeout=60)
+    client = GitProtocolV2Client(hello_url, timeout=120)
     result = await client.fetch(want_oids=[refs["HEAD"]], deepen=1)
     return result.pack_data
 
@@ -180,9 +183,9 @@ async def _fetch_small_pack() -> bytes:
 
 
 @pytest.mark.asyncio
-async def test_clone_writes_repository_and_working_tree(tmp_path):
+async def test_clone_writes_repository_and_working_tree(tmp_path, hello_url):
     dest = tmp_path / "clone"
-    result = await clone(HELLO, dest, timeout=180)
+    result = await clone(hello_url, dest, timeout=180)
 
     assert result.success, result.error
     assert len(result.commit_oid) == 40
@@ -207,10 +210,10 @@ async def test_clone_writes_repository_and_working_tree(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_clone_checks_out_files(tmp_path):
+async def test_clone_checks_out_files(tmp_path, hello_url):
     """The strongest test: files on disk must match objects in the pack."""
     dest = tmp_path / "clone"
-    result = await clone(HELLO, dest, timeout=180)
+    result = await clone(hello_url, dest, timeout=180)
     assert result.success, result.error
 
     files = [p for p in dest.rglob("*") if p.is_file() and ".git" not in p.parts]
@@ -233,9 +236,9 @@ async def test_clone_checks_out_files(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_clone_records_branch_and_head(tmp_path):
+async def test_clone_records_branch_and_head(tmp_path, hello_url):
     dest = tmp_path / "clone"
-    result = await clone(HELLO, dest, timeout=180)
+    result = await clone(hello_url, dest, timeout=180)
     assert result.success, result.error
 
     git_dir = dest / ".git"
@@ -249,9 +252,9 @@ async def test_clone_records_branch_and_head(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_shallow_clone_records_shallow_file(tmp_path):
+async def test_shallow_clone_records_shallow_file(tmp_path, hello_url):
     dest = tmp_path / "shallow"
-    result = await shallow_clone(HELLO, dest, depth=1, timeout=180)
+    result = await shallow_clone(hello_url, dest, depth=1, timeout=180)
     assert result.success, result.error
 
     shallow = dest / ".git" / "shallow"
@@ -260,9 +263,9 @@ async def test_shallow_clone_records_shallow_file(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_blobless_clone(tmp_path):
+async def test_blobless_clone(tmp_path, hello_url):
     dest = tmp_path / "blobless"
-    result = await blobless_clone(HELLO, dest, timeout=180)
+    result = await blobless_clone(hello_url, dest, timeout=180)
     assert result.success, result.error
 
     packs = list((dest / ".git" / "objects" / "pack").glob("pack-*.pack"))
@@ -270,8 +273,8 @@ async def test_blobless_clone(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_parallel_clone(tmp_path):
-    repos = [HELLO, "https://github.com/octocat/Spoon-Knife.git"]
+async def test_parallel_clone(tmp_path, hello_url, spoon_url):
+    repos = [hello_url, spoon_url]
     results = await parallel_clone(repos, dest_dir=tmp_path, concurrency=2, depth=1, timeout=240)
     assert len(results) == 2
     for repo, op in results.items():
@@ -284,7 +287,7 @@ async def test_parallel_clone(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_clone_index_is_readable_by_git(tmp_path):
+async def test_clone_index_is_readable_by_git(tmp_path, hello_url):
     """The index we write must be parseable by the real git binary.
 
     A missing or malformed .git/index leaves every file reported as both
@@ -294,7 +297,7 @@ async def test_clone_index_is_readable_by_git(tmp_path):
         pytest.skip("git binary not available")
 
     dest = tmp_path / "clone"
-    result = await clone(HELLO, dest, timeout=180)
+    result = await clone(hello_url, dest, timeout=180)
     assert result.success, result.error
 
     index = dest / ".git" / "index"
@@ -321,13 +324,13 @@ async def test_clone_index_is_readable_by_git(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_clone_passes_git_fsck(tmp_path):
+async def test_clone_passes_git_fsck(tmp_path, hello_url):
     """git fsck must accept the pack and object database we produced."""
     if not shutil.which("git"):
         pytest.skip("git binary not available")
 
     dest = tmp_path / "clone"
-    result = await clone(HELLO, dest, timeout=180)
+    result = await clone(hello_url, dest, timeout=180)
     assert result.success, result.error
 
     fsck = subprocess.run(
@@ -347,9 +350,9 @@ async def test_clone_passes_git_fsck(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_checkout_into_existing_dir(tmp_path):
+async def test_checkout_into_existing_dir(tmp_path, hello_url):
     dest = tmp_path / "clone"
-    result = await clone(HELLO, dest, timeout=180)
+    result = await clone(hello_url, dest, timeout=180)
     assert result.success, result.error
 
     from aiogit import checkout

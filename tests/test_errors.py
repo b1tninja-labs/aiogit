@@ -1,7 +1,7 @@
 """Tests for the exception hierarchy.
 
-These do not hit the network except where a real failure mode is the only way to
-observe it. The point is that a caller can tell a timeout from an unresolvable
+These do not hit the network: a failing host is one the offline guard in
+``conftest.py`` refuses to resolve, and a reachable one is the loopback git fixture. The point is that a caller can tell a timeout from an unresolvable
 host from a missing repository, and that no failure produces an empty message --
 a bare ``asyncio.TimeoutError`` str()s to "", which is how a timed-out clone
 once reported ``error=''`` with nothing to show.
@@ -36,8 +36,6 @@ from aiogit import (
     ls_remote_or_raise,
     translate,
 )
-
-HELLO = "https://github.com/octocat/Hello-World.git"
 
 
 # --------------------------------------------------------------------------
@@ -172,11 +170,11 @@ async def test_ls_remote_or_raise_reports_unresolvable_host():
 
 
 @pytest.mark.asyncio
-async def test_ls_remote_or_raise_reports_missing_repository():
-    """GitHub answers 401 for a repository that does not exist."""
+async def test_ls_remote_or_raise_reports_missing_repository(git_server):
+    """GitHub answers 401 for a repository that does not exist (and so does the fixture)."""
     with pytest.raises(RepositoryNotFound) as info:
         await ls_remote_or_raise(
-            "https://github.com/octocat/definitely-not-real-9x8y.git",
+            git_server.url("octocat/definitely-not-real-9x8y"),
             timeout=30,
         )
     assert info.value.kind == "not-found"
@@ -201,10 +199,10 @@ async def test_raise_for_error_bridges_back(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_successful_clone_has_no_error_fields(tmp_path):
+async def test_successful_clone_has_no_error_fields(tmp_path, hello_url):
     from aiogit import shallow_clone
 
-    result = await shallow_clone(HELLO, tmp_path / "ok", depth=1, timeout=180)
+    result = await shallow_clone(hello_url, tmp_path / "ok", depth=1, timeout=180)
     assert result.success
     assert result.error == ""
     assert result.error_kind == ""
@@ -212,9 +210,9 @@ async def test_successful_clone_has_no_error_fields(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_fetch_or_raise_rejects_a_non_repository(tmp_path):
+async def test_fetch_or_raise_rejects_a_non_repository(tmp_path, hello_url):
     with pytest.raises(NotARepositoryError) as info:
-        await fetch_or_raise(HELLO, tmp_path / "empty", timeout=60)
+        await fetch_or_raise(hello_url, tmp_path / "empty", timeout=60)
     assert info.value.kind == "not-a-repository"
 
 
