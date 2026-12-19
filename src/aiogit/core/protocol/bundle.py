@@ -305,3 +305,74 @@ async def fetch_bundle(
     except Exception as exc:
         raise translate(exc, url=uri) from exc
     return parse_bundle(bytes(received))
+
+
+def is_bundle_file(head: bytes) -> bool:
+    """True if ``head`` (the first bytes of a download) starts a v2 or v3 bundle rather than a bundle list file."""
+    return head.startswith((_BUNDLE_V2, _BUNDLE_V3))
+
+
+async def fetch_bundle_or_list(
+    uri: str,
+    *,
+    max_bytes: int | None = None,
+    max_list_bytes: int = 1_000_000,
+    timeout: int = 300,
+    token: str | None = None,
+    repo_url: str | None = None,
+    self_contained_only: bool = False,
+) -> Bundle | BundleList | None:
+    """Download what a ``bundle-uri`` entry points at, which may be a bundle file or a bundle list file.
+
+    The first bytes decide: a bundle starts with ``# v2 git bundle`` or ``# v3 git bundle``, anything else is read
+    as a list (and capped at ``max_list_bytes``). ``max_bytes`` bounds either. With ``self_contained_only`` a bundle
+    that has prerequisites is not downloaded further and ``None`` is returned. The token goes to the repository's
+    host only.
+    """
+    parsed = urlparse(uri)
+    if parsed.scheme not in ("http", "https"):
+        raise UnsupportedSchemeError(
+            f"bundle URI scheme {parsed.scheme!r} is not supported; only http and https", url=uri
+        )
+    headers = {"User-Agent": AGENT}
+    if token and repo_url and urlparse(repo_url).netloc == parsed.netloc:
+        headers["Authorization"] = f"Bearer {token}"
+    received = bytearray()
+    kind = ""  # "", "bundle" or "list" once sniffed
+    header_checked = False
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(
+                uri, headers=headers, timeout=aiohttp.ClientTimeout(total=timeout)
+            ) as resp:
+                if resp.status != 200:
+                    raise ProtocolError(
+                        f"the bundle answered HTTP {resp.status}", url=uri, status=resp.status
+                    )
+                async for chunk in resp.content.iter_chunked(_CHUNK):
+                    received.extend(chunk)
+                    if not kind and len(received) >= len(_BUNDLE_V2):
+                        kind = "bundle" if is_bundle_file(bytes(received)) else "list"
+                    if max_bytes is not None and len(received) > max_bytes:
+                        raise SizeLimitError(
+                            f"the download is larger than the {max_bytes} bytes allowed; it was aborted",
+                            url=uri,
+                        )
+                    if kind == "list" and len(received) > max_list_bytes:
+                        raise SizeLimitError(
+                            f"the bundle list is larger than the {max_list_bytes} bytes allowed; aborted",
+                            url=uri,
+                        )
+                    if kind == "bundle" and self_contained_only and not header_checked:
+                        end = received.find(b"\n\n")
+                        if end >= 0:
+                            header_checked = True
+                            if parse_bundle_header(bytes(received[: end + 2]))[3]:
+                                return None
+    except Exception as exc:
+        raise translate(exc, url=uri) from exc
+    if not kind:
+        kind = "bundle" if is_bundle_file(bytes(received)) else "list"
+    if kind == "bundle":
+        return parse_bundle(bytes(received))
+    return parse_bundle_list_file(received.decode("utf-8", "replace"), uri)

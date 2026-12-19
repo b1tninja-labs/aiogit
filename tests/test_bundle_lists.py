@@ -1,0 +1,205 @@
+"""clone_with_bundle through bundle list files, against loopback servers only."""
+
+from __future__ import annotations
+
+import pathlib
+
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+from test_bundle_apply import _bundle, _fsck, _History, _Server
+
+from aiogit import clone_with_bundle
+from aiogit.ops import NativeGitResult
+from aiogit.core.protocol.pkt_line import FLUSH_PKT, encode_pkt
+
+
+class _ListServer(_Server):
+    """Answers ``bundle-uri`` with the entries in ``entries`` (id -> relative uri) and serves ``files``."""
+
+    def __init__(
+        self,
+        h: _History,
+        files: dict[str, bytes],
+        entries: dict[str, str],
+        mode: str = "all",
+    ) -> None:
+        super().__init__(h, {})
+        self.files, self.entries, self.mode = files, entries, mode
+        self.served: list[str] = []
+
+    async def upload_pack(self, request: web.Request) -> web.Response:
+        data = await request.read()
+        if b"command=bundle-uri" in data:
+            body = encode_pkt(b"bundle.version=1\n") + encode_pkt(
+                f"bundle.mode={self.mode}\n".encode()
+            )
+            for name, path in self.entries.items():
+                body += encode_pkt(f"bundle.{name}.uri={self.base}/{path}\n".encode())
+            return web.Response(body=body + FLUSH_PKT)
+        return await super().upload_pack(request)
+
+    async def file(self, request: web.Request) -> web.Response:
+        path = request.match_info["path"]
+        self.served.append(path)
+        return web.Response(body=self.files[path])
+
+
+async def _serve_lists(site: _ListServer) -> TestServer:
+    app = web.Application()
+    app.router.add_get("/r.git/info/refs", site.info_refs)
+    app.router.add_post("/r.git/git-upload-pack", site.upload_pack)
+    app.router.add_get("/{path:.*}", site.file)
+    server = TestServer(app)
+    await server.start_server()
+    site.base = f"http://{server.host}:{server.port}"
+    return server
+
+
+def _list_file(entries: dict[str, int | None], mode: str = "all") -> bytes:
+    text = f"[bundle]\n\tversion = 1\n\tmode = {mode}\n\theuristic = creationToken\n"
+    for uri, token in entries.items():
+        text += f'\n[bundle "{uri}"]\n\turi = {uri}\n'
+        if token is not None:
+            text += f"\tcreationToken = {token}\n"
+    return text.encode()
+
+
+async def _clone(site: _ListServer, dest: pathlib.Path) -> NativeGitResult:
+    server = await _serve_lists(site)
+    try:
+        return await clone_with_bundle(
+            f"http://{server.host}:{server.port}/r", dest, auto_resolve_token=False
+        )
+    finally:
+        await server.close()
+
+
+class _Three(_History):
+    """c1 and c2 as in _History, and c3 on top."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        from test_bundle_apply import _commit, _full, _oid, _pack
+
+        self.c3 = _commit(self.tree_oid, self.c2_oid, "three")
+        self.c3_oid = _oid(b"commit", self.c3)
+        self._third = _pack([_full(b"commit", self.c3)])
+
+    def third_pack(self) -> bytes:
+        return self._third
+
+    def files(self) -> dict[str, bytes]:
+        return {
+            "full.bundle": _bundle({"refs/heads/main": self.c1_oid}, self.first_pack()),
+            "inc1.bundle": _bundle(
+                {"refs/heads/main": self.c2_oid}, self.second_pack(), [self.c1_oid]
+            ),
+            "inc2.bundle": _bundle(
+                {"refs/heads/main": self.c3_oid}, self.third_pack(), [self.c2_oid]
+            ),
+        }
+
+
+async def test_a_bundle_uri_entry_that_is_a_list_is_followed_in_creation_order(
+    tmp_path: pathlib.Path,
+) -> None:
+    h = _Three()
+    files = h.files()
+    # listed out of order: only the creation tokens put the full bundle first
+    files["list"] = _list_file({"inc2.bundle": 30, "full.bundle": 10, "inc1.bundle": 20})
+    site = _ListServer(h, files, {"all": "list"})
+    result = await _clone(site, tmp_path / "w")
+    assert result.success, result.error
+    assert site.served == ["list", "full.bundle", "inc1.bundle", "inc2.bundle"]
+    assert site.fetches == []  # head c2 is inside the bundles; no pack is needed
+    _fsck(tmp_path / "w" / ".git")
+
+
+async def test_a_list_nested_once_is_flattened_and_deeper_nesting_is_refused(
+    tmp_path: pathlib.Path,
+) -> None:
+    h = _Three()
+    files = h.files()
+    files["inner"] = _list_file({"inc1.bundle": 2, "inc2.bundle": 3})
+    files["outer"] = _list_file({"full.bundle": 1, "inner": 2})
+    site = _ListServer(h, files, {"o": "outer"})
+    result = await _clone(site, tmp_path / "w")
+    assert result.success, result.error
+    assert site.served == ["outer", "full.bundle", "inner", "inc1.bundle", "inc2.bundle"]
+
+    files["deep"] = _list_file({"inner": 1})
+    files["outer"] = _list_file({"deep": 1})
+    site = _ListServer(h, files, {"o": "outer"})
+    result = await _clone(site, tmp_path / "x")
+    assert not result.success and "nested deeper" in result.error
+
+
+async def test_a_list_that_names_itself_or_an_ancestor_is_refused_as_a_cycle(
+    tmp_path: pathlib.Path,
+) -> None:
+    h = _Three()
+    files = h.files()
+    files["a"] = _list_file({"b": 1})
+    files["b"] = _list_file({"a": 1})
+    site = _ListServer(h, files, {"x": "a"})
+    result = await _clone(site, tmp_path / "w")
+    assert not result.success and "cycle" in result.error
+
+    files["self"] = _list_file({"self": 1})
+    site = _ListServer(h, files, {"x": "self"})
+    result = await _clone(site, tmp_path / "y")
+    assert not result.success and "cycle" in result.error
+
+
+async def test_mode_any_takes_the_newest_bundle_only_when_it_is_self_sufficient(
+    tmp_path: pathlib.Path,
+) -> None:
+    h = _Three()
+    files = h.files()
+    # the newest is incremental: the first (oldest) is taken and the rest is fetched
+    files["list"] = _list_file({"full.bundle": 1, "inc1.bundle": 2, "inc2.bundle": 3}, mode="any")
+    site = _ListServer(h, files, {"l": "list"})
+    result = await _clone(site, tmp_path / "w")
+    assert result.success, result.error
+    assert site.served == ["list", "inc2.bundle", "full.bundle"]
+    assert len(site.fetches) == 1
+    # the newest is a full bundle: it is the one taken
+    files["fullnew.bundle"] = _bundle(
+        {"refs/heads/main": h.c2_oid},
+        _pack_all(h),
+    )
+    files["list"] = _list_file({"full.bundle": 1, "fullnew.bundle": 2}, mode="any")
+    site = _ListServer(h, files, {"l": "list"})
+    result = await _clone(site, tmp_path / "v")
+    assert result.success, result.error
+    assert site.served == ["list", "fullnew.bundle"] and site.fetches == []
+    _fsck(tmp_path / "v" / ".git")
+
+
+def _pack_all(h: _History) -> bytes:
+    from test_bundle_apply import _full, _pack
+
+    return _pack(
+        [
+            _full(b"blob", h.blob),
+            _full(b"tree", h.tree),
+            _full(b"commit", h.c1),
+            _full(b"commit", h.c2),
+        ]
+    )
+
+
+async def test_an_empty_list_falls_back_to_a_plain_clone(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aiogit import ops
+
+    async def fake_clone(repo_url: str, dest: pathlib.Path, **kw: object) -> ops.NativeGitResult:
+        return ops.NativeGitResult(True, "plain", "", 0)
+
+    monkeypatch.setattr(ops, "clone", fake_clone)
+    h = _Three()
+    site = _ListServer(h, {"list": b"[bundle]\n\tversion = 1\n"}, {"l": "list"})
+    result = await _clone(site, tmp_path / "w")
+    assert result.output == "plain"

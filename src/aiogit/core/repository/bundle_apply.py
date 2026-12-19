@@ -17,6 +17,7 @@ import pathlib
 import re
 import struct
 import zlib
+from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING
 
 from ...errors import (
@@ -25,9 +26,16 @@ from ...errors import (
     EmptyPackError,
     NotARepositoryError,
     ObjectNotFoundError,
+    ProtocolError,
 )
 from ..objects.pack import PackIndex
-from ..protocol.bundle import Bundle, fetch_bundle, list_bundles
+from ..protocol.bundle import (
+    Bundle,
+    BundleInfo,
+    BundleList,
+    fetch_bundle_or_list,
+    list_bundles,
+)
 from ..protocol.upload_pack import GitProtocolV2Client
 from .fetch import (
     NativePackStore,
@@ -265,10 +273,89 @@ def _header_size(bundle: Bundle) -> int:
     )
 
 
-def _creation_key(index_and_info: tuple[int, object]) -> tuple[int, int]:
+def _creation_key(index_and_info: tuple[int, BundleInfo]) -> tuple[int, int]:
     index, info = index_and_info
-    token = getattr(info, "extra", {}).get("creationToken", "")
+    token = info.extra.get("creationToken", "")
     return (int(token) if token.isdigit() else index, index)
+
+
+_MAX_LIST_DEPTH = 1  # a list named by the server may name one more list; that one must name bundles
+
+
+class _Budget:
+    """What is left of ``max_bytes`` across every download of one clone."""
+
+    def __init__(self, limit: int | None) -> None:
+        self.remaining = limit
+
+    def spend(self, used: int) -> None:
+        if self.remaining is not None:
+            self.remaining = max(self.remaining - used, 0)
+
+
+async def _walk_bundles(
+    infos: list[BundleInfo],
+    settings: dict[str, str],
+    budget: _Budget,
+    *,
+    timeout: int,
+    token: str | None,
+    repo_url: str,
+    depth: int = 0,
+    path: frozenset[str] = frozenset(),
+) -> AsyncIterator[Bundle]:
+    """Yield the bundles ``infos`` lead to, in the order to apply them, following bundle lists.
+
+    ``mode=all`` (the default) yields every entry in ``creationToken`` order (else listed order); ``mode=any``
+    yields one: the newest entry if its bundle has no prerequisites, else the first. An entry that turns out to be a
+    list is expanded in place with its own settings, to a nesting of one list inside a list; deeper nesting and a
+    list that names an ancestor are refused.
+    """
+    ordered = [info for _, info in sorted(enumerate(infos), key=_creation_key)]
+    any_mode = settings.get("mode", "all") != "all"
+    if any_mode and len(ordered) > 1:
+        candidates = [ordered[-1], ordered[0]]
+    else:
+        candidates = ordered[:1] if any_mode else ordered
+    for position, info in enumerate(candidates):
+        if info.uri in path:
+            raise ProtocolError(
+                f"the bundle lists form a cycle at {info.uri}; the server's bundle-uri answer is not usable",
+                url=info.uri,
+            )
+        probe = any_mode and len(candidates) > 1 and position == 0
+        got = await fetch_bundle_or_list(
+            info.uri,
+            max_bytes=budget.remaining,
+            timeout=timeout,
+            token=token,
+            repo_url=repo_url,
+            self_contained_only=probe,
+        )
+        if got is None:
+            continue  # the newest bundle is incremental: fall back to the first
+        if isinstance(got, BundleList):
+            if depth >= _MAX_LIST_DEPTH + 1:
+                raise ProtocolError(
+                    f"{info.uri} is a bundle list nested deeper than one level; refusing to follow it",
+                    url=info.uri,
+                )
+            async for bundle in _walk_bundles(
+                got.bundles,
+                got.settings,
+                budget,
+                timeout=timeout,
+                token=token,
+                repo_url=repo_url,
+                depth=depth + 1,
+                path=path | {info.uri},
+            ):
+                yield bundle
+        else:
+            budget.spend(len(got.pack_data) + _header_size(got))
+            yield got
+        if any_mode:
+            return
 
 
 async def clone_with_bundle(
@@ -331,22 +418,25 @@ async def clone_with_bundle(
         if not head_oid:
             return ops._failure(AiogitError("no HEAD ref in the advertisement"), url=repo_url)
 
-        ordered = [info for _, info in sorted(enumerate(listed.bundles), key=_creation_key)]
-        if listed.settings.get("mode", "all") != "all":
-            ordered = ordered[:1]
-
         git_dir = await ops._init_repo_layout(dest, repo_url)
-        remaining = max_bytes
+        budget = _Budget(max_bytes)
         tips: set[str] = set()
-        for info in ordered:
-            bundle = await fetch_bundle(
-                info.uri, max_bytes=remaining, timeout=timeout, token=token, repo_url=repo_url
-            )
-            if remaining is not None:
-                remaining = max(remaining - len(bundle.pack_data) - _header_size(bundle), 0)
+        applied = 0
+        async for bundle in _walk_bundles(
+            listed.bundles,
+            listed.settings,
+            budget,
+            timeout=timeout,
+            token=token,
+            repo_url=repo_url,
+        ):
             written = apply_bundle(git_dir, bundle, remote_name="origin")
             tips.update(written.values())
             tips.update(bundle.refs.values())
+            applied += 1
+        if not applied:
+            return await plain()
+        remaining = budget.remaining
 
         pack_dir = git_dir / "objects" / "pack"
         if head_oid not in _pack_oids(pack_dir):
@@ -398,7 +488,7 @@ async def clone_with_bundle(
         tracker.done(object_count)
         return ops.NativeGitResult(
             success=True,
-            output=f"cloned {repo_url} to {dest} through {len(ordered)} bundle(s)",
+            output=f"cloned {repo_url} to {dest} through {applied} bundle(s)",
             error="",
             returncode=0,
             commit_oid=head_oid,
