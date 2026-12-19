@@ -1223,7 +1223,7 @@ def test_a_bundle_header_with_a_million_refs_and_no_terminator_is_refused_in_lin
     header = b"# v2 git bundle\n" + b"".join(
         b"%040x refs/heads/b%d\n" % (i, i) for i in range(1_000_000)
     )
-    with pytest.raises(ProtocolError, match="object id"):
+    with pytest.raises(ProtocolError, match="not terminated"):
         bounded(lambda: parse_bundle_header(header), seconds=30)
     # with the terminator the same header parses in full
     version, _caps, refs, _prereq, offset = bounded(
