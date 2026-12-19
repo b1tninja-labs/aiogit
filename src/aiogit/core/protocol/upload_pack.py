@@ -37,6 +37,7 @@ v2 flow over HTTP:
 
 from __future__ import annotations
 
+import re
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -64,6 +65,16 @@ from .pkt_line import (
 )
 
 AGENT = "aiogit/0.2"
+
+_OID_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+
+
+def _checked_oid(oid: str, where: str) -> str:
+    """``oid`` if it is a full hex object id, else :class:`ProtocolError`: a server's answer is not trusted."""
+    if not _OID_RE.match(oid):
+        raise ProtocolError(f"the server sent {oid[:80]!r} where {where} needs an object id")
+    return oid
+
 
 # Server capabilities this client implements, sent after the 0001 delimiter.
 #
@@ -528,9 +539,11 @@ class GitProtocolV2Client:
             if res is PktLineResult.DATA:
                 text = reader.last_payload.decode(errors="replace").strip()
                 if text.startswith("shallow "):
-                    result.shallow_oids.append(text[8:].strip())
+                    result.shallow_oids.append(_checked_oid(text[8:].strip(), "a shallow line"))
                 elif text.startswith("unshallow "):
-                    result.unshallow_oids.append(text[11:].strip())
+                    result.unshallow_oids.append(
+                        _checked_oid(text[10:].strip(), "an unshallow line")
+                    )
             elif res in (PktLineResult.DELIMITER, PktLineResult.FLUSH, PktLineResult.EOF):
                 return
 
@@ -541,7 +554,7 @@ class GitProtocolV2Client:
                 text = reader.last_payload.decode(errors="replace").strip()
                 parts = text.split(" ", 1)
                 if len(parts) == 2:
-                    result.wanted_refs[parts[1]] = parts[0]
+                    result.wanted_refs[parts[1]] = _checked_oid(parts[0], "a wanted-refs line")
             elif res in (PktLineResult.DELIMITER, PktLineResult.FLUSH, PktLineResult.EOF):
                 return
 
@@ -621,10 +634,11 @@ def _parse_ls_refs_line(line: str) -> RemoteRef | None:
     parts = line.split(" ")
     if len(parts) < 2 or parts[0] in ("unborn",):
         return None
+    _checked_oid(parts[0], "an ls-refs line")
     peeled = symref = None
     for attr in parts[2:]:
         if attr.startswith("peeled:"):
-            peeled = attr[len("peeled:") :]
+            peeled = _checked_oid(attr[len("peeled:") :], "a peeled: attribute")
         elif attr.startswith("symref-target:"):
             symref = attr[len("symref-target:") :]
     return RemoteRef(name=parts[1], oid=parts[0], peeled=peeled, symref_target=symref)

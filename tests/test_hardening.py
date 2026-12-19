@@ -154,3 +154,98 @@ async def test_mutated_pkt_stream_only_raises_aiogit_errors(seed: int) -> None:
             await asyncio.wait_for(drain_pkts(damaged), CASE_SECONDS)
         except AiogitError:
             pass
+
+
+# --------------------------------------------------------------------------
+# upload-pack response parsing
+# --------------------------------------------------------------------------
+
+OID_A = "a" * 40
+OID_B = "b" * 40
+
+
+def _v2_response() -> bytes:
+    """acknowledgments, shallow-info, wanted-refs and a side-band packfile, as a v2 server frames them."""
+    body = encode_pkt(b"acknowledgments\n") + encode_pkt(f"ACK {OID_A}\n".encode())
+    body += encode_pkt(b"ready\n") + b"0001"
+    body += encode_pkt(b"shallow-info\n")
+    body += encode_pkt(f"shallow {OID_A}\n".encode())
+    body += encode_pkt(f"unshallow {OID_B}\n".encode()) + b"0001"
+    body += encode_pkt(b"wanted-refs\n") + encode_pkt(f"{OID_A} refs/heads/main\n".encode())
+    body += b"0001" + encode_pkt(b"packfile\n")
+    body += encode_pkt(b"\x02counting objects") + encode_pkt(b"\x01PACK" + b"\0" * 40)
+    return body + b"0000"
+
+
+async def _read_response(data: bytes) -> Any:
+    from aiogit.core.protocol.upload_pack import FetchResult, GitProtocolV2Client
+
+    client = GitProtocolV2Client("http://127.0.0.1:9/none")
+    result = FetchResult()
+    await client._read_response(PktLineReader(FakeStream(data)), result)
+    return result
+
+
+async def test_a_valid_response_reads_every_section() -> None:
+    result = await _read_response(_v2_response())
+    assert result.shallow_oids == [OID_A]
+    assert result.unshallow_oids == [OID_B]  # the whole id: 'unshallow ' is ten characters
+    assert result.wanted_refs == {"refs/heads/main": OID_A}
+    assert result.acknowledged
+    assert result.pack_data.startswith(b"PACK")
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        b"shallow not-an-oid\n",
+        b"shallow " + b"\xc3\xa9" * 20 + b"\n",
+        b"unshallow " + b"a" * 41 + b"\n",
+        b"shallow " + b"a" * 100_000,
+    ],
+    ids=["not-hex", "non-ascii", "too-long-unshallow", "huge"],
+)
+async def test_a_malformed_shallow_line_is_a_protocol_error(line: bytes) -> None:
+    from aiogit.errors import ProtocolError
+
+    body = encode_pkt(b"shallow-info\n") + encode_pkt(line[:60000]) + b"0000"
+    with pytest.raises(ProtocolError):
+        await _read_response(body)
+
+
+async def test_a_malformed_wanted_ref_is_a_protocol_error() -> None:
+    from aiogit.errors import ProtocolError
+
+    body = encode_pkt(b"wanted-refs\n") + encode_pkt(b"zz refs/heads/x\n") + b"0000"
+    with pytest.raises(ProtocolError):
+        await _read_response(body)
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["zz refs/heads/x", f"{OID_A} refs/heads/x peeled:zz", "\ufffd" * 40 + " refs/heads/x"],
+)
+def test_a_malformed_ls_refs_line_is_a_protocol_error(line: str) -> None:
+    from aiogit.core.protocol.upload_pack import _parse_ls_refs_line
+    from aiogit.errors import ProtocolError
+
+    with pytest.raises(ProtocolError):
+        _parse_ls_refs_line(line)
+
+
+def test_ls_refs_lines_that_are_not_refs_are_skipped() -> None:
+    from aiogit.core.protocol.upload_pack import _parse_ls_refs_line
+
+    assert _parse_ls_refs_line("unborn HEAD symref-target:refs/heads/main") is None
+    assert _parse_ls_refs_line("") is None
+    ref = _parse_ls_refs_line(f"{OID_A} HEAD symref-target:refs/heads/main peeled:{OID_B}")
+    assert ref is not None and ref.symref_target == "refs/heads/main" and ref.peeled == OID_B
+
+
+@pytest.mark.parametrize("seed", range(4))
+async def test_mutated_response_only_raises_aiogit_errors(seed: int) -> None:
+    for damaged in mutations(_v2_response(), seed, 150):
+        try:
+            await asyncio.wait_for(_read_response(damaged), CASE_SECONDS)
+        except AiogitError:
+            pass
