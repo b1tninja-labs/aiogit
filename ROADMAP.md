@@ -51,6 +51,8 @@ local repository, 11 verify failed, 12 no git binary, 13 clone-many partial.
 - [x] Commit graph traversal (`rev-list` equivalent)
 - [x] Revision names for `rev_list` tips (`resolve_rev`: HEAD, branches, tags, packed-refs, abbreviated ids)
 - [x] Incremental fetch against a local repository (`tests/test_incremental_fetch.py`)
+- [x] Bundle clone through bundle lists, exact byte budget, every branch's remote ref, v3 capabilities
+      (`tests/test_bundle_lists.py`, `tests/test_bundle_apply.py`, `tests/test_bundle_uri.py`)
 - [ ] Object writing, if authoring history ever becomes a goal
 - [x] Connection reuse: `GitProtocolV2Client` and `GitHTTPClient` take `session=` or `async with client:`; the capability advertisement is cached per client; `clone` and `fetch_pack_set` run over one session (`tests/test_connection_reuse.py`)
 

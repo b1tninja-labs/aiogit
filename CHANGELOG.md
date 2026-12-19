@@ -25,6 +25,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `FilterNotSupportedError`: a filtered fetch against a server that does not advertise `filter` now raises before any
   pack is requested. `require_filter=False` restores the old behaviour of dropping the filter and fetching in full.
 
+- `clone_with_bundle` follows a `bundle-uri` entry that is a bundle list file (`fetch_bundle_or_list`, `DeclinedBundle`
+  in `aiogit.core.protocol.bundle`): one level of nested lists, cycles and deeper nesting refused, `mode=all` in
+  `creationToken` order, `mode=any` takes the newest self-sufficient bundle else the first. `fetch_bundle_list` and
+  `parse_bundle_list_file` read the list form.
+- Exact download budget for bundle clones: `Bundle.received_bytes` and `BundleList.received_bytes` (default 0);
+  `max_bundle_bytes` keyword on `fetch_bundle` and `clone_with_bundle`; a `Content-Length` above the remaining budget
+  or `max_bundle_bytes` raises `SizeLimitError` before the body is read.
+- `GitProtocolV2Client.ls_refs(prefixes)`; after a bundle clone `refs/remotes/origin/<branch>` follows the server's
+  current tip for every branch, fetched with the head in one request; stale remote branches from the bundles are removed.
+- `Bundle.object_format` and `Bundle.filter` (v3 `@object-format`, `@filter`); `apply_bundle(..., object_format=)`
+  refuses a bundle of another hash algorithm with `ProtocolError`; a filtered bundle is noted in the clone result.
+
 ### Changed
 
 - `clone`, `clone_or_raise`, `clone_with_bundle` and `fetch_or_raise` resolve the token once and send that same

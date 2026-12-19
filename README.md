@@ -77,8 +77,18 @@ async for commit in rev_list("./clone/.git", "HEAD", limit=10):
 
 When a server advertises `bundle-uri`, `clone_with_bundle` downloads the bundles it lists (`list_bundles`,
 `fetch_bundle`, `apply_bundle`), then fetches only what they lack with their tips as `have` lines; a server
-without bundles gets a plain `clone`. The token goes to the repository's host only, and `max_bytes` bounds all
-downloads together.
+without bundles gets a plain `clone`. The token goes to the repository's host only.
+
+A `bundle-uri` entry may be a bundle file or a bundle *list* file (what git.kernel.org answers with); the first
+bytes tell them apart (`# v2 git bundle` / `# v3 git bundle`). Lists are followed one level deep inside a list,
+deeper nesting and cycles are refused, `mode=all` applies every bundle in `creationToken` order and `mode=any` one
+(the newest if it has no prerequisites, else the first). `max_bytes` bounds all downloads together, lists and
+bundles, counted exactly (`Bundle.received_bytes`); `max_bundle_bytes` bounds each bundle, and a `Content-Length`
+over either bound is refused before any of the body is read. Afterwards `refs/remotes/origin/*` is set to the
+server's current tip of every branch (`ls-refs`, wanted in the same request as the head), and a branch the bundles
+carried that the server no longer has is removed. A bundle whose `@object-format` differs from the repository's is
+refused; a `@filter` bundle (for example `blob:none`) is noted in the result and its missing blobs are fetched
+during checkout.
 
 ## Error handling
 
