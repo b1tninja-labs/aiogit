@@ -25,6 +25,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `FilterNotSupportedError`: a filtered fetch against a server that does not advertise `filter` now raises before any
   pack is requested. `require_filter=False` restores the old behaviour of dropping the filter and fetching in full.
 
+- `fetch`, `fetch_or_raise`, `clone` and `clone_or_raise` take keyword-only `remote_name='origin'`, `branches=None`
+  (`None` is the remote HEAD as before; `'*'` or a list of names and globs fetches those branches) and
+  `tags=False` (`True` fetches every tag, annotated tags followed to their commits with the tag objects stored).
+  The tips come from a protocol-v2 `ls-refs` with `ref-prefix`, all of them are wanted in one `fetch` request
+  with the `have` lines, and `refs/remotes/<remote_name>/<branch>` and `refs/tags/<tag>` are written only after
+  the pack is indexed and every tip is readable. A tag already present at another object is not overwritten.
+  `FETCH_HEAD` lists every fetched ref, all but the first marked `not-for-merge`.
+- `NativeGitResult.refs_updated` and `refs_rejected`; `GitProtocolV2Client.ls_refs(ref_prefixes, peel=, symrefs=)`
+  and `RemoteRef`; `aiogit fetch` and `aiogit clone` take `--remote-name`, `--branch` (repeatable) and `--tags`.
+
 ### Fixed
 
 - Checkout (`checkout`, `checkout_or_raise`, and the fast-forward in `fetch`) now makes the working tree and

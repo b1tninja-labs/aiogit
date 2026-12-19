@@ -8,10 +8,13 @@ common ancestors to find the edge of what we hold.
 
 from __future__ import annotations
 
+import fnmatch
+import re
 import struct
+from collections.abc import Sequence
 from pathlib import Path
 
-from ...errors import CommitNotFoundError, CorruptDataError
+from ...errors import CommitNotFoundError, ConfigurationError, CorruptDataError, FetchError
 from .checkout import ObjectExtractor
 from .graph import CommitGraph, read_shallow
 from .refs import list_refs
@@ -64,6 +67,27 @@ async def holds_commit_and_tree(git_dir: Path, oid: str) -> bool:
     return tree is not None and await extractor.extract_object(tree) is not None
 
 
+async def holds_tip(git_dir: Path, oid: str) -> bool:
+    """True when ``oid`` is present and everything a ref at it needs is too.
+
+    A commit needs its root tree; an annotated tag needs the object it points at (followed through nested
+    tags); anything else (a tree or blob a tag may name) needs only itself.
+    """
+    extractor = ObjectExtractor(Path(git_dir))
+    for _ in range(20):
+        data = await extractor.extract_object(oid)
+        if data is None:
+            return False
+        if data.startswith(b"tree "):
+            tree = extractor.parse_commit(data)
+            return tree is not None and await extractor.extract_object(tree) is not None
+        if data.startswith(b"object "):
+            oid = data.split(b"\n", 1)[0][len(b"object ") :].decode("ascii", "replace").strip()
+            continue
+        return True
+    return False
+
+
 def pack_object_count(pack: bytes) -> int:
     """The object count in a pack's header (0 for anything too short to have one)."""
     if len(pack) < 12 or pack[:4] != b"PACK":
@@ -104,3 +128,86 @@ def remote_branch_for(refs: dict[str, str], oid: str, prefer: str | None) -> str
         if candidate in names:
             return candidate
     return names[0] if names else None
+
+
+_BAD_REF_CHARS = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]")
+
+
+def valid_ref_name(name: str) -> bool:
+    """A ref name git's ``check-ref-format`` would accept, which is also safe to turn into a file path."""
+    if not name or name.startswith(("/", "-")) or name.endswith(("/", ".")):
+        return False
+    if _BAD_REF_CHARS.search(name) or ".." in name or "@{" in name or name == "@":
+        return False
+    return all(
+        part and not part.startswith(".") and not part.endswith(".lock") for part in name.split("/")
+    )
+
+
+def check_remote_name(name: str) -> str:
+    """``name`` if it can be the middle of ``refs/remotes/<name>/<branch>``, else :class:`ConfigurationError`."""
+    if name.startswith("-") or not valid_ref_name(f"refs/remotes/{name}/x"):
+        raise ConfigurationError(
+            f"{name!r} is not a usable remote name. hint: use a short name such as 'origin' or 'upstream'"
+        )
+    return name
+
+
+def branch_patterns(branches: str | Sequence[str]) -> list[str]:
+    """The branch names or globs a ``branches=`` argument stands for (``'*'`` is every branch)."""
+    patterns = [branches] if isinstance(branches, str) else list(branches)
+    cleaned = [p.removeprefix("refs/heads/") for p in patterns if p]
+    if not cleaned:
+        raise ConfigurationError(
+            "branches names no branch. hint: pass None for the remote HEAD, '*' for every branch, or names"
+        )
+    return cleaned
+
+
+def ref_prefixes(patterns: Sequence[str], tags: bool) -> list[str]:
+    """The ``ref-prefix`` values that make a server list only the refs ``patterns`` and ``tags`` can match."""
+    out: list[str] = []
+    for pattern in patterns:
+        cut = min((i for i in (pattern.find(c) for c in "*?[") if i >= 0), default=len(pattern))
+        out.append("refs/heads/" + pattern[:cut])
+    if tags:
+        out.append("refs/tags/")
+    return list(dict.fromkeys(out))
+
+
+def select_remote_refs(
+    listing: Sequence[tuple[str, str]], patterns: Sequence[str] | None, tags: bool
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Choose ``(branches, tags)`` from a remote's ``(name, oid)`` listing, each as ``{short name: oid}``.
+
+    ``patterns`` are branch names or globs (``None`` selects no branch). A name without a glob character that
+    the remote does not have raises :class:`FetchError`; a glob that matches nothing is just empty. Names that
+    could not be written safely as a ref file are dropped.
+    """
+    heads = {
+        n[len("refs/heads/") :]: oid
+        for n, oid in listing
+        if n.startswith("refs/heads/") and valid_ref_name(n)
+    }
+    branches: dict[str, str] = {}
+    for pattern in patterns or ():
+        if not any(c in pattern for c in "*?["):
+            if pattern not in heads:
+                known = ", ".join(sorted(heads)[:10]) or "none"
+                raise FetchError(
+                    f"the remote has no branch {pattern!r} (it has: {known}). "
+                    "hint: check the spelling, or use a glob such as 'release/*'"
+                )
+            branches[pattern] = heads[pattern]
+            continue
+        for name, oid in heads.items():
+            if fnmatch.fnmatchcase(name, pattern):
+                branches[name] = oid
+    chosen_tags: dict[str, str] = {}
+    if tags:
+        chosen_tags = {
+            n[len("refs/tags/") :]: oid
+            for n, oid in listing
+            if n.startswith("refs/tags/") and not n.endswith("^{}") and valid_ref_name(n)
+        }
+    return dict(sorted(branches.items())), dict(sorted(chosen_tags.items()))

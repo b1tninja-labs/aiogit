@@ -122,9 +122,9 @@ def _offline_guard(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPat
 # Objects and packs
 # --------------------------------------------------------------------------
 
-COMMIT, TREE, BLOB = 1, 2, 3
+COMMIT, TREE, BLOB, TAG = 1, 2, 3, 4
 OFS_DELTA = 6
-_KIND_NAME = {COMMIT: b"commit", TREE: b"tree", BLOB: b"blob"}
+_KIND_NAME = {COMMIT: b"commit", TREE: b"tree", BLOB: b"blob", TAG: b"tag"}
 
 
 def _varint(value: int) -> bytes:
@@ -262,6 +262,31 @@ class FakeRepo:
         self.refs[f"refs/heads/{name}"] = oid
         self.head_ref = f"refs/heads/{name}"
 
+    def add_branch(self, name: str, oid: str) -> None:
+        """A branch that is not ``HEAD``: ``set_branch`` also moves ``HEAD`` to what it names."""
+        self.refs[f"refs/heads/{name}"] = oid
+
+    def tag(
+        self, name: str, target: str, *, annotated: bool = False, when: int = 1_300_001_000
+    ) -> str:
+        """``refs/tags/<name>`` at ``target`` (lightweight), or at a new tag object that points at it."""
+        oid = target
+        if annotated:
+            kind = _KIND_NAME[self.objects[target][0]].decode()
+            who = f"A U Thor <author@example.com> {when} +0000"
+            body = f"object {target}\ntype {kind}\ntag {name}\ntagger {who}\n\nRelease {name}\n"
+            oid = self._put(TAG, body.encode())
+        self.refs[f"refs/tags/{name}"] = oid
+        return oid
+
+    def peeled(self, oid: str) -> str | None:
+        """The object an annotated tag finally points at, or ``None`` when ``oid`` is not a tag."""
+        if self.objects[oid][0] != TAG:
+            return None
+        while self.objects[oid][0] == TAG:
+            oid = self.objects[oid][1].split(b"\n", 1)[0].split()[1].decode()
+        return oid
+
     @property
     def head(self) -> str:
         return self.refs[self.head_ref]
@@ -338,6 +363,16 @@ class FakeRepo:
             seen.add(oid)
             blobs.append(oid)
 
+        tag_objects: list[str] = []
+        resolved: list[str] = []
+        for w in wants:
+            while self.objects[w][0] == TAG and w not in seen:
+                seen.add(w)
+                tag_objects.append(w)
+                w = self.objects[w][1].split(b"\n", 1)[0].split()[1].decode()
+            resolved.append(w)
+        wants = resolved
+        rooted_in_commit = any(self.objects[w][0] == COMMIT for w in wants)
         frontier = [(w, 1) for w in wants if self.objects[w][0] == COMMIT]
         while frontier:
             oid, level = frontier.pop(0)
@@ -359,7 +394,7 @@ class FakeRepo:
             elif kind == BLOB and w not in seen:
                 seen.add(w)
                 blobs.append(w)
-        return commits + trees + blobs, shallow
+        return tag_objects + commits + trees + blobs, shallow
 
     def pack(self, oids: list[str]) -> bytes:
         """A version-2 pack of ``oids``; a blob with a recorded delta base goes out as an OFS_DELTA when its
@@ -437,6 +472,38 @@ def build_with_withheld_blobs() -> FakeRepo:
     tree = repo.snapshot({"kept.txt": b"kept\n", "a.txt": a, "sub/b.txt": b})
     repo.set_branch("main", repo.commit(tree, [], "Only commit", 1_300_000_400))
     repo.withheld = {a, b}
+    return repo
+
+
+def build_multi_ref() -> FakeRepo:
+    """Several branches and two tags: ``master`` (two commits, ``HEAD``), ``dev`` and ``feature/x`` one commit
+    ahead of the first commit, a lightweight tag ``v0.1`` on the first commit and an annotated tag ``v1.0`` on
+    ``master``."""
+    repo = FakeRepo()
+    first = repo.commit(repo.snapshot({"README": b"multi\n"}), [], "First", 1_300_002_000)
+    second = repo.commit(
+        repo.snapshot({"README": b"multi\n", "master.txt": b"master\n"}),
+        [first],
+        "Second",
+        1_300_002_100,
+    )
+    dev = repo.commit(
+        repo.snapshot({"README": b"multi\n", "dev.txt": b"dev only\n"}),
+        [first],
+        "On dev",
+        1_300_002_200,
+    )
+    feature = repo.commit(
+        repo.snapshot({"README": b"multi\n", "x.txt": b"feature\n"}),
+        [first],
+        "On feature",
+        1_300_002_300,
+    )
+    repo.set_branch("master", second)
+    repo.add_branch("dev", dev)
+    repo.add_branch("feature/x", feature)
+    repo.tag("v0.1", first)
+    repo.tag("v1.0", second, annotated=True)
     return repo
 
 
@@ -532,7 +599,12 @@ class FakeGitServer:
             return web.Response(body=body + FLUSH, content_type=ctype)
         head = repo.head
         caps = f"symref=HEAD:{repo.head_ref} object-format={repo.algo} agent=git/fake"
-        refs = [("HEAD", head)] + sorted(repo.refs.items())
+        refs = [("HEAD", head)]
+        for name, oid in sorted(repo.refs.items()):
+            refs.append((name, oid))
+            peeled = repo.peeled(oid)
+            if peeled is not None:
+                refs.append((f"{name}^{{}}", peeled))
         body = _pkt(b"# service=git-upload-pack\n") + FLUSH
         for i, (name, oid) in enumerate(refs):
             line = f"{oid} {name}" + (f"\0{caps}" if i == 0 else "") + "\n"
@@ -546,11 +618,23 @@ class FakeGitServer:
         command = next((ln[8:] for ln in lines if ln.startswith("command=")), "")
         if command == "ls-refs":
             symrefs = "symrefs" in lines
+            peel = "peel" in lines
+            prefixes = [ln[len("ref-prefix ") :] for ln in lines if ln.startswith("ref-prefix ")]
+
+            def wanted(name: str) -> bool:
+                return not prefixes or any(name.startswith(pre) for pre in prefixes)
+
             out = b""
-            head_line = f"{repo.head} HEAD" + (f" symref-target:{repo.head_ref}" if symrefs else "")
-            out += _pkt((head_line + "\n").encode())
+            if wanted("HEAD"):
+                head_line = f"{repo.head} HEAD" + (
+                    f" symref-target:{repo.head_ref}" if symrefs else ""
+                )
+                out += _pkt((head_line + "\n").encode())
             for name, oid in sorted(repo.refs.items()):
-                out += _pkt(f"{oid} {name}\n".encode())
+                if not wanted(name):
+                    continue
+                peeled = repo.peeled(oid) if peel else None
+                out += _pkt(f"{oid} {name}{f' peeled:{peeled}' if peeled else ''}\n".encode())
             return web.Response(body=out + FLUSH, content_type=ctype)
         if command != "fetch":
             return web.Response(status=400, text=f"unknown command {command!r}")
@@ -595,7 +679,8 @@ class FakeGitServer:
 async def git_server() -> AsyncIterator[FakeGitServer]:
     """Serves ``octocat/Hello-World`` (two commits, ``master``), ``octocat/Spoon-Knife`` (one commit),
     ``git/git`` (a small repository to list), ``sha256/server_list`` (SHA-256 object format) and
-    ``withheld/blobs`` (a shallow fetch omits two blobs). Anything else is a 401, as on GitHub."""
+    ``withheld/blobs`` (a shallow fetch omits two blobs) and ``multi/refs`` (branches ``master``, ``dev`` and
+    ``feature/x``, a lightweight tag and an annotated one). Anything else is a 401, as on GitHub."""
     fake = FakeGitServer(
         repos={
             "octocat/Hello-World": build_hello_world(),
@@ -603,6 +688,7 @@ async def git_server() -> AsyncIterator[FakeGitServer]:
             "git/git": build_single_commit(b"git\n"),
             "sha256/server_list": build_sha256(),
             "withheld/blobs": build_with_withheld_blobs(),
+            "multi/refs": build_multi_ref(),
         }
     )
     app = web.Application()
