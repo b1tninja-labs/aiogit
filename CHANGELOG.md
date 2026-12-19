@@ -35,6 +35,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   goes only to the repository's host and is dropped on any redirect to another origin. `list_bundles` talks to
   the repository, so it uses `policy` or the client's own, with no cross-host allowance.
 
+- `aiogit.core.repository.atomic` (`atomic_write_bytes`, `atomic_symlink`, `locked_write_bytes`, `ref_lock`,
+  `LockHeldError`) and `NativePackStore.save_set`, which `save` now calls (it still returns the primary pair; `save_set`
+  returns every pair). Every write aiogit makes is a temporary file in the same directory, fsynced and renamed over the
+  target, so an interrupted run leaves a file whole under its final name or not at all. Refs, `HEAD`, `packed-refs`,
+  `index`, `shallow` and `config` are written under git's `<file>.lock` protocol: a `.lock` that already exists stops the
+  update with `LockHeldError` (an `AiogitError`, `kind = "lock-held"`) naming the file, and is never deleted.
+  Two fetches into one repository now end with one success and the other either succeeding or failing that way.
+
 ### Fixed
 
 - `parse_bundle_header` (and `parse_bundle`, `fetch_bundle`, `fetch_bundle_or_list`) read a bundle's text header
@@ -47,6 +55,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   check used `max_list_bytes`) while the streaming check let it through. A bundle is now bounded only by
   `max_bytes`, `max_bundle_bytes` and `max_download_bytes` (`None` is no bound), a list file only by `max_bytes`
   and `max_list_bytes`, and the `Content-Length` is refused up front only when it is over both.
+- A clone wrote its refs, `HEAD` and `.git/shallow` before the pack, so one interrupted (or failing) between the two
+  left branches naming objects that were not on disk; the pack and its index are now written first, `.pack` files before
+  any `.idx`. Packs, loose objects, refs, `FETCH_HEAD`, `.git/index`, `.git/shallow`, `config`, the tag record
+  (`.git/aiogit/remote-tags`), working-tree files and symlinks were each written in place, so a failure mid-write left a
+  truncated file under its final name (a truncated index makes git report the repository corrupt).
+- Deleting a ref removed the loose file before the `packed-refs` line, so a failure between the two resurrected the
+  deleted ref at its old value; `packed-refs` is rewritten first, as git does.
+- `clone_with_bundle` removed every existing pack before fetching the replacement, so a network failure left refs
+  naming objects no pack held; the replacement is fetched and written first and the old packs removed after.
 - `WorkingDirectoryChecker.get_current_commit` read HEAD and the ref with the locale's encoding and followed any
   `ref:` target, so `ref: ../../x` or an absolute path read a file outside the git directory, and a non-UTF-8
   file raised `UnicodeDecodeError`. A target must now be a plain `refs/` path that stays inside the git directory,

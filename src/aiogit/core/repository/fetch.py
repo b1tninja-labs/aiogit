@@ -29,6 +29,7 @@ from ...errors import (
 from ...progress import PHASE_FETCH, PHASE_FILL, ProgressTracker
 from ..objects.format import DEFAULT_FORMAT, hash_object, raw_len, read_object_format
 from ..protocol.upload_pack import FetchResult, GitProtocolV2Client
+from .atomic import atomic_write_bytes
 
 # How many missing delta bases to request per follow-up round. Small on
 # purpose: see fetch_pack_set.
@@ -668,7 +669,15 @@ class NativePackStore:
         pack_data: bytes,
         extra_packs: list[bytes] | None = None,
     ) -> tuple[Path, Path]:
-        """Persist a pack and index, returning their paths.
+        """Persist a pack and index, returning their paths (see :meth:`save_set`)."""
+        return self.save_set(pack_data, extra_packs)[0]
+
+    def save_set(
+        self,
+        pack_data: bytes,
+        extra_packs: list[bytes] | None = None,
+    ) -> list[tuple[Path, Path]]:
+        """Persist a pack and index, returning the (pack, idx) paths of every pack written.
 
         ``extra_packs`` are sibling packs the server sent alongside this one.
         A shallow fetch of a large repository arrives thin: deltas spread across
@@ -677,7 +686,8 @@ class NativePackStore:
         them and each index is drawn from it. Indexing a pack in isolation
         would leave most of its entries unresolvable.
 
-        Returns the primary pack's (pack, idx) pair.
+        Each file appears under its final name whole or not at all, every ``.pack`` before any ``.idx``.
+        The primary pack's pair is first in the result.
         """
         if not pack_data:
             raise CorruptDataError("refusing to save an empty pack")
@@ -691,31 +701,33 @@ class NativePackStore:
             if pack[:4] == b"PACK":
                 verify_pack_trailer(pack, self.algo)
 
-        # Write every pack before indexing any of them.
-        for pack in all_packs:
-            digest = pack_checksum(pack, self.algo).hex()
-            (self.pack_dir / f"pack-{digest}.pack").write_bytes(pack)
-
-        # Resolve deltas across the whole set at once.
+        # Index everything in memory first, then publish: every .pack under its final name (git ignores a pack
+        # that has no index, so a half-written set is never advertised), the .idx files last.
         object_set = ObjectSet.from_packs(
             all_packs, self.algo, max_inflated_bytes=self.max_inflated_bytes
         )
-
-        results: list[tuple[Path, Path]] = []
-        for pi, pack in enumerate(all_packs):
-            digest = pack_checksum(pack, self.algo).hex()
-            idx_data = build_pack_index(
+        indexes = [
+            build_pack_index(
                 pack,
                 object_set=object_set,
                 pack_index=pi,
                 algo=self.algo,
                 max_inflated_bytes=self.max_inflated_bytes,
             )
-            idx_path = self.pack_dir / f"pack-{digest}.idx"
-            idx_path.write_bytes(idx_data)
-            results.append((self.pack_dir / f"pack-{digest}.pack", idx_path))
+            for pi, pack in enumerate(all_packs)
+        ]
+        results: list[tuple[Path, Path]] = []
+        for pack in all_packs:
+            digest = pack_checksum(pack, self.algo).hex()
+            pack_path = self.pack_dir / f"pack-{digest}.pack"
+            # a pack is named by its own checksum: one already here with this size is this pack
+            if not (pack_path.is_file() and pack_path.stat().st_size == len(pack)):
+                atomic_write_bytes(pack_path, pack)
+            results.append((pack_path, self.pack_dir / f"pack-{digest}.idx"))
+        for (_, idx_path), idx_data in zip(results, indexes, strict=True):
+            atomic_write_bytes(idx_path, idx_data)
 
-        return results[0]
+        return results
 
 
 async def fetch_pack(
@@ -872,8 +884,7 @@ def store_loose_objects(
             continue
         kind = _git_type(obj_type)
         header = kind + b" " + str(len(body)).encode() + b"\x00"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(zlib.compress(header + body))
+        atomic_write_bytes(path, zlib.compress(header + body))
         written += 1
 
     return written

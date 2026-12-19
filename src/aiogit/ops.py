@@ -24,6 +24,7 @@ import aiohttp
 
 from .auth.credentials import CredentialManager
 from .core.objects.format import check_format, read_object_format, require_same_format
+from .core.repository.atomic import atomic_write_bytes, locked_write_bytes
 from .core.repository.checkout import ObjectExtractor
 from .core.repository.bundle_apply import _complete_thin_pack
 from .core.repository.fetch import (
@@ -254,17 +255,20 @@ async def _init_repo_layout(
     filemode = "false" if os.name == "nt" else "true"
 
     sha256 = object_format == "sha256"
-    (git_dir / "config").write_text(
-        "[core]\n"
-        f"\trepositoryformatversion = {1 if sha256 else 0}\n"
-        f"\tfilemode = {filemode}\n"
-        "\tbare = false\n"
-        "\tlogallrefupdates = true\n"
-        "\tsymlinks = false\n"
-        f'[remote "{remote_name}"]\n'
-        f"\turl = {repo_url}\n"
-        f"\tfetch = +refs/heads/*:refs/remotes/{remote_name}/*\n"
-        + ("[extensions]\n\tobjectformat = sha256\n" if sha256 else "")
+    locked_write_bytes(
+        git_dir / "config",
+        (
+            "[core]\n"
+            f"\trepositoryformatversion = {1 if sha256 else 0}\n"
+            f"\tfilemode = {filemode}\n"
+            "\tbare = false\n"
+            "\tlogallrefupdates = true\n"
+            "\tsymlinks = false\n"
+            f'[remote "{remote_name}"]\n'
+            f"\turl = {repo_url}\n"
+            f"\tfetch = +refs/heads/*:refs/remotes/{remote_name}/*\n"
+            + ("[extensions]\n\tobjectformat = sha256\n" if sha256 else "")
+        ).encode(),
     )
     _write_ref(git_dir / "HEAD", "ref: refs/heads/master")
 
@@ -277,8 +281,7 @@ def _write_ref(path: pathlib.Path, value: str) -> None:
     Written as bytes so that no platform translates the newline, and using
     a parent-directory mkdir so that refs/remotes/origin/<branch> works.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(value.encode("ascii") + b"\n")
+    locked_write_bytes(path, value.encode("ascii") + b"\n")
 
 
 def _pick_branch(refs: dict[str, str]) -> tuple[str, str]:
@@ -309,8 +312,11 @@ async def _fill_missing_and_checkout(
     session: aiohttp.ClientSession | None = None,
     client: GitProtocolV2Client | None = None,
     token: str | None = None,
+    saved: bool = False,
 ) -> int:
     """Check out a commit, fetching any objects the server never sent.
+
+    ``saved`` says ``packs`` are already in the repository (the caller wrote them before any ref).
 
     A shallow pack can reference blobs it omits: verified against git/git,
     where 58 blobs were absent from the pack while fetching each by OID
@@ -331,8 +337,9 @@ async def _fill_missing_and_checkout(
     Returns the number of objects available after the final round.
     """
     spent = 0
-    store = NativePackStore(git_dir / "objects" / "pack")
-    store.save(packs[0], extra_packs=packs[1:])
+    if not saved:
+        store = NativePackStore(git_dir / "objects" / "pack")
+        store.save(packs[0], extra_packs=packs[1:])
 
     if progress is not None:
         progress.checkout_started()
@@ -490,8 +497,9 @@ def _write_tag_record(git_dir: pathlib.Path, remote_name: str, record: dict[str,
     if not record:
         path.unlink(missing_ok=True)
         return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes("".join(f"{oid} {ref}\n" for ref, oid in sorted(record.items())).encode())
+    atomic_write_bytes(
+        path, "".join(f"{oid} {ref}\n" for ref, oid in sorted(record.items())).encode()
+    )
 
 
 def _record_tags(
@@ -683,8 +691,13 @@ async def clone(
             client=client,
         )
 
+        # Objects first, then everything that names them: a clone interrupted here leaves no ref and no
+        # shallow file that points at objects which are not on disk.
+        NativePackStore(git_dir / "objects" / "pack").save(packs[0], extra_packs=packs[1:])
         if result.shallow_oids:
-            (git_dir / "shallow").write_text("\n".join(result.shallow_oids) + "\n")
+            locked_write_bytes(
+                git_dir / "shallow", ("\n".join(result.shallow_oids) + "\n").encode()
+            )
 
         # Ref files hold a bare OID followed by a single LF. git warns on a
         # missing LF, and on any trailing content after it -- so write bytes
@@ -712,10 +725,8 @@ async def clone(
                 session=session,
                 client=client,
                 token=token,
+                saved=True,
             )
-        else:
-            store = NativePackStore(git_dir / "objects" / "pack")
-            store.save(packs[0], extra_packs=packs[1:])
 
         tracker.done(object_count)
 
@@ -821,8 +832,13 @@ async def clone_or_raise(
             client=client,
         )
 
+        # Objects first, then everything that names them: a clone interrupted here leaves no ref and no
+        # shallow file that points at objects which are not on disk.
+        NativePackStore(git_dir / "objects" / "pack").save(packs[0], extra_packs=packs[1:])
         if result.shallow_oids:
-            (git_dir / "shallow").write_text("\n".join(result.shallow_oids) + "\n")
+            locked_write_bytes(
+                git_dir / "shallow", ("\n".join(result.shallow_oids) + "\n").encode()
+            )
 
         pruned = _prune_remote_refs(git_dir, remote_name, refs, tags) if prune else []
         updated = _write_clone_refs(git_dir, remote_name, plan)
@@ -845,10 +861,8 @@ async def clone_or_raise(
                 session=session,
                 client=client,
                 token=token,
+                saved=True,
             )
-        else:
-            store = NativePackStore(git_dir / "objects" / "pack")
-            store.save(packs[0], extra_packs=packs[1:])
 
     tracker.done(object_count)
 
@@ -1169,7 +1183,7 @@ def _write_fetch_head(
             lines.append(f"{tip}\tnot-for-merge\tbranch '{name}' of {repo_url}\n")
     for name, tip in (tags or {}).items():
         lines.append(f"{tip}\tnot-for-merge\ttag '{name}' of {repo_url}\n")
-    (git_dir / "FETCH_HEAD").write_bytes("".join(lines).encode())
+    atomic_write_bytes(git_dir / "FETCH_HEAD", "".join(lines).encode())
 
 
 async def _fetch_new_objects(
