@@ -1,12 +1,10 @@
-"""Tests for automatic token resolution in the public API."""
+"""Tests for automatic token resolution in the public API (against the loopback git fixture)."""
 
 from pathlib import Path
 
 import pytest
 
 from aiogit import clone, ls_remote_or_raise
-
-PUBLIC_REPO = "https://github.com/octocat/Hello-World.git"
 
 
 @pytest.mark.asyncio
@@ -22,17 +20,19 @@ async def test_ls_remote_auto_resolve():
 
 
 @pytest.mark.asyncio
-async def test_ls_remote_disable_auto_resolve(monkeypatch):
+async def test_ls_remote_disable_auto_resolve(monkeypatch, hello_url, git_server):
     """ls_remote_or_raise can disable auto-resolution."""
     monkeypatch.setenv("GH_TOKEN", "ghp_test_token")
 
     # Should work without auto-resolution
-    refs = await ls_remote_or_raise(PUBLIC_REPO, timeout=30, auto_resolve_token=False)
+    refs = await ls_remote_or_raise(hello_url, timeout=30, auto_resolve_token=False)
     assert isinstance(refs, dict)
+    assert refs, "the fixture serves refs"
+    assert git_server.requests[0].authorization == ""
 
 
 @pytest.mark.asyncio
-async def test_clone_auto_resolve(monkeypatch):
+async def test_clone_auto_resolve(monkeypatch, hello_url):
     """clone auto-resolves token from environment."""
     import tempfile
 
@@ -40,13 +40,14 @@ async def test_clone_auto_resolve(monkeypatch):
 
     with tempfile.TemporaryDirectory() as tmp:
         dest = Path(tmp) / "clone"
-        result = await clone(PUBLIC_REPO, dest, depth=1, timeout=60)
+        result = await clone(hello_url, dest, depth=1, timeout=60)
         # For public repo, should work regardless
         assert isinstance(result.success, bool)
+        assert result.success, result.error
 
 
 @pytest.mark.asyncio
-async def test_clone_disable_auto_resolve(monkeypatch):
+async def test_clone_disable_auto_resolve(monkeypatch, hello_url, git_server):
     """clone can disable auto-resolution."""
     import tempfile
 
@@ -54,12 +55,14 @@ async def test_clone_disable_auto_resolve(monkeypatch):
 
     with tempfile.TemporaryDirectory() as tmp:
         dest = Path(tmp) / "clone"
-        result = await clone(PUBLIC_REPO, dest, depth=1, timeout=60, auto_resolve_token=False)
+        result = await clone(hello_url, dest, depth=1, timeout=60, auto_resolve_token=False)
         assert isinstance(result.success, bool)
+        assert result.success, result.error
+    assert {r.authorization for r in git_server.requests} == {""}
 
 
 @pytest.mark.asyncio
-async def test_clone_with_explicit_token(monkeypatch):
+async def test_clone_with_explicit_token(monkeypatch, hello_url, git_server):
     """clone uses explicit token over auto-resolution."""
     import tempfile
 
@@ -69,7 +72,7 @@ async def test_clone_with_explicit_token(monkeypatch):
     with tempfile.TemporaryDirectory() as tmp:
         dest = Path(tmp) / "clone"
         result = await clone(
-            PUBLIC_REPO,
+            hello_url,
             dest,
             depth=1,
             timeout=60,
@@ -77,10 +80,13 @@ async def test_clone_with_explicit_token(monkeypatch):
         )
         # Explicit token should be used, not env var
         assert isinstance(result.success, bool)
+        assert result.success, result.error
+    # The explicit token is what goes out, never the environment's. (clone() does not yet pass it on to
+    # the upload-pack requests, only to the ref listing; see the report with this change.)
+    assert git_server.requests[0].authorization == f"Bearer {explicit_token}"
+    assert "Bearer ghp_env_token" not in {r.authorization for r in git_server.requests}
 
 
-# Note: These tests use a public repository and may fail due to network issues.
-# In a real CI environment, you would:
-# 1. Use a mock server or recorded responses
-# 2. Or skip network tests in CI
-# 3. Or use a private test repository with a real token
+# Note: these tests run against the loopback fixture in conftest.py, so they need no network. The
+# environment token is only resolved for the hosts a credential source knows (not 127.0.0.1), which is why
+# the auto-resolve tests assert success rather than a header.

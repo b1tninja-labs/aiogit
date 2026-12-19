@@ -1,7 +1,8 @@
 """Tests for HTTPS authentication with personal access tokens.
 
 These tests verify that the token parameter is properly passed through the
-API and injected into HTTP Authorization headers.
+API and injected into HTTP Authorization headers. The "public repository" is
+the loopback fixture in ``conftest.py``, which serves Hello-World to anyone.
 """
 
 import pytest
@@ -12,46 +13,47 @@ from aiogit import (
     ls_remote_or_raise,
 )
 
-# Test with a public repository (no token needed)
-PUBLIC_REPO = "https://github.com/octocat/Hello-World.git"
-
 
 @pytest.mark.asyncio
-async def test_ls_remote_without_token():
+async def test_ls_remote_without_token(hello_url):
     """ls_remote works without a token for public repos."""
-    refs = await ls_remote(PUBLIC_REPO, timeout=30)
+    refs = await ls_remote(hello_url, timeout=30)
     assert len(refs) > 0
     assert "HEAD" in refs
 
 
 @pytest.mark.asyncio
-async def test_ls_remote_with_token_parameter():
+async def test_ls_remote_with_token_parameter(hello_url, git_server):
     """ls_remote accepts a token parameter (even for public repos)."""
     # Using a dummy token - should still work for public repos
     # The token is just ignored if not needed
     refs = await ls_remote_or_raise(
-        PUBLIC_REPO,
+        hello_url,
         timeout=30,
         token="ghp_test_token_should_be_ignored_for_public",
     )
     assert len(refs) > 0
+    # The token went out as a bearer credential.
+    assert (
+        git_server.requests[0].authorization == "Bearer ghp_test_token_should_be_ignored_for_public"
+    )
 
 
 @pytest.mark.asyncio
-async def test_clone_without_token():
+async def test_clone_without_token(hello_url):
     """clone works without a token for public repos."""
     import tempfile
     from pathlib import Path
 
     with tempfile.TemporaryDirectory() as tmp:
         dest = Path(tmp) / "clone"
-        result = await clone(PUBLIC_REPO, dest, depth=1, timeout=60)
+        result = await clone(hello_url, dest, depth=1, timeout=60)
         assert result.success
         assert result.commit_oid
 
 
 @pytest.mark.asyncio
-async def test_clone_with_token_parameter():
+async def test_clone_with_token_parameter(hello_url):
     """clone accepts a token parameter (even for public repos)."""
     import tempfile
     from pathlib import Path
@@ -59,7 +61,7 @@ async def test_clone_with_token_parameter():
     with tempfile.TemporaryDirectory() as tmp:
         dest = Path(tmp) / "clone"
         result = await clone(
-            PUBLIC_REPO,
+            hello_url,
             dest,
             depth=1,
             timeout=60,

@@ -168,3 +168,19 @@ python verify_large.py           # clone git/git, check with real git
 
 `verify_large.py` is the more meaningful of the two: it does not trust
 aiogit's own consistency, it asks `git` whether the result is sound.
+## Testing
+
+The default run is offline: `python -m pytest` contacts no real host. Tests that need a remote clone, fetch
+and list refs from a small git repository served over the smart HTTP protocol on loopback (the
+`git_server` fixture in `tests/conftest.py`), and every other test has non-loopback name resolution and
+connections refused, so a stray network call fails instead of passing quietly. Tests marked
+`@pytest.mark.network` (a shallow clone from GitHub, which the fixture cannot vouch for) are skipped unless
+you pass `--network`:
+
+```bash
+python -m pytest              # offline
+python -m pytest --network    # also the tests that reach real hosts
+```
+
+Checks against the real `git` binary (`fsck`, `status`, a `git clone` of the fixture) run when `git` is on
+the path and are skipped when it is not; the fixture itself does not need it.
