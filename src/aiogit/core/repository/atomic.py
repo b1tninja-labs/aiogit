@@ -12,8 +12,11 @@ Two ways of getting there, both ending in :func:`os.replace` (atomic on POSIX an
   stops with :class:`LockHeldError` naming it.
 
 A temporary or lock file is removed again whenever the write fails, including on ``KeyboardInterrupt`` and
-task cancellation. A process killed outright can still leave one; that is what git does too, and a leftover
-``.lock`` is reported by name on the next run rather than overwritten.
+task cancellation. A process killed outright can still leave one. A leftover ``.lock`` is reported by name, with
+its age, on the next run rather than overwritten or deleted (that is what git does too). A leftover temporary
+file is harmless but wasted space: :func:`sweep_stale_temps`, called at the start of clone, fetch and
+bundle application, removes the ones this module named (see :data:`TEMP_NAME`) that are older than
+:data:`STALE_TEMP_SECONDS`, and nothing else.
 
 Order of writes elsewhere in the package follows git: objects (loose, or ``.pack`` then ``.idx`` last, so a
 half-written pack is never advertised) before the refs that name them.
@@ -23,7 +26,9 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import secrets
+import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -33,15 +38,36 @@ __all__ = [
     "LockHeldError",
     "atomic_symlink",
     "atomic_write_bytes",
+    "STALE_TEMP_SECONDS",
+    "TEMP_NAME",
     "locked_write_bytes",
     "ref_lock",
+    "sweep_stale_temps",
 ]
+
+#: The exact shape of a temporary name made here: ``.<target name>.<pid>.<8 hex digits>.tmp``.
+TEMP_NAME = re.compile(r"^\..+\.\d+\.[0-9a-f]{8}\.tmp$")
+
+#: A temporary file untouched for this long (one day) belongs to a process that is gone: no write here takes
+#: that long between creating the file and renaming it.
+STALE_TEMP_SECONDS = 24 * 60 * 60
 
 
 class LockHeldError(AiogitError):
     """``<file>.lock`` exists, so another process is updating ``<file>`` or died doing it."""
 
     kind = "lock-held"
+
+
+def _age_text(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    if seconds < 120:
+        return f"{seconds} seconds"
+    if seconds < 7200:
+        return f"{seconds // 60} minutes"
+    if seconds < 172800:
+        return f"{seconds // 3600} hours"
+    return f"{seconds // 86400} days"
 
 
 def _fsync_path(fd: int) -> None:
@@ -134,9 +160,13 @@ def _take(path: Path) -> Path:
     try:
         fd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o666)
     except FileExistsError:
+        try:
+            age = f" (last modified {_age_text(time.time() - lock.stat().st_mtime)} ago)"
+        except OSError:
+            age = ""
         raise LockHeldError(
-            f"cannot update {path}: {lock} exists, so another git or aiogit process is updating it "
-            f"or died doing so. hint: if no such process is running, delete {lock} and run again"
+            f"cannot update {path}: {lock} exists{age}, so another git or aiogit process is updating it "
+            f"or died doing so; an old lock is a dead process's. hint: if no such process is running, delete {lock} and run again"
         ) from None
     os.close(fd)
     return lock
@@ -171,3 +201,34 @@ def ref_lock(path: Path | str) -> Iterator[None]:
     finally:
         with contextlib.suppress(OSError):
             lock.unlink()
+
+
+def sweep_stale_temps(
+    root: Path | str, *, max_age: float = STALE_TEMP_SECONDS, now: float | None = None
+) -> list[Path]:
+    """Remove the temporary files an earlier killed process left under ``root``; return the paths removed.
+
+    Only a regular file or symlink whose name matches :data:`TEMP_NAME` exactly and whose modification time is
+    more than ``max_age`` seconds (default :data:`STALE_TEMP_SECONDS`) before ``now`` is removed. A ``.lock``
+    file is never touched, nor is any other name, nor a directory, and symlinked directories are not entered.
+    A file that cannot be inspected or removed is left; this never raises for the file system's errors, since a
+    sweep is housekeeping and must not fail an operation.
+    """
+    cutoff = (time.time() if now is None else now) - max_age
+    removed: list[Path] = []
+    try:
+        for directory, _dirs, names in os.walk(root):
+            for name in names:
+                if not TEMP_NAME.match(name):
+                    continue
+                path = Path(directory) / name
+                try:
+                    status = path.lstat()
+                    if status.st_mtime <= cutoff and not path.is_dir():
+                        path.unlink()
+                        removed.append(path)
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return removed

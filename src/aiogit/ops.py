@@ -25,7 +25,12 @@ import aiohttp
 
 from .auth.credentials import CredentialManager
 from .core.objects.format import check_format, read_object_format, require_same_format
-from .core.repository.atomic import atomic_write_bytes, locked_write_bytes, ref_lock
+from .core.repository.atomic import (
+    atomic_write_bytes,
+    locked_write_bytes,
+    ref_lock,
+    sweep_stale_temps,
+)
 from .core.repository.checkout import ObjectExtractor
 from .core.repository.bundle_apply import _complete_thin_pack
 from .core.repository.fetch import (
@@ -293,6 +298,7 @@ async def _init_repo_layout(
     check_format(object_format)
     dest.mkdir(parents=True, exist_ok=True)
     git_dir = dest / ".git"
+    sweep_stale_temps(git_dir)  # what a killed earlier run left, if dest already held a repository
     git_dir.mkdir(exist_ok=True)
 
     (git_dir / "objects" / "pack").mkdir(parents=True, exist_ok=True)
@@ -1187,6 +1193,7 @@ async def fetch_or_raise(
     git_dir = dest / ".git"
     if not git_dir.exists():
         raise NotARepositoryError("not a git repository")
+    sweep_stale_temps(git_dir)
 
     patterns = None if branches is None else branch_patterns(branches)
     token = _resolve_token(repo_url, token, auto_resolve_token, credentials)

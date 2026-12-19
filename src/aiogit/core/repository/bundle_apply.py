@@ -42,7 +42,7 @@ from ..protocol.bundle import (
 )
 from ..protocol.upload_pack import GitProtocolV2Client
 from ..transport.guarded import HttpPolicy
-from .atomic import locked_write_bytes, ref_lock
+from .atomic import locked_write_bytes, ref_lock, sweep_stale_temps
 from .fetch import (
     _MAX_INFLATE_RATIO,
     DEFAULT_MAX_INFLATED_BYTES,
@@ -290,6 +290,7 @@ def apply_bundle(
     if not objects_dir.is_dir():
         raise NotARepositoryError(f"{git_dir} has no objects directory; it is not a git directory")
     pack_dir = objects_dir / "pack"
+    sweep_stale_temps(git_dir)
 
     repo_format = object_format or _repo_object_format(git_dir)
     if bundle.object_format != repo_format:
