@@ -1014,7 +1014,9 @@ def test_a_timestamp_of_five_thousand_digits_is_not_a_value_error() -> None:
 
 
 @pytest.mark.parametrize(
-    "junk", [b"<" * 200_000, b"a <" * 70_000, b"<>" * 100_000, b"\xff" * 300_000]
+    "junk",
+    [b"<" * 200_000, b"a <" * 70_000, b"<>" * 100_000, b"\xff" * 300_000],
+    ids=["angle-brackets", "name-then-bracket", "empty-addresses", "invalid-utf8"],
 )
 def test_a_huge_identity_line_does_not_stall_the_parser(junk: bytes) -> None:
     from aiogit.core.repository.graph import parse_commit_full
@@ -1044,3 +1046,138 @@ def test_mutated_commit_only_raises_aiogit_errors_in_the_graph_parser(seed: int)
     )
     for damaged in mutations(valid, seed, 300):
         only_aiogit(lambda damaged=damaged: parse_commit_full(OID_A, damaged))
+
+
+# --------------------------------------------------------------------------
+# refs: packed-refs and resolve_rev
+# --------------------------------------------------------------------------
+
+
+def _git_dir(tmp_path: Any) -> Any:
+    git_dir = tmp_path / ".git"
+    (git_dir / "objects").mkdir(parents=True)
+    (git_dir / "refs" / "heads").mkdir(parents=True)
+    return git_dir
+
+
+async def test_packed_refs_with_crlf_and_garbage(tmp_path: Any) -> None:
+    from aiogit.core.repository.refs import list_refs, resolve_rev
+    from aiogit.errors import CommitNotFoundError
+
+    git_dir = _git_dir(tmp_path)
+    junk = b"\xff\xfe\0 garbage line\r\n\r\n   \r\nzzzz refs/heads/bad\r\n^not-an-oid\r\n"
+    (git_dir / "packed-refs").write_bytes(
+        b"# pack-refs with: peeled fully-peeled sorted \r\n"
+        + OID_A.encode()
+        + b" refs/heads/good\r\n"
+        + OID_B.encode()
+        + b" refs/tags/t\r\n^"
+        + OID_A.encode()
+        + b"\r\n"
+        + junk
+        + b"^"
+        + OID_B.encode()
+        + b"\r\n"  # a peel line after garbage belongs to nothing
+        + b"only-one-field\r\n"
+    )
+    assert await resolve_rev(git_dir, "good") == OID_A
+    assert (
+        await resolve_rev(git_dir, "refs/tags/t") == OID_A
+    )  # the peeled value, as the tag object is not held
+    assert list_refs(git_dir) == {"refs/heads/good": OID_A, "refs/tags/t": OID_B}
+    with pytest.raises(CommitNotFoundError):
+        await resolve_rev(git_dir, "bad")  # not 'zzzz'
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "",
+        ".",
+        "..",
+        "../x",
+        "refs/../x",
+        "a\0b",
+        "refs/heads/\0",
+        "x/",
+        "/x",
+        "a//b",
+        "a\\b",
+        "C:x",
+        "é" * 300,
+        "@",
+        "HEAD/..",
+        "-x",
+        "*",
+        "a b",
+    ],
+)
+async def test_resolve_rev_refuses_a_hostile_name_with_commit_not_found(
+    tmp_path: Any, name: str
+) -> None:
+    from aiogit.core.repository.refs import resolve_rev
+    from aiogit.errors import CommitNotFoundError
+
+    git_dir = _git_dir(tmp_path)
+    (git_dir / "outside").write_text(OID_A + "\n")
+    with pytest.raises(CommitNotFoundError):
+        await asyncio.wait_for(resolve_rev(git_dir, name), CASE_SECONDS)
+
+
+async def test_resolve_rev_on_hostile_head_and_ref_files(tmp_path: Any) -> None:
+    from aiogit.core.repository.refs import resolve_rev
+    from aiogit.errors import CommitNotFoundError
+
+    git_dir = _git_dir(tmp_path)
+    (git_dir / "outside").write_text(OID_A + "\n")
+    heads = git_dir / "refs" / "heads"
+    contents = [
+        b"ref: ../outside",
+        b"ref: refs/heads/loop",
+        b"ref: /etc/passwd",
+        b"ref: " + b"a/" * 5000,
+        b"ref: refs/heads/a\0b",
+        b"\xff\xfe\xfd",
+        b"",
+        OID_A.encode() + b"\r\n",
+        b"ref:" * 1000,
+        b"ref: HEAD",
+    ]
+    for n, content in enumerate(contents):
+        (heads / "loop").write_bytes(b"ref: refs/heads/loop" if n else content)
+        (git_dir / "HEAD").write_bytes(content)
+        try:
+            await asyncio.wait_for(resolve_rev(git_dir, "HEAD"), CASE_SECONDS)
+        except CommitNotFoundError:
+            pass
+
+
+async def test_a_tag_object_that_points_at_itself_or_at_garbage_is_commit_not_found(
+    tmp_path: Any,
+) -> None:
+    from aiogit.core.repository.refs import resolve_rev
+    from aiogit.errors import CommitNotFoundError
+
+    git_dir = _git_dir(tmp_path)
+    loop = "7" * 40
+    _loose(git_dir, b"tag", b"object " + loop.encode() + b"\ntype tag\ntag t\n\nm\n", oid=loop)
+    with pytest.raises(CommitNotFoundError, match="too deep"):
+        await resolve_rev(git_dir, loop)
+    odd = "8" * 40
+    _loose(git_dir, b"tag", b"object \xff\xfe/../x\ntype commit\n\nm\n", oid=odd)
+    with pytest.raises(CommitNotFoundError, match="names no object"):
+        await resolve_rev(git_dir, odd)
+
+
+async def test_resolve_rev_with_an_abbreviation_and_corrupt_objects_around(tmp_path: Any) -> None:
+    from aiogit.core.repository.refs import resolve_rev
+    from aiogit.errors import CommitNotFoundError
+
+    git_dir = _git_dir(tmp_path)
+    oid = _loose(git_dir, b"blob", b"hello")
+    (git_dir / "objects" / "ab").mkdir()
+    (git_dir / "objects" / "ab" / "not-an-object").write_bytes(b"junk")
+    (git_dir / "objects" / "ab" / ("c" * 38)).write_bytes(b"junk")
+    assert await resolve_rev(git_dir, oid[:8]) == oid
+    with pytest.raises(CommitNotFoundError):
+        await resolve_rev(git_dir, "abc")  # fewer than four digits

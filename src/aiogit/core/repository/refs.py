@@ -59,14 +59,16 @@ def _read_packed(git_dir: Path) -> dict[str, tuple[str, str | None]]:
         if not line or line.startswith("#"):
             continue
         if line.startswith("^"):
-            if last is not None:
+            if last is not None and _FULL_RE.match(line[1:].strip()):
                 out[last] = (out[last][0], line[1:].strip())
             continue
         oid, _, ref = line.partition(" ")
         ref = ref.strip()
-        if ref:
+        if ref and _FULL_RE.match(oid.strip()):
             out[ref] = (oid.strip(), None)
             last = ref
+        else:
+            last = None  # garbage: a "^" line after it must not attach to the entry before it
     return out
 
 
@@ -152,6 +154,8 @@ async def _peel(extractor: ObjectExtractor, oid: str, peeled: str | None) -> str
             return oid
         line = data.split(b"\n", 1)[0]
         oid = line[len(b"object ") :].decode("ascii", "replace").strip()
+        if not _FULL_RE.match(oid):
+            raise _not_found(oid[:80], "a tag names no object", "the tag object is corrupt")
     raise _not_found(oid, "tag chain too deep", "the tag object points at itself or loops")
 
 
