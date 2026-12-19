@@ -88,6 +88,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `ObjectExtractor` reads an object from the repository's packs through each pack's `.idx`: it inflates that entry
+  and the chain of deltas under it from a mapped pack and keeps a 64 MiB cache of the bases it rebuilt, instead of
+  reading every pack whole and resolving every object of it in memory the first time anything was asked for.
+  `extract_object`, `checkout_commit`, `CommitGraph`, `walk_commits`, `collect_haves` and abbreviated-name lookup
+  therefore cost the objects they touch, not the size of the repository. A rebuilt object is hashed and must be the
+  one asked for; a pack with an unreadable `.idx`, or an entry that does not check out, is read the old way (all
+  packs whole), as are `extract_all_objects` and `list_objects`. `max_inflated_bytes` bounds one entry's declared
+  size and one rebuilt object in the one-at-a-time read (the whole-pack total in the whole read). Additive:
+  `ObjectExtractor.hold()`, `close()` and the context manager keep the packs mapped across many reads (nothing stays
+  mapped once a method returns, so a pack can be replaced on Windows), `pack_oids_with_prefix()`, and the new
+  `aiogit.core.repository.packstore.PackStore`. `CommitGraph` keeps the last 16384 commits it parsed, not all of them.
+- A loose object is opened directly instead of after an `exists()` call (one system call fewer per object).
 - `PackFile` maps the pack while it reads an object instead of reading the whole file into memory when it is
   opened, and `read_object` no longer copies everything after the entry (`data[pos:]`) to inflate it: it feeds
   the decompressor in chunks. Nothing stays mapped between calls, so the pack can be deleted or replaced at any

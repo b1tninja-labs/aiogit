@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import struct
 from pathlib import Path
 
 import pytest
@@ -226,3 +227,237 @@ def test_a_pack_file_leaves_nothing_mapped_between_reads_and_releases_on_close(
     assert not held._mapped.held
     path.unlink()
     path.with_suffix(".idx").unlink()
+
+
+# --------------------------------------------------------------------------
+# ObjectExtractor: one object through the index, not every object of every pack
+# --------------------------------------------------------------------------
+
+
+def _hdr(code: int, size: int) -> bytes:
+    first = (code << 4) | (size & 0x0F)
+    size >>= 4
+    out = bytearray()
+    while size:
+        out.append(first | 0x80)
+        first = size & 0x7F
+        size >>= 7
+    out.append(first)
+    return bytes(out)
+
+
+def _varint(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        low = n & 0x7F
+        n >>= 7
+        out.append(low | (0x80 if n else 0))
+        if not n:
+            return bytes(out)
+
+
+def _append_delta(base: bytes, tail: bytes) -> bytes:
+    """A git delta: copy all of ``base`` (it is under 64 KiB), then insert ``tail`` (under 128 bytes)."""
+    copy = bytes([0x80 | 0x10 | 0x20]) + len(base).to_bytes(2, "little") if base else b""
+    return _varint(len(base)) + _varint(len(base) + len(tail)) + copy + bytes([len(tail)]) + tail
+
+
+def _neg(distance: int) -> bytes:
+    out = [distance & 0x7F]
+    distance >>= 7
+    while distance:
+        distance -= 1
+        out.append(0x80 | (distance & 0x7F))
+        distance >>= 7
+    return bytes(reversed(out))
+
+
+def _repo_with_deltas(
+    tmp_path: Path, chains: int = 3, depth: int = 6
+) -> tuple[Path, dict[str, bytes]]:
+    """A repository whose one pack holds blobs as plain entries, OFS_DELTA chains and one REF_DELTA."""
+    import zlib
+
+    from aiogit.core.repository.fetch import build_pack_index
+
+    body = bytearray(b"PACK" + struct.pack(">II", 2, chains * depth + 1))
+    wanted: dict[str, bytes] = {}
+
+    def oid_of(data: bytes) -> str:
+        return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+    for c in range(chains):
+        prev = b"base %d\n" % c * 30
+        prev_at = len(body)
+        body += _hdr(3, len(prev)) + zlib.compress(prev)
+        wanted[oid_of(prev)] = prev
+        for d in range(1, depth):
+            tail = b"link %d.%d\n" % (c, d)
+            data = prev + tail
+            delta = _append_delta(prev, tail)
+            at = len(body)
+            body += _hdr(6, len(delta)) + _neg(at - prev_at) + zlib.compress(delta)
+            wanted[oid_of(data)] = data
+            prev, prev_at = data, at
+    anchor = b"anchor\n" * 10
+    anchor_oid = oid_of(anchor)
+    # the last entry is a REF_DELTA on a blob stored earlier in the pack: the first chain's base
+    first = next(iter(wanted.values()))
+    tail = b"by name\n"
+    delta = _append_delta(first, tail)
+    body += _hdr(7, len(delta)) + bytes.fromhex(oid_of(first)) + zlib.compress(delta)
+    wanted[oid_of(first + tail)] = first + tail
+    assert anchor_oid not in wanted
+    pack = bytes(body) + hashlib.sha1(bytes(body)).digest()
+    pack_dir = tmp_path / ".git" / "objects" / "pack"
+    pack_dir.mkdir(parents=True)
+    (pack_dir / "pack-d.pack").write_bytes(pack)
+    (pack_dir / "pack-d.idx").write_bytes(build_pack_index(pack))
+    return tmp_path / ".git", wanted
+
+
+async def test_the_extractor_reads_deltas_through_the_index_without_resolving_the_pack(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aiogit.core.repository import fetch
+    from aiogit.core.repository.checkout import ObjectExtractor
+
+    git_dir, wanted = _repo_with_deltas(tmp_path)
+    assert len(wanted) == 19
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        raise AssertionError("the whole pack was resolved to read one object")
+
+    monkeypatch.setattr(fetch.ObjectSet, "from_packs", forbidden)
+    extractor = ObjectExtractor(git_dir)
+    for oid, body in wanted.items():
+        assert await extractor.extract_object(oid) == body
+    assert await extractor.extract_object("0" * 40) is None
+
+
+async def test_an_index_that_points_at_the_wrong_entry_falls_back_to_reading_the_pack(
+    tmp_path: Path,
+) -> None:
+    from aiogit.core.repository.checkout import ObjectExtractor
+
+    git_dir, wanted = _repo_with_deltas(tmp_path, chains=2, depth=3)
+    idx_path = next((git_dir / "objects" / "pack").glob("*.idx"))
+    data = bytearray(idx_path.read_bytes())
+    count = struct.unpack(">I", data[8 + 255 * 4 : 8 + 256 * 4])[0]
+    offsets_at = 8 + 256 * 4 + count * 24
+    first, second = (
+        bytes(data[offsets_at : offsets_at + 4]),
+        bytes(data[offsets_at + 4 : offsets_at + 8]),
+    )
+    data[offsets_at : offsets_at + 4], data[offsets_at + 4 : offsets_at + 8] = second, first
+    idx_path.write_bytes(bytes(data))
+    extractor = ObjectExtractor(git_dir)
+    for oid, body in wanted.items():
+        assert await extractor.extract_object(oid) == body
+
+
+async def test_an_extractor_cap_refuses_one_object_that_is_too_large_in_a_pack(
+    tmp_path: Path,
+) -> None:
+    from aiogit.core.repository.checkout import ObjectExtractor
+    from aiogit.errors import SizeLimitError
+
+    git_dir, wanted = _repo_with_deltas(tmp_path, chains=1, depth=4)
+    biggest = max(wanted, key=lambda o: len(wanted[o]))
+    smallest = min(wanted, key=lambda o: len(wanted[o]))
+    capped = ObjectExtractor(git_dir, max_inflated_bytes=len(wanted[smallest]) + 5)
+    assert await capped.extract_object(smallest) == wanted[smallest]
+    with pytest.raises(SizeLimitError):
+        await capped.extract_object(biggest)
+
+
+async def test_no_pack_stays_mapped_after_a_read_unless_the_extractor_is_held(
+    tmp_path: Path,
+) -> None:
+    from aiogit.core.repository.checkout import ObjectExtractor
+
+    git_dir, wanted = _repo_with_deltas(tmp_path)
+    pack = next((git_dir / "objects" / "pack").glob("*.pack"))
+    first, other, last = list(wanted)[0], list(wanted)[8], list(wanted)[-1]
+    oid = first
+    extractor = ObjectExtractor(git_dir)
+    assert await extractor.extract_object(oid) == wanted[oid]
+    pack.write_bytes(pack.read_bytes())  # a mapped file cannot be rewritten on Windows
+    with extractor:
+        assert await extractor.extract_object(other) == wanted[other]
+        assert extractor._store.packs()[0].mapped.held  # type: ignore[index]
+    assert not extractor._store.packs()[0].mapped.held  # type: ignore[index]
+    pack.write_bytes(pack.read_bytes())
+    with extractor.hold():
+        assert await extractor.extract_object(last) == wanted[last]
+    extractor.close()
+    pack.unlink()
+    pack.with_suffix(".idx").unlink()
+
+
+async def test_a_checkout_and_a_walk_leave_no_pack_mapped(tmp_path: Path) -> None:
+    import sys
+    import zlib
+
+    sys.path.insert(0, str(Path(__file__).parent))
+    import packfab
+
+    from aiogit.core.repository.checkout import ObjectExtractor
+    from aiogit.core.repository.fetch import build_pack_index
+    from aiogit.core.repository.graph import CommitGraph
+
+    repo = packfab.Repo()
+    pack = packfab.pack_of(
+        [
+            ("commit", repo._objects["commit"]),
+            ("tree", repo._objects["tree"]),
+            ("blob", repo.first),
+            ("blob", repo.second),
+        ]
+    )
+    git_dir = tmp_path / ".git"
+    pack_dir = git_dir / "objects" / "pack"
+    pack_dir.mkdir(parents=True)
+    pack_path = pack_dir / "pack-c.pack"
+    pack_path.write_bytes(pack)
+    pack_path.with_suffix(".idx").write_bytes(build_pack_index(pack))
+    assert zlib.crc32(pack)
+
+    extractor = ObjectExtractor(git_dir)
+    await extractor.checkout_commit(repo.commit_oid, tmp_path)
+    assert (tmp_path / "a.txt").read_bytes() == repo.first
+    pack_path.write_bytes(pack)  # would fail on Windows if the checkout left the pack mapped
+    graph = CommitGraph(git_dir)
+    assert [c.oid async for c in graph.walk([repo.commit_oid])] == [repo.commit_oid]
+    pack_path.write_bytes(pack)
+    walker = graph.walk([repo.commit_oid])
+    assert (await walker.__anext__()).oid == repo.commit_oid
+    await walker.aclose()
+    pack_path.write_bytes(pack)
+
+
+async def test_a_commit_graph_keeps_a_bounded_number_of_commits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import zlib
+
+    from aiogit.core.repository import graph as graph_module
+    from aiogit.core.repository.graph import CommitGraph
+
+    git_dir = tmp_path / ".git"
+    parent = None
+    oids = []
+    for i in range(200):
+        text = f"tree {'0' * 40}\n" + (f"parent {parent}\n" if parent else "")
+        text += f"author a <a@x> {i} +0000\ncommitter a <a@x> {i} +0000\n\nm{i}\n"
+        raw = b"commit %d\0" % len(text) + text.encode()
+        parent = hashlib.sha1(raw).hexdigest()
+        path = git_dir / "objects" / parent[:2] / parent[2:]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(zlib.compress(raw))
+        oids.append(parent)
+    monkeypatch.setattr(graph_module, "_CACHE_COMMITS", 20)
+    graph = CommitGraph(git_dir)
+    walked = [c.oid async for c in graph.walk([oids[-1]])]
+    assert walked == oids[::-1]
+    assert len(graph._cache) <= 20

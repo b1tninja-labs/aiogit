@@ -110,11 +110,7 @@ def _unique_prefix(extractor: ObjectExtractor, prefix: str) -> list[str]:
             full = prefix[:2] + entry.name
             if full.startswith(prefix) and _FULL_RE.match(full):
                 found.add(full)
-    for object_set in extractor._pack_sets():
-        for key in object_set.objects:
-            hexid = key.hex()
-            if hexid.startswith(prefix):
-                found.add(hexid)
+    found.update(extractor.pack_oids_with_prefix(prefix))
     return sorted(found)
 
 
