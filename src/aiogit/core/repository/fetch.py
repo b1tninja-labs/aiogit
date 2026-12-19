@@ -100,7 +100,7 @@ class ObjectSet:
                     continue
                 set_.add(pi, entry.offset, entry.obj_type, entry.data)
 
-        # Then resolve deltas, repeating passes until nothing new resolves.
+        # Then resolve deltas, each as soon as its base exists.
         #
         # One pass in offset order is not enough. An OFS_DELTA's base is at a
         # lower offset, so a chain resolves in one pass -- but a REF_DELTA's
@@ -108,33 +108,48 @@ class ObjectSet:
         # pack, so a single sweep leaves those entries unresolved and they are
         # simply skipped. That is how 58 objects ended up with a body that
         # hashed to something git did not expect.
-        progress = True
-        while progress:
-            progress = False
-            for pi, entries in enumerate(all_entries):
-                for entry in _resolve_order(entries):
-                    if (pi, entry.offset) in set_.resolved:
-                        continue
-                    if entry.obj_type not in (OBJ_OFS_DELTA, OBJ_REF_DELTA):
-                        continue
+        #
+        # Sweeping again until nothing changes fixes that but costs one full
+        # sweep per link of a chain stored back to front: a hostile pack of n
+        # such REF_DELTAs took n*n steps. So an entry whose base is missing waits
+        # under the base's name and is released when that base is added.
+        ready: list[tuple[int, _PackEntry]] = []
+        waiting: dict[tuple[int, int] | bytes, list[tuple[int, _PackEntry]]] = {}
+        for pi, entries in enumerate(all_entries):
+            for entry in _resolve_order(entries):
+                if entry.obj_type not in (OBJ_OFS_DELTA, OBJ_REF_DELTA):
+                    continue
+                if set_.base_for(pi, entry) is not None:
+                    ready.append((pi, entry))
+                elif entry.obj_type == OBJ_OFS_DELTA:
+                    if entry.base_offset is not None:
+                        waiting.setdefault((pi, entry.base_offset), []).append((pi, entry))
+                elif entry.base_oid is not None:
+                    waiting.setdefault(entry.base_oid, []).append((pi, entry))
 
-                    base = set_.base_for(pi, entry)
-                    if base is None:
-                        continue
-
-                    base_type, base_body = base
-                    raw = _apply_delta(base_body, entry.data)
-                    set_.add(pi, entry.offset, base_type, raw)
-                    progress = True
+        while ready:
+            pi, entry = ready.pop()
+            if (pi, entry.offset) in set_.resolved:
+                continue
+            base = set_.base_for(pi, entry)
+            if base is None:
+                continue
+            base_type, base_body = base
+            oid = set_.add(pi, entry.offset, base_type, _apply_delta(base_body, entry.data))
+            ready.extend(waiting.pop((pi, entry.offset), ()))
+            ready.extend(waiting.pop(oid, ()))
 
         return set_
 
-    def add(self, pi: int, offset: int, obj_type: int, body: bytes) -> None:
+    def add(self, pi: int, offset: int, obj_type: int, body: bytes) -> bytes:
+        """Record a reconstructed entry and return its object id."""
         self.resolved[(pi, offset)] = (obj_type, body)
         # An OID names exactly one object, so whichever reconstruction produced
         # it is authoritative. setdefault keeps the first, which is fine because
         # resolution now happens in dependency order.
-        self.objects.setdefault(_hash_object(_git_type(obj_type), body), (obj_type, body))
+        oid = _hash_object(_git_type(obj_type), body)
+        self.objects.setdefault(oid, (obj_type, body))
+        return oid
 
     def base_for(self, pi: int, entry: _PackEntry) -> tuple[int, bytes] | None:
         """Look up the base object an entry deltas against."""

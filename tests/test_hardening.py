@@ -481,3 +481,61 @@ def test_mutated_delta_only_raises_aiogit_errors(seed: int) -> None:
     assert _apply(base, valid) == base + b"ABCDEFG"
     for damaged in mutations(valid, seed, 300):
         only_aiogit(lambda: _apply(base, damaged))
+
+
+def _reversed_ref_delta_chain(links: int) -> tuple[bytes, bytes]:
+    """A pack whose REF_DELTA chain is stored back to front (every base after its dependant); and the last object."""
+    import hashlib
+    import zlib
+
+    def oid(body: bytes) -> bytes:
+        return hashlib.sha1(b"blob %d\0" % len(body) + body).digest()
+
+    objects = [b"seed"]
+    for _ in range(links):
+        objects.append(objects[-1] + b"x")
+    entries = []
+    for k in range(links, 0, -1):
+        base, tail = objects[k - 1], b"x"
+        delta = _varint(len(base)) + _varint(len(base) + 1)
+        delta += bytes([0x80 | 0x10 | 0x20, len(base) & 0xFF, len(base) >> 8]) + bytes([1]) + tail
+        entries.append(_size_header(7, len(delta)) + oid(base) + zlib.compress(delta))
+    entries.append(_size_header(3, len(objects[0])) + zlib.compress(objects[0]))
+    return _seal(entries), objects[-1]
+
+
+def test_a_back_to_front_ref_delta_chain_resolves_in_linear_time() -> None:
+    import hashlib
+
+    from aiogit.core.repository.fetch import ObjectSet
+
+    links = 12000  # a sweep per link took about 40 seconds here
+    pack, last = _reversed_ref_delta_chain(links)
+    result = bounded(lambda: ObjectSet.from_packs([pack]), seconds=10)
+    assert len(result.objects) == links + 1
+    assert hashlib.sha1(b"blob %d\0" % len(last) + last).digest() in result.objects
+
+
+def test_ref_deltas_that_name_each_other_never_resolve_and_do_not_loop() -> None:
+    import zlib
+
+    from aiogit.core.repository.fetch import ObjectSet, build_pack_index
+    from aiogit.errors import ThinPackError
+
+    delta = _varint(0) + _varint(0)
+    first = _size_header(7, len(delta)) + b"\x11" * 20 + zlib.compress(delta)
+    pack = _seal([first, first])
+    assert bounded(lambda: ObjectSet.from_packs([pack])).objects == {}
+    with pytest.raises(ThinPackError):
+        build_pack_index(pack)
+
+
+def test_an_ofs_delta_pointing_outside_the_pack_never_resolves() -> None:
+    import zlib
+
+    from aiogit.core.repository.fetch import ObjectSet
+
+    delta = _varint(0) + _varint(0)
+    for distance in (0, 12, 10**9):
+        entry = _size_header(6, len(delta)) + _ofs(distance) + zlib.compress(delta)
+        assert bounded(lambda: ObjectSet.from_packs([_seal([entry])])).objects == {}
