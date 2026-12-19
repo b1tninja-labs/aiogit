@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `NativePackStore.save` and `build_pack_index` verify the pack's trailing hash (SHA-1 or SHA-256 by the
+  repository's object format) and raise `CorruptDataError` on a mismatch; nothing is written for a bad pack.
+  `verify_pack_trailer(pack, algo)` is the shared check.
+
 ## [0.3.0] - 2026-12-19
 
 ### Added

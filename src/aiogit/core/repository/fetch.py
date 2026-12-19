@@ -51,6 +51,7 @@ __all__ = [
     "missing_delta_bases",
     "pack_checksum",
     "store_loose_objects",
+    "verify_pack_trailer",
 ]
 
 
@@ -195,6 +196,8 @@ def build_pack_index(
     ``algo`` is the object format of the pack (``sha1`` or ``sha256``); by default the set's, else ``sha1``.
     """
     algo = algo or (object_set.algo if object_set is not None else DEFAULT_FORMAT)
+    if pack_data[:4] == b"PACK":
+        verify_pack_trailer(pack_data, algo)
     entries = _walk_pack_entries(pack_data, algo)
 
     if not entries:
@@ -560,6 +563,24 @@ def pack_checksum(pack_data: bytes, algo: str = DEFAULT_FORMAT) -> bytes:
     return _digest(algo, pack_data[: -raw_len(algo)])
 
 
+def verify_pack_trailer(pack_data: bytes, algo: str = DEFAULT_FORMAT) -> None:
+    """Raise :class:`CorruptDataError` unless the pack's trailing hash matches its content.
+
+    A pack ends with the hash (SHA-1, or SHA-256 for a ``sha256`` repository) of every byte before it, so a
+    pack that was cut short, flipped in transit or altered afterwards no longer agrees with its own trailer.
+    """
+    width = raw_len(algo)
+    if len(pack_data) < 12 + width:
+        raise CorruptDataError(
+            f"truncated pack: {len(pack_data)} bytes cannot hold a header and a {width}-byte {algo} trailer"
+        )
+    if pack_checksum(pack_data, algo) != pack_data[-width:]:
+        raise CorruptDataError(
+            f"the pack fails its trailing {algo} checksum; it is corrupt or truncated. "
+            "hint: fetch it again"
+        )
+
+
 class NativePackStore:
     """Writes fetched packs and their indexes into a repository."""
 
@@ -591,6 +612,11 @@ class NativePackStore:
             raise CorruptDataError("refusing to save data that is not a pack file")
 
         all_packs = [pack_data] + [p for p in (extra_packs or ()) if p]
+
+        # Nothing is written for a pack whose trailing hash does not match its content.
+        for pack in all_packs:
+            if pack[:4] == b"PACK":
+                verify_pack_trailer(pack, self.algo)
 
         # Write every pack before indexing any of them.
         for pack in all_packs:
