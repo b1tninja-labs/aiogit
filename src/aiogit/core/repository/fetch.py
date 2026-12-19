@@ -399,42 +399,63 @@ def _apply_delta(base: bytes, delta: bytes) -> bytes:
             f"delta was made against a {src_size}-byte base but the base is {len(base)} bytes"
         )
 
-    out = bytearray()
-    while pos < len(delta):
-        cmd = delta[pos]
-        pos += 1
+    # Every opcode is at least one byte and yields at most 0x10000, so a larger declared target is a lie
+    # that would otherwise only be caught after the output was built.
+    if target_size > len(delta) * 0x10000:
+        raise CorruptDataError(
+            f"a {len(delta)}-byte delta cannot produce the {target_size} bytes it declares"
+        )
 
-        if cmd & 0x80:
-            # Copy from base. The operand bytes are little-endian, and each
-            # byte's weight is fixed by the *bit* index that selected it, not by
-            # how many bytes were consumed before it. That distinction matters
-            # whenever the opcode's bits are not contiguous: 0x95 selects bits
-            # 0 and 2, so the second byte is worth 1<<16, not 1<<8.
-            #
-            # Shifting per byte consumed instead gives a smaller offset and a
-            # silently wrong reconstruction -- the output length still matches
-            # the delta's target size, so nothing looks obviously broken.
-            # Confirmed against the server: for opcode 0x95 the per-bit reading
-            # yields an object the repository contains, and the per-byte reading
-            # yields one it does not.
-            offset = 0
-            for i in range(4):
-                if cmd & (1 << i):
-                    offset |= delta[pos] << (8 * i)
-                    pos += 1
-            size = 0
-            for i in range(3):
-                if cmd & (1 << (4 + i)):
-                    size |= delta[pos] << (8 * i)
-                    pos += 1
-            if size == 0:
-                size = 0x10000
-            out.extend(base[offset : offset + size])
-        elif cmd:
-            # Insert literal.
-            out.extend(delta[pos : pos + cmd])
-            pos += cmd
-        # cmd == 0 is reserved.
+    out = bytearray()
+    try:
+        while pos < len(delta):
+            cmd = delta[pos]
+            pos += 1
+
+            if cmd & 0x80:
+                # Copy from base. The operand bytes are little-endian, and each
+                # byte's weight is fixed by the *bit* index that selected it, not by
+                # how many bytes were consumed before it. That distinction matters
+                # whenever the opcode's bits are not contiguous: 0x95 selects bits
+                # 0 and 2, so the second byte is worth 1<<16, not 1<<8.
+                #
+                # Shifting per byte consumed instead gives a smaller offset and a
+                # silently wrong reconstruction -- the output length still matches
+                # the delta's target size, so nothing looks obviously broken.
+                # Confirmed against the server: for opcode 0x95 the per-bit reading
+                # yields an object the repository contains, and the per-byte reading
+                # yields one it does not.
+                offset = 0
+                for i in range(4):
+                    if cmd & (1 << i):
+                        offset |= delta[pos] << (8 * i)
+                        pos += 1
+                size = 0
+                for i in range(3):
+                    if cmd & (1 << (4 + i)):
+                        size |= delta[pos] << (8 * i)
+                        pos += 1
+                if size == 0:
+                    size = 0x10000
+                if offset + size > len(base):
+                    raise CorruptDataError(
+                        f"a delta copies bytes {offset}..{offset + size} of a {len(base)}-byte base"
+                    )
+                out.extend(base[offset : offset + size])
+            elif cmd:
+                # Insert literal.
+                if pos + cmd > len(delta):
+                    raise CorruptDataError("a delta inserts more bytes than it holds")
+                out.extend(delta[pos : pos + cmd])
+                pos += cmd
+            else:
+                raise CorruptDataError("a delta uses the reserved opcode 0")
+            if len(out) > target_size:
+                raise CorruptDataError(
+                    f"delta produces more than the {target_size} bytes it declares"
+                )
+    except IndexError:
+        raise CorruptDataError("a delta ends in the middle of an instruction") from None
 
     if len(out) != target_size:
         raise CorruptDataError(
@@ -447,6 +468,8 @@ def _read_varint(data: bytes, pos: int) -> tuple[int, int]:
     value = 0
     shift = 0
     while True:
+        if pos >= len(data):
+            raise CorruptDataError("a delta ends in the middle of a size")
         byte = data[pos]
         pos += 1
         value |= (byte & 0x7F) << shift

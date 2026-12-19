@@ -416,3 +416,68 @@ def test_mutated_pack_only_raises_aiogit_errors(seed: int) -> None:
     for damaged in mutations(_pack_with_deltas(), seed, 120):
         only_aiogit(lambda: ObjectSet.from_packs([damaged]))
         only_aiogit(lambda: build_pack_index(damaged))
+
+
+# --------------------------------------------------------------------------
+# deltas
+# --------------------------------------------------------------------------
+
+
+def _apply(base: bytes, delta: bytes) -> bytes:
+    from aiogit.core.repository.fetch import _apply_delta
+
+    return _apply_delta(base, delta)
+
+
+def test_a_delta_declaring_a_two_to_the_forty_target_is_refused_without_allocating_it() -> None:
+    import tracemalloc
+
+    base = b"hello"
+    delta = _varint(len(base)) + _varint(2**40) + bytes([0x80])  # one copy of the whole base
+    tracemalloc.start()
+    try:
+        with pytest.raises(CorruptDataError, match="cannot produce"):
+            bounded(lambda: _apply(base, delta))
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 1024 * 1024
+
+
+def test_a_delta_producing_more_than_its_target_stops_early() -> None:
+    base = b"x" * 0x10000
+    delta = _varint(len(base)) + _varint(10) + bytes([0x80]) * 3
+    with pytest.raises(CorruptDataError, match="more than"):
+        _apply(base, delta)
+
+
+@pytest.mark.parametrize(
+    "delta",
+    [
+        b"",  # no source size
+        b"\x05",  # no target size
+        b"\x05\x80",  # a size that never ends
+        b"\x05\x05\x90",  # a copy opcode whose size byte is missing
+        b"\x05\x05\x81",  # a copy opcode whose offset byte is missing
+        b"\x05\x05\x00",  # the reserved opcode
+        b"\x05\x05\x05ab",  # an insert longer than the rest of the delta
+        b"\x05\x05\x90\x09",  # a copy past the end of the base
+        b"\x05\x05\x91\x04\x02",  # offset 4, size 2: past the end of a 5-byte base
+    ],
+)
+def test_a_malformed_delta_is_corrupt_data(delta: bytes) -> None:
+    with pytest.raises(CorruptDataError):
+        _apply(b"hello", delta)
+
+
+def test_a_well_formed_delta_still_applies() -> None:
+    assert _apply(b"hello", _delta(b"hello", b"!")) == b"hello!"
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_mutated_delta_only_raises_aiogit_errors(seed: int) -> None:
+    base = bytes(range(200))
+    valid = _varint(len(base)) + _varint(len(base) + 7) + bytes([0x80 | 0x10, 200]) + b"\x07ABCDEFG"
+    assert _apply(base, valid) == base + b"ABCDEFG"
+    for damaged in mutations(valid, seed, 300):
+        only_aiogit(lambda: _apply(base, damaged))
