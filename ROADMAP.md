@@ -23,7 +23,7 @@ Not implemented, and not close: commit, push, tag, branch creation, merge,
 See CLI.md for the full reasoning. In order:
 
 1. [x] Drop the `native_` prefix; rename `native_ops.py` to `ops.py`
-2. [x] Fix the version mismatch — both say 0.2.0
+2. [x] Fix the version mismatch — `pyproject.toml` and `__init__.py` agree (now 0.3.0; `tests/test_version.py` keeps it so)
 3. [x] Replace the bare `except Exception` with a real error taxonomy
        (`aiogit/errors.py`); every failure now has a `kind` and a message
 4. [x] Progress callbacks for `fetch_pack_set`. `clone`, `fetch` and
@@ -54,6 +54,7 @@ local repository, 11 verify failed, 12 no git binary, 13 clone-many partial.
 - [x] Bundle clone through bundle lists, exact byte budget, every branch's remote ref, v3 capabilities
       (`tests/test_bundle_lists.py`, `tests/test_bundle_apply.py`, `tests/test_bundle_uri.py`)
 - [x] Fetch and clone other branches and tags, and a remote under another name: `remote_name`, `branches`, `tags` on `fetch`/`clone`, `--remote-name`/`--branch`/`--tags` on the CLI, tips from protocol-v2 `ls-refs` (`tests/test_fetch_refs.py`)
+- [x] Commit history, bundles, session reuse, incremental fetch: released in 0.3.0 (see CHANGELOG.md)
 - [ ] Object writing, if authoring history ever becomes a goal
 - [x] Connection reuse: `GitProtocolV2Client` and `GitHTTPClient` take `session=` or `async with client:`; the capability advertisement is cached per client; `clone` and `fetch_pack_set` run over one session (`tests/test_connection_reuse.py`)
 

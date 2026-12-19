@@ -103,7 +103,7 @@ class GitHTTPClient:
         try:
             async with self._use_session() as session:
                 headers = {
-                    "User-Agent": "aiogit/0.2",
+                    "User-Agent": "aiogit/0.3",
                     **self._auth_headers(),
                 }
                 async with session.get(
@@ -145,7 +145,7 @@ class GitHTTPClient:
             session.get(
                 url,
                 params={"service": "git-upload-pack"},
-                headers={"User-Agent": "aiogit/0.2"},
+                headers={"User-Agent": "aiogit/0.3"},
                 timeout=aiohttp.ClientTimeout(total=self.timeout),
             ) as resp,
         ):

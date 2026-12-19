@@ -144,9 +144,10 @@ for `ls_remote`.
 refs = await ls_remote("https://github.com/git/git.git", timeout=10)
 ```
 
-Note that `ls_remote` swallows exceptions and returns `{}`; `clone` returns a
-failed result rather than raising. Neither propagates transport errors today —
-see CLI.md, "What the CLI forces the library to decide".
+Note that `ls_remote` swallows exceptions and returns `{}`, and `clone` returns a
+failed result (`result.success`, `result.error_kind`) rather than raising. When you
+want the exception, use `ls_remote_or_raise` and `clone_or_raise`; see CLI.md,
+"Library decisions the CLI forced".
 
 ## Cleanup
 

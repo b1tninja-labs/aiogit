@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-19
+
 ### Added
 
 - Incremental `fetch` / `fetch_or_raise`: a fetch into an existing repository sends `have` lines for the tips of
@@ -130,5 +132,6 @@ First PyPI release. Published via GitHub Actions trusted publishing.
 - Pack file parsing and delta resolution
 - Parallel batch operations
 
+[0.3.0]: https://github.com/b1tninja-labs/aiogit/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/b1tninja-labs/aiogit/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/b1tninja-labs/aiogit/releases/tag/v0.1.0

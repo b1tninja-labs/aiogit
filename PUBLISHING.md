@@ -43,7 +43,7 @@ python -m venv test_env
 # or: source test_env/bin/activate  # Unix
 
 # Install from the built wheel
-pip install dist\aiogit-0.2.0-py3-none-any.whl
+pip install dist\aiogit-0.3.0-py3-none-any.whl
 
 # Test basic functionality
 python -c "from aiogit import clone, fetch, checkout, CredentialManager; print('OK')"
@@ -67,7 +67,7 @@ Upload to Test PyPI first to verify everything works:
 python -m twine upload --repository testpypi dist\*
 
 # Test installation from Test PyPI
-pip install -i https://test.pypi.org/simple/ aiogit==0.2.0
+pip install -i https://test.pypi.org/simple/ aiogit==0.3.0
 ```
 
 ### Production PyPI
@@ -89,8 +89,8 @@ python -m twine upload dist\*
 2. **Test Installation**: `pip install aiogit`
 3. **Create Git Tag**: 
    ```bash
-   git tag -a v0.2.0 -m "Release v0.2.0"
-   git push origin v0.2.0
+   git tag -a v0.3.0 -m "Release v0.3.0"
+   git push origin v0.3.0
    ```
 4. **Create GitHub Release**: Upload the dist files to the release
 5. **Announce**: Share the release with users
@@ -103,7 +103,7 @@ We use [Semantic Versioning](https://semver.org/):
 - **MINOR**: Backwards-compatible functionality additions
 - **PATCH**: Backwards-compatible bug fixes
 
-Current version: **0.2.0**
+Current version: **0.3.0**
 
 ## Troubleshooting
 

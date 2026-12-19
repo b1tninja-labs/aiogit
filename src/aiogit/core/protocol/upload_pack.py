@@ -63,7 +63,7 @@ from .pkt_line import (
     encode_pkt,
 )
 
-AGENT = "aiogit/0.2"
+AGENT = "aiogit/0.3"
 
 # Server capabilities this client implements, sent after the 0001 delimiter.
 #

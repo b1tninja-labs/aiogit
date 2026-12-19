@@ -38,10 +38,15 @@ clean.
 - **Shallow and filtered clones** — `depth=N` and `blob:none`
 - **Thin-pack handling** — chases delta bases the server withholds, which is
   what makes large shallow clones work
-- **Incremental fetch** � `fetch` into an existing repository names the commits it
+- **Incremental fetch** — `fetch` into an existing repository names the commits it
   already holds as `have` lines, so only the new objects come back; nothing new is
   an `up_to_date` result, not an error
-- **Offline tests** � a loopback git server stands in for the remote
+- **Offline tests** — a loopback git server stands in for the remote
+- **Connection reuse** — the clients take `session=` or `async with client:`; `clone` and
+  `fetch_pack_set` run every request over one session
+- **Commit history** — `rev_list` walks a local repository; `resolve_rev` turns `HEAD`, branch, tag or
+  abbreviated-id names into object ids
+- **Bundles** — `bundle-uri` support: `clone_with_bundle`, `list_bundles`, `fetch_bundle`, `apply_bundle`
 - **Typed errors** — everything derives from `AiogitError`, each with a `kind`
 - **No API rate limits** — it is the git protocol, not the GitHub REST API
 - **Verified against real git** — tests compare against the `git` binary
@@ -199,9 +204,11 @@ aiogit verify [REPO]       # fsck, status, and a file-vs-blob sample, via the re
 
 Results go to stdout and progress to stderr. Exit codes follow the error `kind`
 (3 configuration, 4 transport, 5 not-found, 6 server, 7 protocol, 8 filter not
-supported, 9 size limit, 10 local repository, 11 verify failed, 13 `clone-many`
-partial); `--help` on each command lists its options. `verify` is the only
-command that runs `git`.
+supported, 9 size limit, 10 local repository, 11 verify failed, 12 `verify` found no
+`git` binary, 13 `clone-many` partial); `--help` on each command lists its options
+(`-q`, `--timeout`, `--token` and `--no-auto-token` are not repeated above). `verify` is the
+only command that runs `git`. There is no `checkout` or `log` command; those are library
+functions. See CLI.md.
 
 ## Limitations
 
@@ -232,18 +239,21 @@ Requires Python 3.10+ and `aiohttp`.
 ## Documentation
 
 - `examples/README.md` — working snippets for every public function
-- `CLI.md` — the CLI, and the library decisions it forced
+- `CLI.md` — the CLI, its exit codes, and the library decisions it forced
+- `ARCHITECTURE.md` — the package layout and the behaviour worth knowing before changing it
+- `CHANGELOG.md` — what changed in each release
 - `ROADMAP.md` — current status, verified against the test suite
 
 ## Tests
 
 ```bash
 python -m pytest                 # offline; see Testing below
-python verify_large.py           # clone git/git, check with real git
+python verify_large.py           # clone git/git, check with real git (network)
 ```
 
 `verify_large.py` is the more meaningful of the two: it does not trust
-aiogit's own consistency, it asks `git` whether the result is sound.
+aiogit's own consistency, it asks `git` whether the result is sound (it clones from GitHub, so it needs the network).
+
 ## Testing
 
 The default run is offline: `python -m pytest` contacts no real host. Tests that need a remote clone, fetch
