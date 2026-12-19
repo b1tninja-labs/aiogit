@@ -41,6 +41,9 @@ DEFAULT_MAX_DOWNLOAD_BYTES: int | None = None
 DEFAULT_MAX_LIST_LINES = 2_000_000
 DEFAULT_MAX_LIST_TEXT_BYTES = 128 * 1024**2
 DEFAULT_MAX_LIST_LINE_BYTES = 16 * 1024
+# A bundle's text header (refs, prerequisites and capabilities): lines, and bytes of one line.
+DEFAULT_MAX_HEADER_LINES = 1_000_000
+DEFAULT_MAX_HEADER_LINE_BYTES = 16 * 1024
 _OID_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 
 
@@ -195,10 +198,17 @@ def _bundle_oid(oid: str, line: str) -> str:
     return oid
 
 
-def parse_bundle_header(data: bytes) -> tuple[int, dict[str, str], dict[str, str], list[str], int]:
+def parse_bundle_header(
+    data: bytes,
+    *,
+    max_lines: int | None = DEFAULT_MAX_HEADER_LINES,
+    max_line_bytes: int | None = DEFAULT_MAX_HEADER_LINE_BYTES,
+) -> tuple[int, dict[str, str], dict[str, str], list[str], int]:
     """Parse a bundle's text header: ``(version, capabilities, refs, prerequisites, offset_of_the_pack)``.
 
-    Raises :class:`ProtocolError` if the signature is not a v2 or v3 bundle or the header never ends.
+    Raises :class:`ProtocolError` if the signature is not a v2 or v3 bundle or the header never ends. A header of
+    more than ``max_lines`` lines (1,000,000 by default; capabilities, prerequisites and refs together) or with a
+    line over ``max_line_bytes`` (16 KiB) raises :class:`SizeLimitError`; ``None`` lifts a bound.
     """
     if data.startswith(_BUNDLE_V2):
         version, pos = 2, len(_BUNDLE_V2)
@@ -211,10 +221,18 @@ def parse_bundle_header(data: bytes) -> tuple[int, dict[str, str], dict[str, str
     capabilities: dict[str, str] = {}
     refs: dict[str, str] = {}
     prerequisites: list[str] = []
+    number = 0
     while True:
         end = data.find(b"\n", pos)
         if end < 0:
             raise ProtocolError("the bundle header is not terminated by a blank line")
+        number += 1
+        if max_lines is not None and number > max_lines and end > pos:
+            raise SizeLimitError(f"the bundle header has more than the {max_lines} lines allowed")
+        if max_line_bytes is not None and end - pos > max_line_bytes:
+            raise SizeLimitError(
+                f"line {number} of the bundle header is {end - pos} bytes, over the {max_line_bytes} allowed"
+            )
         line = data[pos:end].decode("utf-8", "replace")
         pos = end + 1
         if line == "":
@@ -229,9 +247,16 @@ def parse_bundle_header(data: bytes) -> tuple[int, dict[str, str], dict[str, str
             refs[name] = _bundle_oid(oid, line)
 
 
-def parse_bundle(data: bytes) -> Bundle:
-    """Parse a whole bundle file already in memory."""
-    version, capabilities, refs, prerequisites, offset = parse_bundle_header(data)
+def parse_bundle(
+    data: bytes,
+    *,
+    max_header_lines: int | None = DEFAULT_MAX_HEADER_LINES,
+    max_header_line_bytes: int | None = DEFAULT_MAX_HEADER_LINE_BYTES,
+) -> Bundle:
+    """Parse a whole bundle file already in memory; the header bounds are those of :func:`parse_bundle_header`."""
+    version, capabilities, refs, prerequisites, offset = parse_bundle_header(
+        data, max_lines=max_header_lines, max_line_bytes=max_header_line_bytes
+    )
     pack = data[offset:]
     if not pack.startswith(b"PACK"):
         raise ProtocolError("the bundle has no pack after its header")

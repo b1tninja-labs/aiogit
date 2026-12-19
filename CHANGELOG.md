@@ -31,6 +31,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `parse_bundle_header` (and `parse_bundle`, `fetch_bundle`, `fetch_bundle_or_list`) read a bundle's text header
+  without a bound: millions of ref lines, or one line of megabytes, were all held. A header over 1,000,000 lines
+  (`DEFAULT_MAX_HEADER_LINES`) or with a line over 16 KiB (`DEFAULT_MAX_HEADER_LINE_BYTES`; refs, prerequisites and
+  capabilities alike) is `SizeLimitError`. Keyword-only `max_lines=` / `max_line_bytes=` on `parse_bundle_header`
+  and `max_header_lines=` / `max_header_line_bytes=` on `parse_bundle`; `None` lifts a bound. The pack is still
+  not bounded.
 - `fetch_bundle_or_list` with `max_bundle_bytes=None` refused a bundle over 1 MB from its `Content-Length` (the early
   check used `max_list_bytes`) while the streaming check let it through. A bundle is now bounded only by
   `max_bytes`, `max_bundle_bytes` and `max_download_bytes` (`None` is no bound), a list file only by `max_bytes`

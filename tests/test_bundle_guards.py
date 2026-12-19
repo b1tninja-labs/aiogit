@@ -189,3 +189,41 @@ async def test_a_list_over_the_list_limit_is_refused_and_one_under_a_raised_limi
         # a list is not helped by a generous bundle bound
         with pytest.raises(SizeLimitError):
             await fetch_bundle_or_list(uri, max_bundle_bytes=None, max_list_bytes=1_000_000)
+
+
+def test_a_bundle_header_with_too_many_lines_or_a_line_too_long_is_refused() -> None:
+    from aiogit.core.protocol.bundle import parse_bundle, parse_bundle_header
+
+    magic = b"# v2 git bundle\n"
+    refs = b"".join(f"{OID} refs/heads/b{i}\n".encode() for i in range(50))
+    data = magic + refs + b"\n" + PACK
+    assert len(parse_bundle_header(data)[2]) == 50
+    with pytest.raises(SizeLimitError, match="more than the 49 lines"):
+        parse_bundle_header(data, max_lines=49)
+    assert len(parse_bundle_header(data, max_lines=50)[2]) == 50
+    assert len(parse_bundle_header(data, max_lines=None)[2]) == 50
+
+    prereqs = magic + b"".join(f"-{OID} c{i}\n".encode() for i in range(10)) + b"\n" + PACK
+    with pytest.raises(SizeLimitError, match="more than the 9 lines"):
+        parse_bundle_header(prereqs, max_lines=9)
+
+    long_ref = magic + f"{OID} refs/heads/{'x' * 20_000}\n\n".encode() + PACK
+    with pytest.raises(SizeLimitError, match="line 1 of the bundle header"):
+        parse_bundle_header(long_ref)
+    with pytest.raises(SizeLimitError, match="line 1 of the bundle header"):
+        parse_bundle(long_ref)
+    assert len(parse_bundle_header(long_ref, max_line_bytes=None)[2]) == 1
+    long_prereq = magic + f"-{OID} {'y' * 20_000}\n\n".encode() + PACK
+    with pytest.raises(SizeLimitError, match="line 1 of the bundle header"):
+        parse_bundle_header(long_prereq)
+    with pytest.raises(ProtocolError, match="not terminated"):
+        parse_bundle_header(magic + f"{OID} refs/heads/m".encode())
+
+
+async def test_a_downloaded_bundle_with_an_endless_ref_line_is_refused_while_parsing() -> None:
+    body = b"# v2 git bundle\n" + f"{OID} refs/heads/{'x' * 20_000}\n\n".encode() + PACK
+    async with serve(_static(body, [])) as server:
+        with pytest.raises(SizeLimitError, match="bundle header"):
+            await fetch_bundle(_url(server, "/b"))
+        with pytest.raises(SizeLimitError, match="bundle header"):
+            await fetch_bundle_or_list(_url(server, "/b"))
