@@ -103,6 +103,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `GhCliSource`: the `timeout` could be outlived. `subprocess.run` kills only the direct child and then waits for
+  its pipes to close, so a grandchild that held them (a wrapper script, an auth helper `gh` started) kept the
+  caller waiting well past it. `gh auth token` and `gh --version` now run under `Popen` with
+  `communicate(timeout)`, and on a timeout the whole process tree is killed (`taskkill /T /F` on Windows; a new
+  session and `killpg` elsewhere). Output that is not UTF-8 is decoded with replacement and so yields no token,
+  as before.
+
 - `parse_bundle_header` (and `parse_bundle`, `fetch_bundle`, `fetch_bundle_or_list`) read a bundle's text header
   without a bound: millions of ref lines, or one line of megabytes, were all held. A header over 1,000,000 lines
   (`DEFAULT_MAX_HEADER_LINES`) or with a line over 16 KiB (`DEFAULT_MAX_HEADER_LINE_BYTES`; refs, prerequisites and

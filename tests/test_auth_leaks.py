@@ -158,4 +158,6 @@ def test_the_credential_code_reads_no_files_and_starts_no_shell() -> None:
             "Path(",
             "netrc",
         ):
-            assert needle not in text.replace("`open(`", ""), f"{path.name} contains {needle}"
+            assert needle not in text.replace("`open(`", "").replace("Popen(", ""), (
+                f"{path.name} contains {needle}"
+            )

@@ -114,7 +114,7 @@ def test_gh_cli_source_returns_none_or_a_clean_token_for_any_output(
             stderr="",
         )
 
-    monkeypatch.setattr(gh_cli.subprocess, "run", run)
+    monkeypatch.setattr(gh_cli, "_run_gh", run)
     source = GhCliSource()
     for _ in range(200):
         token = source.get_token("github.com")

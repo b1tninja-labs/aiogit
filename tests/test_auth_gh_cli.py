@@ -1,12 +1,14 @@
 """``GhCliSource`` against a missing, failing, hanging or hostile ``gh``.
 
 Nothing here runs the real ``gh``: ``PATH`` is an empty temporary directory, a fake ``gh`` is a script in it
-(POSIX only), and the rest replace ``subprocess.run`` in the source's module.
+(POSIX only), and the rest replace ``_run_gh`` (or ``Popen``) in the source's module.
 """
 
 from __future__ import annotations
 
+import os
 import subprocess
+import sys
 import time
 from typing import Any
 
@@ -47,30 +49,28 @@ def test_a_failure_to_run_gh_degrades_to_none(
     def run(*args: Any, **kwargs: Any) -> Any:
         raise error
 
-    monkeypatch.setattr(gh_cli.subprocess, "run", run)
+    monkeypatch.setattr(gh_cli, "_run_gh", run)
     source = GhCliSource()
     assert source.get_token("github.com") is None
     assert source.is_available() is False
 
 
-def test_gh_is_run_with_an_argument_list_a_timeout_and_a_closed_stdin(
+def test_gh_is_run_with_an_argument_list_and_a_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     seen: list[tuple[Any, dict[str, Any]]] = []
 
-    def run(*args: Any, **kwargs: Any) -> Any:
-        seen.append((args[0], kwargs))
-        return subprocess.CompletedProcess(args[0], 0, stdout="tok\n", stderr="")
+    def run(argv: Any, **kwargs: Any) -> Any:
+        seen.append((argv, kwargs))
+        return subprocess.CompletedProcess(argv, 0, stdout="tok\n", stderr="")
 
-    monkeypatch.setattr(gh_cli.subprocess, "run", run)
+    monkeypatch.setattr(gh_cli, "_run_gh", run)
     source = GhCliSource(timeout=7)
     assert source.get_token("ghe.example") == "tok"
     assert source.is_available()
     assert len(seen) == 2
     for argv, kwargs in seen:
         assert isinstance(argv, list) and argv[0] == "gh"
-        assert not kwargs.get("shell")
-        assert kwargs["stdin"] is subprocess.DEVNULL
         assert kwargs["timeout"] > 0
     assert seen[0][1]["timeout"] == 7
     assert seen[0][1]["env"]["GH_HOST"] == "ghe.example"
@@ -123,3 +123,76 @@ def test_a_fake_gh_that_is_not_executable_degrades(auth_sandbox: Sandbox) -> Non
 def test_a_fake_gh_that_prints_binary_garbage_gives_none(auth_sandbox: Sandbox) -> None:  # noqa: F811
     auth_sandbox.fake_gh("printf '\\377\\376\\000\\n'\n")
     assert GhCliSource().get_token() is None
+
+
+def test_gh_gets_a_popen_with_an_argument_list_no_shell_and_a_closed_stdin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[tuple[Any, dict[str, Any]]] = []
+
+    class FakePopen:
+        returncode = 0
+        stdout = stderr = None
+
+        def __init__(self, argv: Any, **kwargs: Any) -> None:
+            seen.append((argv, kwargs))
+
+        def communicate(self, timeout: float | None = None) -> tuple[bytes, bytes]:
+            return b"tok\n", b""
+
+    monkeypatch.setattr(gh_cli.subprocess, "Popen", FakePopen)
+    assert GhCliSource(timeout=3).get_token("ghe.example") == "tok"
+    argv, kwargs = seen[0]
+    assert isinstance(argv, list) and argv[0] == "gh"
+    assert not kwargs.get("shell")
+    assert kwargs["stdin"] is subprocess.DEVNULL
+    assert kwargs["env"]["GH_HOST"] == "ghe.example"
+    assert bool(kwargs.get("start_new_session")) is (sys.platform != "win32")
+
+
+# --------------------------------------------------------------------------
+# a grandchild that holds the pipe
+# --------------------------------------------------------------------------
+
+_SPAWNER = """
+import subprocess, sys, time
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+open(sys.argv[1], "w").write(str(child.pid))
+print("started", flush=True)
+time.sleep(60)
+"""
+
+
+def _alive(pid: int) -> bool:
+    if sys.platform == "win32":
+        out = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True
+        ).stdout
+        return str(pid) in out
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def test_a_timeout_kills_the_grandchild_that_holds_the_pipe(tmp_path: Any) -> None:
+    script = tmp_path / "spawn.py"
+    script.write_text(_SPAWNER)
+    pidfile = tmp_path / "pid"
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        gh_cli._run_gh([sys.executable, str(script), str(pidfile)], env=os.environ, timeout=2)
+    assert time.monotonic() - started < 20, "the grandchild's pipe held the caller past the timeout"
+    grandchild = int(pidfile.read_text())
+    deadline = time.monotonic() + 10
+    while _alive(grandchild) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert not _alive(grandchild), "the grandchild survived the timeout"
+
+
+def test_a_clean_run_returns_its_output_and_code() -> None:
+    done = gh_cli._run_gh(
+        [sys.executable, "-c", "print('tok'); raise SystemExit(3)"], env=os.environ, timeout=30
+    )
+    assert (done.returncode, done.stdout.strip()) == (3, "tok")
