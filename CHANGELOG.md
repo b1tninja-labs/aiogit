@@ -66,6 +66,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   part after the last `@`. A URL `urlparse` rejects (`http://[::1/x`) gives no token instead of raising `ValueError`.
 - `CredentialConfig.cache_ttl` was documented and ignored; a cached token now expires after that many seconds
   (0, the default, still means never).
+- `CREDENTIAL_MANAGER_GUIDE.md` imported from `aiogit.credentials` (no such module; it is `aiogit` or `aiogit.auth.credentials`),
+  said `cache_ttl` worked, showed repeated lookups as uncached, advised printing the first 8 characters of a token and
+  did not say the `env` source answers for every host; its samples are now checked by `tests/test_credential_guide.py`.
 
 ### Changed
 - A `CredentialConfig` source that is neither a name nor a `CredentialSource` raises `ConfigurationError` (an

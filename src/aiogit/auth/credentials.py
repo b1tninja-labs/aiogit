@@ -6,7 +6,7 @@ multiple sources. Users can configure which sources to use and in what order.
 ## Quick Start
 
 ```python
-from aiogit.credentials import CredentialManager, CredentialConfig
+from aiogit import CredentialManager, CredentialConfig, CredentialSource
 
 # Default: try all sources
 manager = CredentialManager()
@@ -22,7 +22,7 @@ token = manager.get_token()
 
 # Custom: add your own source
 class MySource(CredentialSource):
-    def get_token(self, hostname):
+    def get_token(self, hostname="github.com"):
         # Your logic here
         return token
 
@@ -35,8 +35,9 @@ manager = CredentialManager(config)
 1. **env** - Environment variables (GH_TOKEN, GITHUB_TOKEN, custom)
 2. **gh_cli** - GitHub CLI (gh auth token)
 3. **keyring** - System keyring (optional dependency)
-4. **config_file** - Configuration file (future)
-5. **git_credentials** - Git credential helper (future)
+
+No configuration-file or ``git credential`` source exists; write a ``CredentialSource`` for one.
+A token from any source must be printable ASCII without whitespace; anything else is ignored.
 
 ## Custom Sources
 
@@ -44,7 +45,7 @@ Implement the CredentialSource interface to add your own:
 
 ```python
 class VaultSource(CredentialSource):
-    def get_token(self, hostname: str) -> Optional[str]:
+    def get_token(self, hostname: str = "github.com") -> str | None:
         # Query HashiCorp Vault
         return vault_client.read_token(hostname)
 ```
@@ -83,7 +84,7 @@ class CredentialConfig:
         env_vars: Environment variable names to check (for EnvVarSource).
         cache_tokens: Whether to cache resolved tokens for the session.
         cache_ttl: Token cache TTL in seconds (0 = no expiration).
-        timeout: Timeout for subprocess calls (gh CLI).
+        timeout: Timeout in seconds for the ``gh auth token`` call.
     """
 
     sources: Sequence[str | CredentialSource] = field(
@@ -330,13 +331,16 @@ def get_token_for_url(repo_url: str) -> str | None:
 
 def check_gh_available() -> bool:
     """
-    Check if GitHub CLI is available and authenticated.
+    Check if GitHub CLI is installed (``gh --version`` runs).
+
+    It does not check that the user is logged in; ``aiogit.auth.legacy.check_gh_available`` does
+    (``gh auth status``).
 
     .. deprecated::
         Use CredentialManager().get_available_sources() instead.
 
     Returns:
-        True if gh is installed and user is authenticated
+        True if gh is installed
     """
     manager = get_default_manager()
     return "GitHub CLI" in manager.get_available_sources()
