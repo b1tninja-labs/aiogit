@@ -48,6 +48,7 @@ from ...errors import (
     EmptyPackError,
     FetchError,
     FilterNotSupportedError,
+    ProtocolError,
     RepositoryNotFound,
     ServerError,
     ServerSideError,
@@ -403,6 +404,59 @@ class GitProtocolV2Client:
             )
 
         return result
+
+    async def ls_refs(self, prefixes: list[str] | None = None) -> dict[str, str]:
+        """Run the protocol-v2 ``ls-refs`` command and return ``{ref name: object id}``.
+
+        ``prefixes`` become ``ref-prefix`` arguments (``["refs/heads/"]`` lists branches only). Raises
+        :class:`ProtocolError` before anything is requested if the server does not advertise ``ls-refs``.
+        """
+        caps = await self.discover_capabilities()
+        if "ls-refs" not in caps:
+            raise ProtocolError("the server does not advertise ls-refs", url=self.repo_url)
+        body = encode_pkt(b"command=ls-refs\n") + encode_pkt(f"agent={AGENT}\n".encode())
+        if caps.get("object-format"):
+            body += encode_pkt(f"object-format={caps['object-format']}\n".encode())
+        body += b"0001"
+        for prefix in prefixes or []:
+            body += encode_pkt(f"ref-prefix {prefix}\n".encode())
+        body += FLUSH_PKT
+        url = self._upload_pack_url()
+        refs: dict[str, str] = {}
+        try:
+            async with self._use_session() as session:
+                headers = {
+                    "Content-Type": "application/x-git-upload-pack-request",
+                    "Accept": "application/x-git-upload-pack-result",
+                    "Git-Protocol": "version=2",
+                    "User-Agent": AGENT,
+                    **self._auth_headers(),
+                }
+                async with session.post(
+                    url,
+                    data=body,
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=self.timeout),
+                ) as resp:
+                    if resp.status != 200:
+                        text = await resp.text()
+                        raise _status_error(resp.status, url, text[:200])
+                    reader = PktLineReader(resp.content)
+                    while True:
+                        res = await reader.read()
+                        if res is PktLineResult.DATA:
+                            line = reader.last_payload.decode("utf-8", "replace").rstrip("\n")
+                            oid, _, rest = line.partition(" ")
+                            name = rest.split(" ", 1)[0]
+                            if name and oid != "unborn":
+                                refs[name] = oid
+                        elif res in (PktLineResult.FLUSH, PktLineResult.EOF):
+                            break
+        except FetchError:
+            raise
+        except Exception as exc:
+            raise translate(exc, url=url) from exc
+        return refs
 
     async def _read_response(self, reader: PktLineReader, result: FetchResult) -> None:
         """Parse the v2 response, which is a sequence of sections."""

@@ -292,3 +292,70 @@ async def test_max_bundle_bytes_refuses_one_big_bundle_in_a_clone(tmp_path: path
         await server.close()
     assert not refused.success and refused.error_kind == "size-limit"
     assert allowed.success, allowed.error
+
+
+class _BranchServer(_ListServer):
+    """main is at c2 and dev at c3 on the server; ``ls-refs`` is advertised and its requests are recorded."""
+
+    def __init__(self, h: _Three, files: dict[str, bytes], entries: dict[str, str]) -> None:
+        super().__init__(h, files, entries)
+        self.three = h
+        self.ls_refs_requests: list[bytes] = []
+
+    async def info_refs(self, request: web.Request) -> web.Response:
+        if request.headers.get("Git-Protocol") == "version=2":
+            reply = await super().info_refs(request)
+            body = reply.body
+            assert isinstance(body, bytes)
+            return web.Response(body=body[:-4] + encode_pkt(b"ls-refs=unborn\n") + FLUSH_PKT)
+        h = self.three
+        body = encode_pkt(b"# service=git-upload-pack\n") + FLUSH_PKT
+        body += encode_pkt(f"{h.c2_oid} HEAD\0symref=HEAD:refs/heads/main\n".encode())
+        body += encode_pkt(f"{h.c3_oid} refs/heads/dev\n".encode())
+        body += encode_pkt(f"{h.c2_oid} refs/heads/main\n".encode())
+        return web.Response(body=body + FLUSH_PKT)
+
+    async def upload_pack(self, request: web.Request) -> web.Response:
+        data = await request.read()
+        h = self.three
+        if b"command=ls-refs" in data:
+            self.ls_refs_requests.append(data)
+            body = encode_pkt(f"{h.c3_oid} refs/heads/dev\n".encode())
+            body += encode_pkt(f"{h.c2_oid} refs/heads/main\n".encode())
+            return web.Response(body=body + FLUSH_PKT)
+        if b"command=fetch" in data:
+            self.fetches.append(data)
+            from test_bundle_apply import _full, _pack
+
+            pack = _pack([_full(b"commit", h.c2), _full(b"commit", h.c3)])
+            body = encode_pkt(b"packfile\n") + encode_pkt(b"\x01" + pack) + FLUSH_PKT
+            return web.Response(body=body)
+        return await super().upload_pack(request)
+
+
+async def test_every_server_branch_gets_its_current_tip_after_a_bundle_clone(
+    tmp_path: pathlib.Path,
+) -> None:
+    h = _Three()
+    files = h.files()
+    # the bundle was built earlier: main and dev both at c1, and a branch the server has since deleted
+    files["full.bundle"] = _bundle(
+        {"refs/heads/main": h.c1_oid, "refs/heads/dev": h.c1_oid, "refs/heads/gone": h.c1_oid},
+        h.first_pack(),
+    )
+    site = _BranchServer(h, files, {"full": "full.bundle"})
+    result = await _clone(site, tmp_path / "w")
+    assert result.success, result.error
+    # one request carries both wants, and the ls-refs request asked for branches only
+    assert len(site.fetches) == 1
+    assert f"want {h.c2_oid}".encode() in site.fetches[0]
+    assert f"want {h.c3_oid}".encode() in site.fetches[0]
+    assert b"ref-prefix refs/heads/" in site.ls_refs_requests[0]
+    git_dir = tmp_path / "w" / ".git"
+    remote = git_dir / "refs" / "remotes" / "origin"
+    assert (remote / "main").read_bytes() == h.c2_oid.encode() + b"\n"
+    assert (remote / "dev").read_bytes() == h.c3_oid.encode() + b"\n"
+    assert not (remote / "gone").exists()
+    assert (git_dir / "refs" / "heads" / "main").read_bytes() == h.c2_oid.encode() + b"\n"
+    assert not (git_dir / "refs" / "heads" / "dev").exists()
+    _fsck(git_dir)

@@ -351,6 +351,41 @@ async def _walk_bundles(
             return
 
 
+async def _server_branches(
+    client: GitProtocolV2Client, advertised: dict[str, str]
+) -> dict[str, str]:
+    """The server's branches (``refs/heads/*``) and their current tips: ``ls-refs`` when the server has it, else
+    the branches of the ref advertisement already read."""
+    try:
+        listed = await client.ls_refs(["refs/heads/"])
+    except ProtocolError:
+        listed = advertised
+    return {n: o for n, o in listed.items() if n.startswith("refs/heads/")}
+
+
+def _update_remote_branches(
+    git_dir: pathlib.Path, branches: dict[str, str], held: set[str]
+) -> None:
+    """Point ``refs/remotes/origin/<branch>`` at the server's tip for every branch it advertises.
+
+    A branch whose tip is not in the repository is skipped rather than left dangling. Remote-tracking refs the
+    bundles wrote for a branch the server no longer has are removed, as ``fetch --prune`` would.
+    """
+    from ... import ops
+
+    remote_dir = git_dir / "refs" / "remotes" / "origin"
+    kept: set[pathlib.Path] = set()
+    for name, oid in branches.items():
+        path = _ref_path(git_dir, name, "origin")
+        if path is None or oid not in held:
+            continue
+        ops._write_ref(path, oid)
+        kept.add(path)
+    for stale in remote_dir.rglob("*"):
+        if stale.is_file() and stale not in kept:
+            stale.unlink()
+
+
 async def clone_with_bundle(
     repo_url: str,
     dest: pathlib.Path,
@@ -435,7 +470,10 @@ async def clone_with_bundle(
         remaining = budget.remaining
 
         pack_dir = git_dir / "objects" / "pack"
-        if head_oid not in _pack_oids(pack_dir):
+        branches = await _server_branches(client, refs)
+        held = _pack_oids(pack_dir)
+        wanted = sorted({head_oid, *branches.values()} - held)
+        if wanted:
             fetcher = GitProtocolV2Client(
                 repo_url,
                 timeout=timeout,
@@ -445,7 +483,7 @@ async def clone_with_bundle(
                 require_filter=require_filter,
             )
             try:
-                result = await fetcher.fetch(want_oids=[head_oid], have_oids=sorted(tips))
+                result = await fetcher.fetch(want_oids=wanted, have_oids=sorted(tips))
                 extra = _complete_thin_pack(git_dir, result.pack_data)
                 NativePackStore(pack_dir).save(extra)
             except (EmptyPackError, ObjectNotFoundError):
@@ -453,7 +491,7 @@ async def clone_with_bundle(
                 ops._clear_pack_dir(git_dir)
                 packs, _ = await fetch_pack_set(
                     repo_url,
-                    [head_oid],
+                    wanted,
                     timeout=timeout,
                     progress=tracker,
                     token=token,
@@ -462,6 +500,7 @@ async def clone_with_bundle(
                 )
                 NativePackStore(pack_dir).save(packs[0], extra_packs=packs[1:])
 
+        _update_remote_branches(git_dir, branches, _pack_oids(pack_dir))
         packs = [p.read_bytes() for p in sorted(pack_dir.glob("pack-*.pack"))]
         ops._write_ref(git_dir / "refs" / "heads" / branch, head_oid)
         ops._write_ref(git_dir / "refs" / "remotes" / "origin" / branch, head_oid)
