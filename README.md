@@ -196,7 +196,7 @@ aiogit ls-remote URL
 aiogit clone URL [DEST] [--depth N] [--filter blob:none] [--no-checkout] \
     [--max-bytes N] [--no-require-filter] [--remote-name NAME] [--branch NAME]... [--tags]
 aiogit fetch URL [DEST] [--depth N] [--no-checkout] [--max-bytes N] [--no-require-filter] \
-    [--remote-name NAME] [--branch NAME]... [--tags]
+    [--remote-name NAME] [--branch NAME]... [--tags] [--prune]
 aiogit clone-many urls.txt --dest DIR [--depth N] [--concurrency N]
 aiogit info [REPO]
 aiogit verify [REPO]       # fsck, status, and a file-vs-blob sample, via the real git
@@ -206,7 +206,9 @@ Results go to stdout and progress to stderr. Exit codes follow the error `kind`
 (3 configuration, 4 transport, 5 not-found, 6 server, 7 protocol, 8 filter not
 supported, 9 size limit, 10 local repository, 11 verify failed, 12 `verify` found no
 `git` binary, 13 `clone-many` partial); `--help` on each command lists its options
-(`-q`, `--timeout`, `--token` and `--no-auto-token` are not repeated above). `verify` is the
+(`-q`, `--timeout`, `--token`, `--no-auto-token` and the limit and HTTP-policy flags
+`--max-inflated-bytes`, `--max-redirects`, `--allow-cross-host-redirects` and `--read-timeout` are not repeated
+above; `ls-remote` also takes `--max-bytes`, `--max-refs` and `--max-line-bytes`). `verify` is the
 only command that runs `git`. There is no `checkout` or `log` command; those are library
 functions. See CLI.md.
 

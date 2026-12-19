@@ -9,14 +9,16 @@ thin layer over a library function, so the CLI is also the list of what the libr
 ```
 aiogit [--version] COMMAND ...
 
-aiogit ls-remote URL [--timeout S] [--token T] [--no-auto-token]
+aiogit ls-remote URL [--timeout S] [--token T] [--no-auto-token] [--max-bytes N] [--max-refs N] [--max-line-bytes N]
+                        [--max-redirects N] [--allow-cross-host-redirects] [--read-timeout S]
 aiogit clone URL [DEST] [--depth N] [--filter SPEC] [--no-checkout] [--max-bytes N] [--no-require-filter]
                         [--remote-name NAME] [--branch NAME]... [--tags] [-q] [--timeout S]
                         [--token T] [--no-auto-token]
 aiogit fetch URL [DEST] [--depth N] [--no-checkout] [--max-bytes N] [--no-require-filter]
-                        [--remote-name NAME] [--branch NAME]... [--tags] [-q] [--timeout S]
+                        [--remote-name NAME] [--branch NAME]... [--tags] [--prune] [-q] [--timeout S]
                         [--token T] [--no-auto-token]
 aiogit clone-many FILE --dest DIR [--depth N] [--concurrency N] [--timeout S] [--max-bytes N] [--no-require-filter]
+                        [--max-inflated-bytes N] [--max-redirects N] [--allow-cross-host-redirects] [--read-timeout S]
 aiogit info [REPO]
 aiogit verify [REPO] [--sample N]
 ```
