@@ -9,11 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `max_inflated_bytes` (keyword-only, default `DEFAULT_MAX_INFLATED_BYTES` = 2 GiB, `None` lifts it) on
+- Ceilings where a server or a repository directory could make aiogit buffer without end; each is a keyword
+  argument and `None` lifts it. Nothing that bounds pack data is on by default, since a pack of tens of
+  gigabytes is legitimate: `GitProtocolV2Client(max_pack_bytes=...)` (default `None`; `max_bytes` stays the other
+  opt-in cap) and `max_download_bytes=` on `fetch_bundle` / `fetch_bundle_or_list` (default `None`) bound the
+  pack or bundle held in memory, and `max_inflated_bytes=` (default `None`, see below) its inflation. The
+  non-pack text is bounded by default: `ls_refs(max_refs=, max_response_bytes=, max_line_bytes=)` (1,000,000
+  refs, 256 MiB, 16 KiB a line); `list_bundles(max_lines=, max_response_bytes=, max_line_bytes=)` and
+  `parse_bundle_list_file` / `parse_bundle_list` (2,000,000 lines, 128 MiB, 16 KiB a line); a section of a fetch
+  response other than the pack (shallow-info, wanted-refs, acknowledgments) may hold 1,000,000 lines. Past a
+  ceiling the call raises `SizeLimitError` while reading.
+- `HEAD` and loose refs are read up to 4 KiB, `packed-refs` and `.git/shallow` up to 64 MiB; a larger file is a
+  `CorruptDataError` and is not read (`aiogit.core.repository.boundedread`).
+- `max_inflated_bytes` (keyword-only, default `DEFAULT_MAX_INFLATED_BYTES` = `None`, off) on
   `ObjectSet.from_packs`, `build_pack_index`, `NativePackStore(...)`, `missing_delta_bases`,
   `store_loose_objects` and `fetch_pack_set`: per pack, the bytes the entries inflate to and, separately, the
-  bytes its deltas reconstruct are capped, and a pack over either raises `SizeLimitError` before the memory is
-  spent. A few hundred bytes of doubling deltas no longer expand to gigabytes.
+  bytes its deltas reconstruct are capped when a limit is given, and a pack over either raises `SizeLimitError`
+  before the memory is spent. A few hundred bytes of doubling deltas can be refused instead of expanding to
+  gigabytes.
 
 ### Fixed
 

@@ -30,6 +30,7 @@ from ..objects.format import (
     read_object_format,
     require_same_format,
 )
+from .boundedread import MAX_REF_FILE_BYTES, read_bounded_text
 from .fetch import ObjectSet
 
 # Git tree modes.
@@ -877,12 +878,12 @@ class WorkingDirectoryChecker:
         if not head_file.exists():
             return None
 
-        content = head_file.read_text().strip()
+        content = read_bounded_text(head_file, MAX_REF_FILE_BYTES).strip()
 
         if content.startswith("ref: "):
             ref_file = self.git_dir / content[5:]
             if ref_file.exists():
-                return ref_file.read_text().strip()
+                return read_bounded_text(ref_file, MAX_REF_FILE_BYTES).strip()
             return None
 
         return content

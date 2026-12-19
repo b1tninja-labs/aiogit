@@ -68,6 +68,18 @@ AGENT = "aiogit/0.3"
 
 _OID_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 
+# Ceilings that apply when the caller sets none. Each is a keyword argument where it is used; ``None`` lifts it.
+#
+# The pack one fetch buffers: no default ceiling, since packs of tens of gigabytes are legitimate. A caller who
+# wants one sets ``max_bytes`` (all fetches of the client) or ``max_pack_bytes`` (one fetch).
+DEFAULT_MAX_PACK_BYTES: int | None = None
+# What ``ls_refs`` accepts: refs, bytes of the whole answer, and bytes of one line (pkt-lines are 65516 at most).
+DEFAULT_MAX_LS_REFS = 1_000_000
+DEFAULT_MAX_LS_REFS_BYTES = 256 * 1024**2
+DEFAULT_MAX_REF_LINE_BYTES = 16 * 1024
+# Lines in one section of a fetch response that is not the pack (shallow-info, wanted-refs, acknowledgments).
+MAX_SECTION_LINES = 1_000_000
+
 
 def _checked_oid(oid: str, where: str) -> str:
     """``oid`` if it is a full hex object id, else :class:`ProtocolError`: a server's answer is not trusted."""
@@ -149,6 +161,7 @@ class GitProtocolV2Client:
         max_bytes: int | None = None,
         require_filter: bool = True,
         session: aiohttp.ClientSession | None = None,
+        max_pack_bytes: int | None = DEFAULT_MAX_PACK_BYTES,
     ):
         """``max_bytes`` caps the pack data this client receives over all its fetches (side-band channel 1;
         exceeding it raises :class:`SizeLimitError` mid-stream). ``require_filter`` makes a filtered fetch
@@ -158,8 +171,13 @@ class GitProtocolV2Client:
         ``session`` shares a caller-owned :class:`aiohttp.ClientSession` across this client's requests (the
         caller closes it). Without one, ``async with client:`` opens a session for the block and closes it; with
         neither, each request opens and closes its own, as before. The capability advertisement is fetched once
-        per client and reused by every later fetch."""
+        per client and reused by every later fetch.
+
+        ``max_pack_bytes`` is the most one fetch buffers as pack data, besides ``max_bytes`` (which counts all
+        the client's fetches). Off by default: a pack may be tens of gigabytes. Going over it raises
+        :class:`SizeLimitError`."""
         self._session = session
+        self.max_pack_bytes = max_pack_bytes
         self._owns_session = False
         self._caps: dict[str, str] | None = None
         self.max_bytes = max_bytes
@@ -357,12 +375,19 @@ class GitProtocolV2Client:
         *,
         peel: bool = True,
         symrefs: bool = True,
+        max_refs: int | None = DEFAULT_MAX_LS_REFS,
+        max_response_bytes: int | None = DEFAULT_MAX_LS_REFS_BYTES,
+        max_line_bytes: int | None = DEFAULT_MAX_REF_LINE_BYTES,
     ) -> list[RemoteRef]:
         """Run the v2 ``ls-refs`` command: the refs whose names start with one of ``ref_prefixes``.
 
         With no prefixes every ref is listed. ``peel`` asks for the object an annotated tag points at and
         ``symrefs`` for the target of symbolic refs. Raises :class:`ProtocolError` when the server does not
         advertise ``ls-refs``.
+
+        The answer is bounded: more than ``max_refs`` refs, more than ``max_response_bytes`` of lines in all, or
+        one line over ``max_line_bytes`` raises :class:`SizeLimitError` while reading, not after. ``None`` lifts
+        a bound.
         """
         server_caps = await self.discover_capabilities()
         if "ls-refs" not in server_caps:
@@ -406,12 +431,30 @@ class GitProtocolV2Client:
                         text = await resp.text()
                         raise _status_error(resp.status, url, text[:200])
                     reader = PktLineReader(resp.content)
+                    total = 0
                     while True:
                         res = await reader.read()
                         if res is not PktLineResult.DATA:
                             if res is PktLineResult.DELIMITER:
                                 continue
                             break
+                        size = len(reader.last_payload)
+                        total += size
+                        if max_line_bytes is not None and size > max_line_bytes:
+                            raise SizeLimitError(
+                                f"an ls-refs line is {size} bytes, over the {max_line_bytes} allowed",
+                                url=self.repo_url,
+                            )
+                        if max_response_bytes is not None and total > max_response_bytes:
+                            raise SizeLimitError(
+                                f"the ls-refs answer is over the {max_response_bytes} bytes allowed",
+                                url=self.repo_url,
+                            )
+                        if max_refs is not None and len(refs) >= max_refs:
+                            raise SizeLimitError(
+                                f"the ls-refs answer lists more than the {max_refs} refs allowed",
+                                url=self.repo_url,
+                            )
                         line = reader.last_payload.decode(errors="replace").strip()
                         if line.startswith("ERR "):
                             raise ServerSideError(line[4:], url=self.repo_url)
@@ -532,15 +575,26 @@ class GitProtocolV2Client:
             elif header.startswith("ERR "):
                 raise ServerSideError(header[4:], url=self.repo_url)
 
+    def _count_line(self, lines: int, section: str) -> int:
+        """``lines`` plus one, or :class:`SizeLimitError` when a section runs past :data:`MAX_SECTION_LINES`."""
+        if lines >= MAX_SECTION_LINES:
+            raise SizeLimitError(
+                f"the {section} section has more than the {MAX_SECTION_LINES} lines allowed",
+                url=self.repo_url,
+            )
+        return lines + 1
+
     async def _read_shallow_info(self, reader: PktLineReader, result: FetchResult) -> None:
         """Read shallow/unshallow lines until the section ends.
 
         The section is terminated by a delimiter (0001) or a flush (0000);
         stop on either, otherwise we would swallow the next section.
         """
+        lines = 0
         while True:
             res = await reader.read()
             if res is PktLineResult.DATA:
+                lines = self._count_line(lines, "shallow-info")
                 text = reader.last_payload.decode(errors="replace").strip()
                 if text.startswith("shallow "):
                     result.shallow_oids.append(_checked_oid(text[8:].strip(), "a shallow line"))
@@ -552,9 +606,11 @@ class GitProtocolV2Client:
                 return
 
     async def _read_wanted_refs(self, reader: PktLineReader, result: FetchResult) -> None:
+        lines = 0
         while True:
             res = await reader.read()
             if res is PktLineResult.DATA:
+                lines = self._count_line(lines, "wanted-refs")
                 text = reader.last_payload.decode(errors="replace").strip()
                 parts = text.split(" ", 1)
                 if len(parts) == 2:
@@ -563,9 +619,11 @@ class GitProtocolV2Client:
                 return
 
     async def _read_acknowledgments(self, reader: PktLineReader, result: FetchResult) -> None:
+        lines = 0
         while True:
             res = await reader.read()
             if res is PktLineResult.DATA:
+                lines = self._count_line(lines, "acknowledgments")
                 text = reader.last_payload.decode(errors="replace").strip()
                 if text == "ready":
                     result.acknowledged = True
@@ -611,6 +669,12 @@ class GitProtocolV2Client:
                 if self.max_bytes is not None and self.received > self.max_bytes:
                     raise SizeLimitError(
                         f"the server sent more than the {self.max_bytes} bytes allowed; the transfer was aborted",
+                        url=self.repo_url,
+                    )
+                if self.max_pack_bytes is not None and len(pack) + len(data) > self.max_pack_bytes:
+                    raise SizeLimitError(
+                        f"the pack is larger than the {self.max_pack_bytes} bytes one fetch may buffer; "
+                        "the transfer was aborted. hint: raise max_pack_bytes, or pass None",
                         url=self.repo_url,
                     )
                 pack.extend(data)

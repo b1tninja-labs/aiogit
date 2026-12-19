@@ -30,6 +30,15 @@ from .upload_pack import AGENT, GitProtocolV2Client
 _BUNDLE_V2 = b"# v2 git bundle\n"
 _BUNDLE_V3 = b"# v3 git bundle\n"
 _CHUNK = 64 * 1024
+
+# Ceilings that apply when the caller sets none; each is a keyword argument where it is used and ``None`` lifts it.
+# What a download of a bundle may reach when neither ``max_bytes`` nor ``max_bundle_bytes`` bounds it. A bundle
+# carries a pack, which may be tens of gigabytes, so there is no default ceiling: it is opt-in.
+DEFAULT_MAX_DOWNLOAD_BYTES: int | None = None
+# A bundle list, however it arrived: lines, bytes of text and bytes of one line.
+DEFAULT_MAX_LIST_LINES = 2_000_000
+DEFAULT_MAX_LIST_TEXT_BYTES = 128 * 1024**2
+DEFAULT_MAX_LIST_LINE_BYTES = 16 * 1024
 _OID_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 
 
@@ -93,15 +102,33 @@ def _parse_uri(uri: str) -> ParseResult:
         raise ProtocolError(f"{uri[:200]!r} is not a usable URI ({exc})", url=uri[:200]) from None
 
 
-def parse_bundle_list(lines: list[str]) -> BundleList:
+def _check_line(line: str, number: int, max_lines: int | None, max_line_bytes: int | None) -> None:
+    if max_lines is not None and number > max_lines:
+        raise SizeLimitError(f"the bundle list has more than the {max_lines} lines allowed")
+    if max_line_bytes is not None and len(line) > max_line_bytes:
+        raise SizeLimitError(
+            f"line {number} of the bundle list is {len(line)} characters, over the {max_line_bytes} allowed"
+        )
+
+
+def parse_bundle_list(
+    lines: list[str],
+    *,
+    max_lines: int | None = DEFAULT_MAX_LIST_LINES,
+    max_line_bytes: int | None = DEFAULT_MAX_LIST_LINE_BYTES,
+) -> BundleList:
     """Turn ``key=value`` lines (``bundle.version=1``, ``bundle.<id>.uri=...``) into a :class:`BundleList`.
 
-    A bundle without a ``uri`` is dropped: there is nothing to download.
+    A bundle without a ``uri`` is dropped: there is nothing to download. More than ``max_lines`` lines, or a
+    line over ``max_line_bytes``, raises :class:`SizeLimitError`; ``None`` lifts a bound.
     """
+    if max_lines is not None and len(lines) > max_lines:
+        raise SizeLimitError(f"the bundle list has more than the {max_lines} lines allowed")
     result = BundleList()
     entries: dict[str, BundleInfo] = {}
     order: list[str] = []
-    for line in lines:
+    for number, line in enumerate(lines, 1):
+        _check_line(line, number, max_lines, max_line_bytes)
         key, sep, value = line.partition("=")
         if not sep or not key.startswith("bundle."):
             continue
@@ -175,17 +202,30 @@ def parse_bundle(data: bytes) -> Bundle:
     return Bundle(version, capabilities, refs, prerequisites, pack)
 
 
-def parse_bundle_list_file(text: str, base_uri: str) -> BundleList:
+def parse_bundle_list_file(
+    text: str,
+    base_uri: str,
+    *,
+    max_text_bytes: int | None = DEFAULT_MAX_LIST_TEXT_BYTES,
+    max_lines: int | None = DEFAULT_MAX_LIST_LINES,
+    max_line_bytes: int | None = DEFAULT_MAX_LIST_LINE_BYTES,
+) -> BundleList:
     """Parse a *bundle list* file (git-config syntax, as served at a ``bundle-uri``) into a :class:`BundleList`.
 
     ``[bundle]`` holds the list settings (``version``, ``mode``, ``heuristic``); each ``[bundle "<id>"]`` section holds
     a ``uri`` and optional keys such as ``creationToken``. A relative ``uri`` is resolved against ``base_uri``.
+
+    The text is bounded: over ``max_text_bytes`` characters, ``max_lines`` lines, or a line over ``max_line_bytes``
+    raises :class:`SizeLimitError` (``None`` lifts a bound).
     """
+    if max_text_bytes is not None and len(text) > max_text_bytes:
+        raise SizeLimitError(f"the bundle list is larger than the {max_text_bytes} bytes allowed")
     result = BundleList()
     entries: dict[str, BundleInfo] = {}
     order: list[str] = []
     section: str | None = None  # None = outside any section, "" = [bundle], else the id
-    for raw in text.splitlines():
+    for number, raw in enumerate(text.splitlines(), 1):
+        _check_line(raw, number, max_lines, max_line_bytes)
         line = raw.strip()
         if not line or line.startswith(("#", ";")):
             continue
@@ -270,8 +310,17 @@ async def fetch_bundle_list(
     return listed
 
 
-async def list_bundles(client: GitProtocolV2Client) -> BundleList:
+async def list_bundles(
+    client: GitProtocolV2Client,
+    *,
+    max_lines: int | None = DEFAULT_MAX_LIST_LINES,
+    max_response_bytes: int | None = DEFAULT_MAX_LIST_TEXT_BYTES,
+    max_line_bytes: int | None = DEFAULT_MAX_LIST_LINE_BYTES,
+) -> BundleList:
     """Send the ``bundle-uri`` command and return what the server lists.
+
+    The answer is read with bounds: more than ``max_lines`` lines, ``max_response_bytes`` bytes in all, or a line
+    over ``max_line_bytes`` raises :class:`SizeLimitError` while reading. ``None`` lifts a bound.
 
     An empty :class:`BundleList` means the server advertises the command but names no bundle. A server that does not
     advertise ``bundle-uri`` at all raises :class:`ProtocolError` before anything is requested.
@@ -304,15 +353,28 @@ async def list_bundles(client: GitProtocolV2Client) -> BundleList:
                         status=resp.status,
                     )
                 reader = PktLineReader(resp.content)
+                total = 0
                 while True:
                     res = await reader.read()
                     if res is PktLineResult.DATA:
+                        total += len(reader.last_payload)
+                        if max_response_bytes is not None and total > max_response_bytes:
+                            raise SizeLimitError(
+                                f"the bundle-uri answer is over the {max_response_bytes} bytes allowed",
+                                url=url,
+                            )
+                        _check_line(
+                            reader.last_payload.decode("utf-8", "replace"),
+                            len(lines) + 1,
+                            max_lines,
+                            max_line_bytes,
+                        )
                         lines.append(reader.last_payload.decode("utf-8", "replace").rstrip("\n"))
                     elif res in (PktLineResult.FLUSH, PktLineResult.EOF):
                         break
     except Exception as exc:
         raise translate(exc, url=url) from exc
-    return parse_bundle_list(lines)
+    return parse_bundle_list(lines, max_lines=max_lines, max_line_bytes=max_line_bytes)
 
 
 async def fetch_bundle(
@@ -323,6 +385,7 @@ async def fetch_bundle(
     token: str | None = None,
     repo_url: str | None = None,
     max_bundle_bytes: int | None = None,
+    max_download_bytes: int | None = DEFAULT_MAX_DOWNLOAD_BYTES,
 ) -> Bundle:
     """Download one bundle and parse it. Only ``https`` (or ``http``) URIs are accepted.
 
@@ -332,7 +395,7 @@ async def fetch_bundle(
     headers, before any of the body is read. ``token`` is sent only when ``uri`` is on the same host as
     ``repo_url``. The result's ``received_bytes`` is the exact size of the file.
     """
-    bound = _tighter(max_bytes, max_bundle_bytes)
+    bound = _tighter(_tighter(max_bytes, max_bundle_bytes), max_download_bytes)
     parsed = _parse_uri(uri)
     if parsed.scheme not in ("http", "https"):
         raise UnsupportedSchemeError(
@@ -396,6 +459,7 @@ async def fetch_bundle_or_list(
     repo_url: str | None = None,
     self_contained_only: bool = False,
     max_bundle_bytes: int | None = None,
+    max_download_bytes: int | None = DEFAULT_MAX_DOWNLOAD_BYTES,
 ) -> Bundle | BundleList | DeclinedBundle:
     """Download what a ``bundle-uri`` entry points at, which may be a bundle file or a bundle list file.
 
@@ -404,8 +468,10 @@ async def fetch_bundle_or_list(
     A ``Content-Length`` above those bounds is refused from the headers, before the body is read. With
     ``self_contained_only`` a bundle that has prerequisites is not downloaded further and a
     :class:`DeclinedBundle` is returned. The token goes to the repository's host only. ``received_bytes`` on the
-    result is exact.
+    result is exact. ``max_download_bytes`` (off by default) is a ceiling on a bundle
+    when neither ``max_bytes`` nor ``max_bundle_bytes`` is tighter.
     """
+    bundle_bound = _tighter(max_bundle_bytes, max_download_bytes)
     parsed = _parse_uri(uri)
     if parsed.scheme not in ("http", "https"):
         raise UnsupportedSchemeError(
@@ -444,11 +510,11 @@ async def fetch_bundle_or_list(
                         )
                     if (
                         kind == "bundle"
-                        and max_bundle_bytes is not None
-                        and len(received) > max_bundle_bytes
+                        and bundle_bound is not None
+                        and len(received) > bundle_bound
                     ):
                         raise SizeLimitError(
-                            f"the bundle is larger than the {max_bundle_bytes} bytes allowed per bundle; aborted",
+                            f"the bundle is larger than the {bundle_bound} bytes allowed per bundle; aborted",
                             url=uri,
                         )
                     if kind == "list" and len(received) > max_list_bytes:

@@ -18,6 +18,7 @@ import re
 from pathlib import Path
 
 from ...errors import CommitNotFoundError
+from .boundedread import MAX_PACKED_REFS_BYTES, MAX_REF_FILE_BYTES, read_bounded_text
 from .checkout import ObjectExtractor
 
 _HEX_RE = re.compile(r"^[0-9a-f]+$")
@@ -48,9 +49,12 @@ def _safe_ref_name(ref: str) -> bool:
 
 
 def _read_packed(git_dir: Path) -> dict[str, tuple[str, str | None]]:
-    """``packed-refs`` as ``{ref: (oid, peeled_oid_or_None)}``."""
+    """``packed-refs`` as ``{ref: (oid, peeled_oid_or_None)}``.
+
+    A file over 64 MiB raises :class:`CorruptDataError` unread.
+    """
     try:
-        text = (git_dir / "packed-refs").read_text(encoding="utf-8", errors="replace")
+        text = read_bounded_text(git_dir / "packed-refs", MAX_PACKED_REFS_BYTES)
     except OSError:
         return {}
     out: dict[str, tuple[str, str | None]] = {}
@@ -86,7 +90,7 @@ def _read_ref(
     path = git_dir / ref
     if path.is_file():
         try:
-            content = path.read_text(encoding="utf-8", errors="replace").strip()
+            content = read_bounded_text(path, MAX_REF_FILE_BYTES).strip()
         except OSError:
             content = ""
         if content.startswith("ref:"):

@@ -58,9 +58,10 @@ __all__ = [
 
 
 # What one pack may inflate to, and what the deltas of one pack may produce, before it is refused. A server can
-# send a few kilobytes that inflate to gigabytes, or a chain of deltas that each copy the whole of the one before;
-# git itself accepts such a pack and the memory is then the caller's. Pass ``max_inflated_bytes=None`` to lift it.
-DEFAULT_MAX_INFLATED_BYTES = 2 * 1024**3
+# send a few kilobytes that inflate to gigabytes, or a chain of deltas that each copy the whole of the one before.
+# Off by default (``None``), because packs of tens of gigabytes are legitimate; pass ``max_inflated_bytes=`` to
+# bound it.
+DEFAULT_MAX_INFLATED_BYTES: int | None = None
 
 
 def _digest(algo: str, data: bytes) -> bytes:
