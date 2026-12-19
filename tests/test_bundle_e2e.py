@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import pathlib
 import shutil
+import subprocess
 from dataclasses import dataclass, field
 
 import pytest
@@ -339,3 +340,105 @@ async def test_a_clone_through_a_full_bundle_and_a_thin_one_completes(
     assert result.commit_oid == c2
     assert (dest / "big.txt").read_bytes().endswith(b"one more line\n")
     _fsck_for(algo, dest)
+
+
+# ------------------------------------------------------------------ (3) mode=any with a filtered bundle
+
+
+def _history(algo: str = "sha1", count: int = 3) -> tuple[FakeRepo, list[str]]:
+    repo = FakeRepo(algo)
+    return repo, linear(repo, count)
+
+
+@pytest.mark.parametrize("checkout", [True, False])
+async def test_mode_any_takes_a_blobless_bundle_and_the_blobs_follow(
+    tmp_path: pathlib.Path, checkout: bool
+) -> None:
+    repo, (c1, c2, c3) = _history()
+    old = make_bundle(repo, {"refs/heads/main": c1})
+    new = make_bundle(
+        repo,
+        {"refs/heads/main": c3},
+        caps=["object-format=sha1", "filter=blob:none"],
+        blobless=True,
+    )
+    fake, server = await serve(
+        {NAME: repo},
+        files={"old": old, "new": new},
+        entries=[("old", "old", 1), ("new", "new", 2)],
+        mode="any",
+    )
+    dest = tmp_path / "w"
+    try:
+        result = await clone_with_bundle(
+            fake.url(NAME), dest, checkout=checkout, auto_resolve_token=False
+        )
+    finally:
+        await server.close()
+    assert result.success, result.error
+    # the newest bundle is self-sufficient (no prerequisites), so it alone is taken
+    assert fake.downloads == ["new"]
+    assert "filter blob:none" in result.output and result.commit_oid == c3
+    fetches = fake.requests_for("fetch")
+    git_dir = dest / ".git"
+    if checkout:
+        # one fill round asked for exactly the blobs of the checked-out tree, by id
+        tree = repo.objects[c3][1].decode().split("\n", 1)[0].split()[1]
+        wanted = {oid for _, oid in repo._tree_entries(tree)}
+        assert len(fetches) == 1
+        assert {ln[5:] for ln in fetches[0].lines if ln.startswith("want ")} == wanted
+        assert (dest / "f.txt").read_bytes() == b"version 2\n" * 50
+        assert (dest / "f2.txt").read_bytes() == b"file 2\n"
+        assert "were fetched from the server during checkout" in result.output
+        status = subprocess.run(
+            ["git", f"--git-dir={git_dir}", f"--work-tree={dest}", "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+        )
+        assert status.returncode == 0 and status.stdout == ""
+    else:
+        assert fetches == [] and "stay missing" in result.output
+        assert not (dest / "f.txt").exists()
+        assert list_refs(git_dir, ("refs/heads/",)) == {"refs/heads/main": c3}
+
+
+async def test_mode_any_where_no_bundle_is_self_sufficient_fails_with_the_missing_ids(
+    tmp_path: pathlib.Path,
+) -> None:
+    repo, (c1, c2, c3) = _history()
+    inc1 = make_bundle(repo, {"refs/heads/main": c2}, prerequisites=[c1])
+    inc2 = make_bundle(repo, {"refs/heads/main": c3}, prerequisites=[c2])
+    fake, server = await serve(
+        {NAME: repo},
+        files={"inc1": inc1, "inc2": inc2},
+        entries=[("inc1", "inc1", 1), ("inc2", "inc2", 2)],
+        mode="any",
+    )
+    dest = tmp_path / "w"
+    try:
+        result = await clone_with_bundle(fake.url(NAME), dest, auto_resolve_token=False)
+    finally:
+        await server.close()
+    # the newest is declined at its header; the first is then taken whatever it needs, and cannot be applied
+    assert fake.downloads == ["inc2", "inc1"]
+    assert not result.success and result.error_kind == "bundle-prerequisite"
+    assert c1 in result.error and "apply the bundle that contains them first" in result.error
+    assert list((dest / ".git" / "objects" / "pack").glob("*")) == []
+    assert list_refs(dest / ".git") == {}
+    assert fake.requests_for("fetch") == []
+
+
+async def test_mode_any_with_a_single_incremental_bundle_fails_the_same_way(
+    tmp_path: pathlib.Path,
+) -> None:
+    repo, (c1, c2, _) = _history()
+    inc = make_bundle(repo, {"refs/heads/main": c2}, prerequisites=[c1])
+    fake, server = await serve(
+        {NAME: repo}, files={"inc": inc}, entries=[("inc", "inc", 1)], mode="any"
+    )
+    try:
+        result = await clone_with_bundle(fake.url(NAME), tmp_path / "w", auto_resolve_token=False)
+    finally:
+        await server.close()
+    assert not result.success and result.error_kind == "bundle-prerequisite"
+    assert fake.downloads == ["inc"]
