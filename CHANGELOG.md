@@ -85,6 +85,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Behaviour change: `CredentialConfig(sources=[...])` with a string that is not `"env"`, `"gh_cli"` or `"keyring"`
+  (`"ghcli"`, say) is now a `ConfigurationError` naming the valid names, raised when the `CredentialManager` is
+  built. It used to be dropped silently, so a typo left a manager with no source and no token and no message. A
+  `CredentialSource` instance is unaffected. A name that does not look like a name is not echoed in the message.
 - Local reads that had no limit now have one; a file over it is `CorruptDataError` and is not read. `.git/config`
   (`read_object_format`): 16 MiB. `.git/index` (`read_index`): 1 GiB and 10 million entries (a missing, unreadable
   or malformed index is still `None`; one over a limit raises, so a checkout never proceeds as if nothing were

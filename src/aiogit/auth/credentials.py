@@ -96,6 +96,9 @@ class CredentialConfig:
     timeout: int = 5
 
 
+_SOURCE_NAMES = ("env", "gh_cli", "keyring")
+
+
 # ============================================================================
 # Credential Manager
 # ============================================================================
@@ -134,8 +137,19 @@ class CredentialManager:
         for source_spec in self.config.sources:
             if isinstance(source_spec, str):
                 source = self._create_source_from_name(source_spec)
-                if source:
-                    sources.append(source)
+                if source is None:
+                    # A typo ("ghcli") used to drop the source silently, and a manager with no sources
+                    # resolves no token without saying why. The name is echoed only when it looks like a
+                    # name: a string in this list may be a token put there by mistake.
+                    shown = (
+                        f" {source_spec!r}"
+                        if len(source_spec) <= 32 and source_spec.isidentifier()
+                        else ""
+                    )
+                    raise ConfigurationError(
+                        f"unknown credential source{shown}: the names are {', '.join(_SOURCE_NAMES)}"
+                    )
+                sources.append(source)
             elif isinstance(source_spec, CredentialSource):
                 sources.append(source_spec)
             else:
@@ -154,9 +168,7 @@ class CredentialManager:
             return GhCliSource(timeout=self.config.timeout)
         elif name == "keyring":
             return KeyringSource()
-        else:
-            # Unknown source name
-            return None
+        return None
 
     @staticmethod
     def _is_available(source: CredentialSource) -> bool:

@@ -293,12 +293,18 @@ class TestCredentialManager:
         assert info["mock"] in [True, False]
 
     def test_invalid_source_name(self):
-        """Handles invalid source names gracefully."""
-        config = CredentialConfig(sources=["env", "invalid_source"])
-        manager = CredentialManager(config)
+        """An unknown source name is a ConfigurationError naming the valid ones."""
+        config = CredentialConfig(sources=["env", "ghcli"])
 
-        # Should only have env source
-        assert len(manager._sources) == 1
+        with pytest.raises(ConfigurationError, match="ghcli") as info:
+            CredentialManager(config)
+        assert "env, gh_cli, keyring" in str(info.value)
+
+    def test_an_unknown_source_name_that_is_not_a_name_is_not_echoed(self):
+        secret = "ghp_" + "a" * 36 + " extra"
+        with pytest.raises(ConfigurationError) as info:
+            CredentialManager(CredentialConfig(sources=[secret]))
+        assert secret not in str(info.value)
 
     def test_invalid_source_type(self):
         """Raises error for invalid source type."""
