@@ -235,4 +235,3 @@ async def iter_blob_packs(
             continue
         seen.add(got.pack_checksum)
         yield got
-
