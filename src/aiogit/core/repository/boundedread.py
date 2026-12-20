@@ -8,6 +8,7 @@ end. A repository directory is untrusted input (a downloaded archive, a shared c
 from __future__ import annotations
 
 from pathlib import Path
+from typing import BinaryIO
 
 from ...errors import CorruptDataError
 
@@ -19,6 +20,7 @@ __all__ = [
     "MAX_REF_FILE_BYTES",
     "MAX_SHALLOW_BYTES",
     "MAX_TAG_RECORD_BYTES",
+    "check_size",
     "read_bounded_bytes",
     "read_bounded_text",
 ]
@@ -37,24 +39,63 @@ MAX_SHALLOW_BYTES = 64 * 1024**2
 MAX_TAG_RECORD_BYTES = 256 * 1024**2
 
 
+_CHUNK = 1 << 20
+
+
+def _read_at_most(handle: BinaryIO, count: int, expected: int | None = None) -> bytes:
+    """Up to ``count`` bytes from ``handle`` without ever allocating for more than the file holds.
+
+    ``handle.read(count)`` allocates ``count`` bytes before it reads any, so a limit of 2 GiB cost 2 GiB of
+    address space to read a 40-byte file. ``expected`` is the size the file had when it was last looked at: a
+    first read of ``expected + 1`` bytes (one more than the file held, to see whether it grew) is taken in one
+    piece, and anything beyond it is read in chunks.
+    """
+    first = min(count, _CHUNK if expected is None else expected + 1)
+    data = handle.read(first)
+    if len(data) < first or len(data) == count:
+        return data
+    parts = [data]
+    have = len(data)
+    while have < count:
+        chunk = handle.read(min(_CHUNK, count - have))
+        if not chunk:
+            break
+        parts.append(chunk)
+        have += len(chunk)
+    return b"".join(parts)
+
+
+def _too_big(path: Path, limit: int, what: str | None) -> CorruptDataError:
+    return CorruptDataError(
+        f"{what or path.name} is larger than the {limit} bytes it may hold, so it was not read. "
+        f"hint: {path} is not a usable git file; check or remove it"
+    )
+
+
+def check_size(path: Path, limit: int, *, what: str | None = None) -> int:
+    """The size of ``path``, or :class:`CorruptDataError` (as :func:`read_bounded_bytes` raises) if it is over ``limit``.
+
+    For a caller that maps the file instead of reading it. ``OSError`` propagates.
+    """
+    size = path.stat().st_size
+    if size > limit:
+        raise _too_big(path, limit, what)
+    return size
+
+
 def read_bounded_bytes(path: Path, limit: int, *, what: str | None = None) -> bytes:
     """The bytes of ``path``; :class:`CorruptDataError` if it holds over ``limit`` bytes.
 
     The size is checked first, so a file far over the limit is refused without being read; at most
-    ``limit + 1`` bytes are read in any case, so a file that grows meanwhile cannot get past it. ``OSError``
-    propagates as it does from ``Path.read_bytes``. ``what`` names the file in the message (default: its name).
+    ``limit + 1`` bytes are read in any case, so a file that grows meanwhile cannot get past it, and memory is
+    allocated for the file, not for the limit. ``OSError`` propagates as it does from ``Path.read_bytes``.
+    ``what`` names the file in the message (default: its name).
     """
-    name = what or path.name
-    too_big = CorruptDataError(
-        f"{name} is larger than the {limit} bytes it may hold, so it was not read. "
-        f"hint: {path} is not a usable git file; check or remove it"
-    )
-    if path.stat().st_size > limit:
-        raise too_big
+    size = check_size(path, limit, what=what)
     with path.open("rb") as handle:
-        data = handle.read(limit + 1)
+        data = _read_at_most(handle, limit + 1, size)
     if len(data) > limit:
-        raise too_big
+        raise _too_big(path, limit, what)
     return data
 
 
@@ -62,10 +103,11 @@ def read_bounded_text(path: Path, limit: int, *, encoding: str = "utf-8") -> str
     """The text of ``path``, decoded with ``errors="replace"``; :class:`CorruptDataError` if it holds over ``limit`` bytes.
 
     ``OSError`` (a missing or unreadable file) propagates as it does from ``Path.read_text``. At most
-    ``limit + 1`` bytes are read, so the size of the file does not matter.
+    ``limit + 1`` bytes are read, so the size of the file does not matter, and memory is allocated for what the
+    file holds, not for the limit.
     """
     with path.open("rb") as handle:
-        data = handle.read(limit + 1)
+        data = _read_at_most(handle, limit + 1)
     if len(data) > limit:
         raise CorruptDataError(
             f"{path.name} is larger than the {limit} bytes it may hold, so it was not read. "

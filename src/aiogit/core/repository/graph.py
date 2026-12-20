@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import heapq
 import re
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,6 +24,9 @@ from pathlib import Path
 from ...errors import CommitNotFoundError, CorruptDataError
 from .boundedread import MAX_SHALLOW_BYTES, read_bounded_text
 from .checkout import ObjectExtractor
+
+# How many parsed commits a CommitGraph keeps: the frontier of a walk, not its history.
+_CACHE_COMMITS = 16384
 
 _OID_RE = re.compile(r"^[0-9a-f]{40}$|^[0-9a-f]{64}$")
 _IDENT_RE = re.compile(r"^(.*?) ?<([^>]*)> ?(-?\d+)(?: ([+-]\d{4}))?\s*$")
@@ -129,11 +133,12 @@ class CommitGraph:
         self.git_dir = Path(git_dir)
         self.extractor = ObjectExtractor(self.git_dir)
         self.shallow = read_shallow(self.git_dir)
-        self._cache: dict[str, Commit] = {}
+        self._cache: OrderedDict[str, Commit] = OrderedDict()
 
     async def commit(self, oid: str) -> Commit:
         cached = self._cache.get(oid)
         if cached is not None:
+            self._cache.move_to_end(oid)
             return cached
         if not _OID_RE.match(oid):
             raise CommitNotFoundError(
@@ -154,24 +159,28 @@ class CommitGraph:
                 shallow=True,
             )
         self._cache[oid] = parsed
+        # the commits a walk is about to come back to are the recent ones; a history of millions is not kept whole
+        if len(self._cache) > _CACHE_COMMITS:
+            self._cache.popitem(last=False)
         return parsed
 
     async def excluded(self, stop_at: Iterable[str]) -> set[str]:
         """Every commit reachable from ``stop_at`` (the tips included)."""
         seen: set[str] = set()
         stack = list(stop_at)
-        while stack:
-            oid = stack.pop()
-            if oid in seen:
-                continue
-            seen.add(oid)
-            try:
-                commit = await self.commit(oid)
-            except CommitNotFoundError:
-                # An excluded boundary we do not hold cannot hide anything
-                # we could walk to; git tolerates it the same way.
-                continue
-            stack.extend(commit.parents)
+        with self.extractor.hold():
+            while stack:
+                oid = stack.pop()
+                if oid in seen:
+                    continue
+                seen.add(oid)
+                try:
+                    commit = await self.commit(oid)
+                except CommitNotFoundError:
+                    # An excluded boundary we do not hold cannot hide anything
+                    # we could walk to; git tolerates it the same way.
+                    continue
+                stack.extend(commit.parents)
         return seen
 
     async def walk(
@@ -181,6 +190,22 @@ class CommitGraph:
         limit: int | None = None,
         stop_at: Iterable[str] = (),
         first_parent: bool = False,
+    ) -> AsyncIterator[Commit]:
+        # The packs stay mapped while the walk is suspended between commits; they are let go when it ends, or when
+        # a consumer that stops early closes it (``aclose``) or drops it.
+        with self.extractor.hold():
+            async for commit in self._walk(
+                tips, limit=limit, stop_at=stop_at, first_parent=first_parent
+            ):
+                yield commit
+
+    async def _walk(
+        self,
+        tips: Iterable[str],
+        *,
+        limit: int | None,
+        stop_at: Iterable[str],
+        first_parent: bool,
     ) -> AsyncIterator[Commit]:
         if limit is not None and limit <= 0:
             return

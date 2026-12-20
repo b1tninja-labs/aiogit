@@ -9,13 +9,14 @@ so :func:`write_index` is part of the checkout path rather than a nicety.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import re
 import stat
 import struct
 import zlib
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -38,6 +39,7 @@ from ..objects.format import (
 from .atomic import atomic_symlink, atomic_write_bytes, locked_write_bytes
 from .boundedread import MAX_INDEX_BYTES, MAX_INDEX_ENTRIES, read_bounded_bytes
 from .fetch import _MAX_INFLATE_RATIO, DEFAULT_MAX_INFLATED_BYTES, ObjectSet
+from .packstore import PackStore, StoreFallback
 
 # Git tree modes.
 #
@@ -121,12 +123,20 @@ class ObjectExtractor:
     The repository's object format (``extensions.objectformat`` in its config, else ``sha1``) sets the size of
     the object ids in trees and packs; pass ``algo`` to override it.
 
-    The repository's own packs are read whole and resolved in memory. ``max_inflated_bytes`` is the per-pack cap on
-    the bytes a pack inflates to and its deltas reconstruct (:meth:`ObjectSet.from_packs`); it is ``None``, off,
-    because a repository this library cloned may legitimately hold packs of tens of gigabytes, and a caller who
-    reads a repository it did not make should set it. Whatever it is, a pack entry that declares more bytes than its
-    remaining compressed bytes could ever inflate to, and a loose object that does the same, are
-    :class:`~aiogit.errors.CorruptDataError` before anything is inflated.
+    An object is read out of the repository's packs through the pack's ``.idx``: the entry and the deltas it hangs
+    from are inflated, the pack file is mapped (not read) for as long as that takes, and a bounded cache keeps the
+    bases just rebuilt. Nothing else in the pack is touched, so a commit costs a commit in a pack of any size. A pack
+    whose index cannot be read, or an entry that does not check out against its name, is read the old way instead:
+    every pack whole, resolved in memory (:class:`ObjectSet`), which is also how :meth:`extract_all_objects` and
+    :meth:`list_objects` read. ``max_inflated_bytes`` caps the bytes a pack inflates to and its deltas reconstruct
+    in that whole read (:meth:`ObjectSet.from_packs`), and the size of any one entry or rebuilt object in the
+    one-at-a-time read; it is ``None``, off, because a repository this library cloned may legitimately hold packs of
+    tens of gigabytes, and a caller who reads a repository it did not make should set it. Whatever it is, a pack
+    entry that declares more bytes than its remaining compressed bytes could ever inflate to, and a loose object that
+    does the same, are :class:`~aiogit.errors.CorruptDataError` before anything is inflated.
+
+    No pack stays mapped once a method returns, so a pack can be replaced or deleted (a mapped file cannot be on
+    Windows). :meth:`hold`, or ``with extractor:``, keeps them mapped across many reads, and :meth:`close` ends it.
     """
 
     def __init__(
@@ -140,11 +150,13 @@ class ObjectExtractor:
         self.max_inflated_bytes = max_inflated_bytes
         self.algo = algo or read_object_format(git_dir)
         self.objects_dir = git_dir / "objects"
+        self._objects_str = str(self.objects_dir)
         self.pack_dir = self.objects_dir / "pack"
         # Resolved object tables, built on first use and reused: resolving a
         # pack's delta chains is expensive, and a checkout asks for thousands
         # of objects.
         self._pack_cache: list[ObjectSet] | None = None
+        self._store = PackStore(self.pack_dir, self.algo, max_inflated_bytes=max_inflated_bytes)
 
         # Hex OIDs the working tree needed but no pack could supply. Populated
         # during checkout so a caller can fetch them and check out again.
@@ -162,15 +174,19 @@ class ObjectExtractor:
         decompressed stream whole would put a literal ``blob 1234\\0`` at the
         start of every checked-out file.
         """
-        path = self.objects_dir / oid[:2] / oid[2:]
-        if not path.exists():
+        # opened directly: asking whether it exists first costs a second system call, and with the pack lookup
+        # now cheap that call was the largest part of reading a packed object
+        path = os.path.join(self._objects_str, oid[:2], oid[2:])
+        try:
+            with open(path, "rb") as handle:
+                raw = handle.read()
+        except OSError:
             return None
         lie: CorruptDataError | SizeLimitError | None = None
         try:
             # The header names the body's size, so inflate the header first and then no more than that: a
             # deflate bomb stored as a loose object stops at what it declares.
             inflater = zlib.decompressobj()
-            raw = path.read_bytes()
             head = inflater.decompress(raw, 64)
             # Split at the first NUL: everything before it is "<type> <length>".
             nul = head.find(b"\0")
@@ -228,8 +244,45 @@ class ObjectExtractor:
         self._pack_cache = [merged]
         return self._pack_cache
 
+    @contextlib.contextmanager
+    def hold(self) -> Iterator[ObjectExtractor]:
+        """Keep the packs mapped for the block, so many reads do not each map and unmap them."""
+        self._store.hold()
+        try:
+            yield self
+        finally:
+            self._store.release()
+
+    def __enter__(self) -> ObjectExtractor:
+        self._store.hold()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._store.release()
+
+    def close(self) -> None:
+        """Unmap every pack and drop what was cached. The extractor stays usable."""
+        self._store.close()
+
+    def pack_oids_with_prefix(self, prefix: str) -> list[str]:
+        """Hex names in the repository's packs that start with ``prefix``, read from the indexes when they can be."""
+        if self._store.usable:
+            return list(self._store.oids_with_prefix(prefix))
+        return [
+            key.hex()
+            for object_set in self._pack_sets()
+            for key in object_set.objects
+            if key.hex().startswith(prefix)
+        ]
+
     def _pack_object(self, oid: str) -> bytes | None:
         """Read a resolved object from whichever pack contains it."""
+        try:
+            found = self._store.read(oid)
+        except StoreFallback:
+            pass
+        else:
+            return None if found is None else found[1]
         for object_set in self._pack_sets():
             found = object_set.objects.get(bytes.fromhex(oid))
             if found is not None:
@@ -261,6 +314,16 @@ class ObjectExtractor:
         Keys are OIDs; values are raw (uncompressed) object bodies.
         """
         return await self.extract_all_objects()
+
+    async def count_pack_objects(self) -> int:
+        """How many distinct objects the repository's packs hold: ``len(await list_objects())`` without the objects.
+
+        Counted from the pack indexes (a name in two packs once), so no entry is inflated. A pack whose index
+        cannot be read is counted by reading the packs whole, as :meth:`list_objects` does.
+        """
+        if not self._store.usable:
+            return len(await self.extract_all_objects())
+        return self._store.count()
 
     async def extract_all_objects(self) -> dict[str, bytes]:
         """Extract every object from every pack, with deltas applied."""
@@ -365,6 +428,10 @@ class ObjectExtractor:
         """
         if len(commit_oid) in (hex_len(a) for a in ALGORITHMS):
             require_same_format(self.algo, format_of_hex(commit_oid), what=f"commit {commit_oid}")
+        with self.hold():
+            return await self._checkout_commit(commit_oid, dest)
+
+    async def _checkout_commit(self, commit_oid: str, dest: Path) -> list[TreeEntry]:
         commit_data = await self.extract_object(commit_oid)
         if not commit_data:
             raise CommitNotFoundError(f"commit {commit_oid} not found")
@@ -381,8 +448,9 @@ class ObjectExtractor:
         removals = _plan_removals(dest, old, new)
         _refuse_conflicts(dest, old, new, removals)
 
+        keep = _keep_paths(new)  # once: it names every directory of the new tree
         for rel in sorted(removals):
-            _remove_tracked(dest, rel, old[rel], keep=_keep_paths(new))
+            _remove_tracked(dest, rel, old[rel], keep=keep)
 
         for rel, entry in sorted(new.items()):
             await self._write_entry(dest, rel, entry, old.get(rel))
@@ -454,8 +522,12 @@ class ObjectExtractor:
             path.mkdir(parents=True, exist_ok=True)
             return
 
-        present = path.is_symlink() or path.exists()
-        if before is not None and before.oid == entry.oid and before.mode == entry.mode and present:
+        if (
+            before is not None
+            and before.oid == entry.oid
+            and before.mode == entry.mode
+            and (path.is_symlink() or path.exists())
+        ):
             return
 
         blob = await self.extract_object(entry.oid)
@@ -546,6 +618,21 @@ def _worktree_matches(path: Path, oid: str) -> bool:
     )
 
 
+def _kind(path: Path) -> str | None:
+    """``"link"``, ``"file"`` or ``"dir"`` for what is at ``path`` (not following a link), ``None`` for nothing else."""
+    try:
+        mode = os.lstat(path).st_mode
+    except OSError:
+        return None
+    if stat.S_ISLNK(mode):
+        return "link"
+    if stat.S_ISREG(mode):
+        return "file"
+    if stat.S_ISDIR(mode):
+        return "dir"
+    return None
+
+
 def _ancestors(rel: str) -> list[str]:
     parts = rel.split("/")
     return ["/".join(parts[:i]) for i in range(1, len(parts))]
@@ -586,6 +673,8 @@ def _refuse_conflicts(
         if (path.is_symlink() or path.is_file()) and not _worktree_matches(path, gone.oid):
             modified.add(rel)
 
+    # each parent directory is looked at once, however many of its files are checked out
+    looked_at: set[str] = set()
     for rel, entry in new.items():
         if entry.is_submodule:
             continue
@@ -594,10 +683,14 @@ def _refuse_conflicts(
             continue
         path = dest / rel
         for parent in _ancestors(rel):
-            p = dest / parent
-            if (p.is_symlink() or p.is_file()) and parent not in removals:
+            if parent in looked_at:
+                continue
+            looked_at.add(parent)
+            if _kind(dest / parent) in ("link", "file") and parent not in removals:
                 (modified if parent in old else untracked).add(parent)
-        if path.is_symlink() or path.is_file():
+        # one lstat says whether there is a link, a file, a directory or nothing at the path
+        kind = _kind(path)
+        if kind in ("link", "file"):
             if _worktree_matches(path, entry.oid):
                 continue
             if before is not None and not before.is_submodule:
@@ -606,7 +699,7 @@ def _refuse_conflicts(
                 modified.add(rel)
             else:
                 untracked.add(rel)
-        elif path.is_dir():
+        elif kind == "dir":
             # A directory becomes a file: whatever is inside has to be going away too.
             for inner in path.rglob("*"):
                 if inner.is_dir() and not inner.is_symlink():

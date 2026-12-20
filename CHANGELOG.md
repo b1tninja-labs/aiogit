@@ -19,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `REPLACE_BACKOFF_SECONDS`: clone, fetch and `apply_bundle` start by removing the `.<name>.<pid>.<8 hex>.tmp` files
   a killed process left in `.git` that are older than a day. Nothing else is removed, never a `.lock`. Temporary
   files of the working tree are not swept.
+- `tools/bench_scale.py`: an offline benchmark of index load and lookup, checkout of 100k files, `rev_list` over
+  100k commits, `collect_haves` and delta-heavy reads and saves, reporting wall time and peak memory of each in a
+  subprocess of its own.
 - `max_inflated_bytes: int | None = None` (keyword-only) on `apply_bundle` and `clone_with_bundle`: the per-pack
   inflation cap now reaches the bundle's pack, the repository's own packs read to complete a thin one
   (`missing_delta_bases`, `ObjectSet.from_packs`), the incremental fetch and the fill rounds. `clone_with_bundle`
@@ -102,6 +105,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the parent directory is fsynced after each rename (not for the working tree, which is written without fsync).
 - A bundle list's relative `uri` resolves against the URL the list was served from after redirects
   (`fetch_bundle_list`, `fetch_bundle_or_list`), not the URL first asked for.
+- `ObjectExtractor.count_pack_objects()` (new) counts the distinct objects in the repository's packs from their
+  indexes. `clone`, `checkout` and the CLI's status line used `len(await extractor.list_objects())`, which inflated
+  and held every object of every pack just to count them; they use the new method.
+- `ObjectExtractor.checkout_commit` computed the directories the new tree keeps once for every file it removed
+  (`_keep_paths`, quadratic in the files), asked the file system four to six questions about every file it wrote
+  (`is_symlink`, `is_file`, `is_dir`, `exists`), and about each parent directory once per file in it. It now
+  computes the set once, looks at a path with one `lstat`, and looks at each parent once.
+- Indexing a pack inflated it three times (`ObjectSet.from_packs`, then `build_pack_index`, then `ObjectSet.blocked`),
+  and `missing_delta_bases` twice more. `ObjectSet.from_packs` now records where every entry begins and ends and
+  which bases its REF_DELTAs ask for, and `build_pack_index` and `missing_delta_bases` use that: one walk of a pack.
+  The set keeps one tuple per object for its two tables, `build_pack_index` takes each entry's CRC from a
+  `memoryview` instead of a copy, and `_PackEntry` has slots. Behaviour and errors are unchanged (a hand-built
+  `ObjectSet` still has its pack walked by `build_pack_index`).
+- `ObjectExtractor` reads an object from the repository's packs through each pack's `.idx`: it inflates that entry
+  and the chain of deltas under it from a mapped pack and keeps a 64 MiB cache of the bases it rebuilt, instead of
+  reading every pack whole and resolving every object of it in memory the first time anything was asked for.
+  `extract_object`, `checkout_commit`, `CommitGraph`, `walk_commits`, `collect_haves` and abbreviated-name lookup
+  therefore cost the objects they touch, not the size of the repository. A rebuilt object is hashed and must be the
+  one asked for; a pack with an unreadable `.idx`, or an entry that does not check out, is read the old way (all
+  packs whole), as are `extract_all_objects` and `list_objects`. `max_inflated_bytes` bounds one entry's declared
+  size and one rebuilt object in the one-at-a-time read (the whole-pack total in the whole read). Additive:
+  `ObjectExtractor.hold()`, `close()` and the context manager keep the packs mapped across many reads (nothing stays
+  mapped once a method returns, so a pack can be replaced on Windows), `pack_oids_with_prefix()`, and the new
+  `aiogit.core.repository.packstore.PackStore`. `CommitGraph` keeps the last 16384 commits it parsed, not all of them.
+- A loose object is opened directly instead of after an `exists()` call (one system call fewer per object).
+- `PackFile` maps the pack while it reads an object instead of reading the whole file into memory when it is
+  opened, and `read_object` no longer copies everything after the entry (`data[pos:]`) to inflate it: it feeds
+  the decompressor in chunks. Nothing stays mapped between calls, so the pack can be deleted or replaced at any
+  time (a mapped file cannot be on Windows); `with PackFile(path) as pack:` holds one map for a run of reads and
+  `PackFile.close()` releases it early. New in `aiogit.core.objects.pack`: `MappedPack`, `RawEntry`, `read_entry`
+  and `open_pack_bytes`.
+- Walking a pack for `NativePackStore.save`, `missing_delta_bases` and `build_pack_index` fed every entry a 64 KiB
+  chunk and so copied up to 64 KiB per object (twice, with `unused_data`); the first chunk is now sized to the
+  entry and sliced through a `memoryview`.
+- `PackIndex` no longer builds a list of every name when it is loaded, and a lookup no longer scans them:
+  `get_offset` goes through the fan-out table and a binary search of the name table. `oids`, `crc32s`, `offsets`
+  and `large_offsets` are now read-only sequences that decode an item when asked (equal to a list of the same
+  items, supporting indexing, slicing, iteration, `len`, and `in` and `index` by lookup). Added `PackIndex.find`,
+  `PackIndex.get_crc32` and `in`. An index whose names disagree with its fan-out table is searched through a
+  table built from its names, as before.
 - Behaviour change: `CredentialConfig(sources=[...])` with a string that is not `"env"`, `"gh_cli"` or `"keyring"`
   (`"ghcli"`, say) is now a `ConfigurationError` naming the valid names, raised when the `CredentialManager` is
   built. It used to be dropped silently, so a typo left a manager with no source and no token and no message. A
@@ -132,6 +175,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as soon as the unfinished line passes 16 KiB (`fetch_bundle`, `fetch_bundle_or_list`).
 - `clone_with_bundle(fallback_to_fetch=True)` did not fall back when an `OSError` (disk full, permission) interrupted
   writing a bundle; the error is now a `LocalRepositoryError` and takes the same path as any other bundle failure.
+- `read_bounded_bytes` and `read_bounded_text` asked the file object for `limit + 1` bytes, which allocates that
+  many before reading any: reading a 40-byte index with the 2 GiB pack-index limit, or a small `.git/index` with its
+  1 GiB limit, reserved gigabytes. They now allocate for what the file holds; the limits are unchanged.
+- The pack index writer put an offset of 4 GiB or more (one with bit 31 clear) in a 4-byte slot and failed with
+  `struct.error`, so a pack past 4 GiB could not be indexed; every offset from 2 GiB up now goes in the 8-byte table.
 - `GhCliSource`: the `timeout` could be outlived. `subprocess.run` kills only the direct child and then waits for
   its pipes to close, so a grandchild that held them (a wrapper script, an auth helper `gh` started) kept the
   caller waiting well past it. `gh auth token` and `gh --version` now run under `Popen` with
