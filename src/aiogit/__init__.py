@@ -19,7 +19,12 @@ from .auth.credentials import (
 )
 from .core.objects.pack import PackFile, PackIndex, PackObject
 from .core.protocol.pkt_line import PktLineReader, PktLineResult, PktLineWriter
-from .core.protocol.upload_pack import FetchResult, GitProtocolV2Client, RemoteRef
+from .core.protocol.upload_pack import (
+    FetchFileResult,
+    FetchResult,
+    GitProtocolV2Client,
+    RemoteRef,
+)
 from .core.repository.checkout import (
     ObjectExtractor,
     TreeEntry,
@@ -137,6 +142,7 @@ __all__ = [
     "EnvVarSource",
     "FetchError",
     "FilterNotSupportedError",
+    "FetchFileResult",
     "FetchResult",
     "GhCliSource",
     "GitHTTPClient",
