@@ -109,12 +109,22 @@ async with GitProtocolV2Client(url) as client:
 await client.fetch_to_file(wants, haves, "objects/pack/pack-x.pack")   # straight to a path, never deleted
 ```
 
-`dest` may be a path (written beside it as a `.part` file and renamed into place once the pack checks out), a
+`dest` may be a path (written beside it as a hidden `.<name>.<pid>.<8 hex>.tmp` file and renamed into place once the pack checks out), a
 binary stream (written to and left open) or `None`. With `None` the pack stays in memory up to `spool_threshold`
 bytes (64 MiB by default, `0` for always a file), then goes to a temporary file in `temp_dir`. The pack's trailing
 checksum, SHA-1 or SHA-256 as the server's object format says, is computed while the bytes arrive and checked
 against the last bytes: a mismatch is `CorruptDataError`. A failure, `max_bytes` or `max_pack_bytes` exceeded
 (`SizeLimitError`, raised mid-stream) or a cancelled task removes the partial file. `fetch` is unchanged.
+
+`clone`, `fetch`, `blobless_clone`, the blob fills and `clone_with_bundle` are large-pack safe: each pack is received with
+`fetch_to_file` into the repository's own `objects/pack` directory and, above 64 MiB, indexed and installed from that
+file with `save_file`, with commits and trees read through the pack indexes one object at a time. A bundle is
+downloaded to a file the same way (`fetch_bundle(..., spool_threshold=...)`) and applied with `apply_bundle`. Smaller
+packs run the code they always did, chosen by size and never by a cap. Measured against a loopback server with a 284 MiB
+pack (a 160 MiB thin increment, 320 MiB of blobs for the blobless fill): the process grew by 31 MiB for the clone, 32 MiB
+for the fetch, 31 MiB for the blobless clone and 32 MiB for the bundle clone, with the delta cache, in-memory threshold
+and object cache lowered to 32, 16 and 16 MiB (their defaults, 256, 64 and 64 MiB, are fixed amounts and do not grow with
+the pack); `git fsck --full` is clean.
 
 ## Commit history and bundles
 

@@ -26,8 +26,8 @@ import pytest
 from test_bundle_e2e import _git_dir, linear, make_bundle
 from test_incremental_fetch import _advance
 
-from aiogit import AiogitError, apply_bundle, clone, fetch, parse_bundle
-from aiogit.core.repository import atomic
+from aiogit import AiogitError, apply_bundle, clone, fetch, parse_bundle, parse_bundle_file
+from aiogit.core.repository import atomic, indexer
 from aiogit.core.repository.atomic import (
     LockHeldError,
     atomic_write_bytes,
@@ -62,6 +62,14 @@ class _FailingOs:
             return real(*args, **kwargs)
 
         return wrapper
+
+
+@pytest.fixture(params=["memory", "file"])
+def pack_mode(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Whether packs travel in memory (as under the streaming threshold) or as files (as above it)."""
+    if request.param == "file":
+        monkeypatch.setattr(indexer, "STREAMING_THRESHOLD_BYTES", 0)
+    return str(request.param)
 
 
 @contextmanager
@@ -147,7 +155,7 @@ async def _every_failure(
 
 @pytest.mark.parametrize("point", POINTS)
 async def test_a_clone_interrupted_at_any_write_leaves_a_consistent_repository_and_retries(
-    git_server, tmp_path, monkeypatch, point
+    git_server, tmp_path, monkeypatch, point, pack_mode
 ) -> None:
     url = git_server.url(NAME)
     expected = {"README": b"Hello World!\nSecond line.\n"}
@@ -172,7 +180,7 @@ async def test_a_clone_interrupted_at_any_write_leaves_a_consistent_repository_a
 
 @pytest.mark.parametrize("point", POINTS)
 async def test_a_fetch_interrupted_at_any_write_leaves_a_consistent_repository_and_retries(
-    git_server, tmp_path, monkeypatch, point
+    git_server, tmp_path, monkeypatch, point, pack_mode
 ) -> None:
     url = git_server.url(NAME)
     repo = git_server.repos[NAME]
@@ -276,7 +284,7 @@ def _files(repo, tree: bytes, width: int, prefix: str = "") -> dict[str, list[by
 
 @pytest.mark.parametrize("point", POINTS)
 async def test_a_bundle_applied_with_an_interrupted_write_leaves_nothing_a_ref_names_missing(
-    tmp_path, monkeypatch, point
+    tmp_path, monkeypatch, point, pack_mode
 ) -> None:
     from conftest import FakeRepo
 
@@ -293,19 +301,31 @@ async def test_a_bundle_applied_with_an_interrupted_write_leaves_nothing_a_ref_n
         _git_dir(root, "sha1")
         apply_bundle(root / ".git", parse_bundle(first))
 
+    def second_bundle(n: int) -> Any:
+        """The second bundle as the mode has it: parsed from bytes, or a file that is consumed by the apply."""
+        if pack_mode == "memory":
+            return parse_bundle(second)
+        source = tmp_path / f"b{n}" / "second.bundle"
+        source.write_bytes(second)
+        return parse_bundle_file(source, temp_dir=tmp_path / f"b{n}")
+
     async def attempt(n: int) -> Any:
         git_dir = tmp_path / f"b{n}" / ".git"
+        bundle = second_bundle(n)
         try:
-            return apply_bundle(git_dir, parse_bundle(second))
+            return apply_bundle(git_dir, bundle, consume=pack_mode == "file")
         except OSError as exc:
             assert "injected" in str(exc)
+        finally:
+            bundle.close()
 
     async def after_failure(n: int) -> None:
         git_dir = tmp_path / f"b{n}" / ".git"
         await _consistent(git_dir)
         # nothing of the second bundle is advertised without its objects, and the first is intact
         assert list_refs(git_dir, ("refs/heads/",))["refs/heads/main"] in (c1, c3)
-        written = apply_bundle(git_dir, parse_bundle(second))
+        with second_bundle(n) as retry:
+            written = apply_bundle(git_dir, retry, consume=pack_mode == "file")
         assert written["refs/heads/main"] == c3
         await _consistent(git_dir)
         _fsck(git_dir)

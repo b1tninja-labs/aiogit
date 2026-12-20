@@ -28,6 +28,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `atomic_write_chunks` and `atomic_install_file` in `core/repository/atomic.py`: the crash-safe write of content
   produced piece by piece, and of a file moved or copied into place without reading it whole.
 - `tools/bench_scale.py` scenarios `stream_old`, `stream_new`, `stream_save` and `blobs_stream`.
+- Large-pack safe clone, fetch and bundle clone. `clone`, `clone_or_raise`, `fetch`, `fetch_or_raise`, `blobless_clone`,
+  `shallow_clone`, `parallel_clone`, the blob-fill rounds and `clone_with_bundle` request each
+  pack with `fetch_to_file` (a temporary file inside `.git/objects/pack`, so the install is a same-volume rename) and
+  install a pack larger than `indexer.STREAMING_THRESHOLD_BYTES` (64 MiB) with `save_file(move=True, fix_thin=True)`,
+  walking history and trees through `PackStore` one object at a time. A pack under the threshold takes the code it
+  always did; the choice is made by the pack's actual size and there is no cap. A thin pack's missing bases are fetched
+  in follow-up rounds with the held commits as `have` lines. Results (`NativeGitResult` fields) are unchanged; with
+  packs that are files the filled objects of a blobless clone are in packs, so `object_count` is larger by their number
+  than with loose objects. The whole-pack functions `fetch_pack_set` and `fetch_missing_blobs` of `core/repository/fetch.py`
+  are unchanged and no longer used by these operations. Measured with a synthetic 284-320 MiB pack served from disk by a loopback server: memory
+  grew by 31 MiB for a clone, an incremental thin fetch, a blobless clone with its blob fill and a bundle clone, where
+  the previous code grew by more than the pack.
+- `ThinPackError(message="", *, missing=(), held_commits=(), url=None, status=None, cause=None)`: the new keyword-only
+  attributes `missing` (names of the bases a thin pack lacks) and `held_commits` (commits of the pack, for `have`
+  lines) are filled by `index_pack`.
+- `fetch_bundle(..., spool_threshold=None, temp_dir=None)` and `fetch_bundle_or_list(..., spool_threshold=None,
+  temp_dir=None)`: with a threshold the bundle's pack goes to a temporary file past that many bytes while it downloads
+  (the size bound counted on every chunk), and the `Bundle` holds it as `pack_path`. `Bundle.pack_path`, `pack_size`,
+  `open_pack()`, `close()` and the context manager are additive; `pack_data` is `b""` for a file-backed bundle.
+  `parse_bundle_file(path, *, temp_dir=None, spool_threshold=0, ...)` parses a bundle on disk the same way, and
+  `apply_bundle(..., consume=False)` takes such a bundle (the trailer verified a megabyte at a time, installed with
+  `save_file`; `consume=True` moves the file). Without a threshold nothing changes.
 
 - `GitProtocolV2Client.fetch_to_file(want_oids, have_oids=None, dest=None, *, deepen, deepen_since, filter_spec,
   want_refs, max_bytes, shallow_oids, spool_threshold=64 MiB, temp_dir=None)` and `FetchFileResult` (exported from

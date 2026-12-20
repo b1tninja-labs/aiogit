@@ -117,6 +117,19 @@ the same one is used for every request of it.
   are those of `ObjectSet`: `max_inflated_bytes` bounds the declared sizes of all entries and, separately, what the
   deltas reconstruct. `tools/bench_scale.py` (`stream_old`, `stream_new`, `stream_save`) measures it; `tests/test_stream_index.py`
   pins it against `build_pack_index` byte for byte and against git when git is installed.
+- **Operations on large packs (`core/repository/streamfetch.py`, `ops.py`, `bundle_apply.py`).** `request_pack` asks for a
+  pack with `fetch_to_file`, spooling to a temporary file named like an `atomic` temp (`.aiogit-pack.<pid>.<8 hex>.tmp`,
+  so `sweep_stale_temps` removes what a killed run left) in `objects/pack`; `install` hands a file to `save_file(move=True,
+  fix_thin=True)` and a memory-resident pack to `save`. Which one applies is the pack's actual size against
+  `indexer.STREAMING_THRESHOLD_BYTES`. `fetch_and_save_pack_set` is the clone loop: a thin first pack raises
+  `ThinPackError` carrying the bases it lacks and the commits it holds, and up to eight follow-up rounds ask for the
+  bases with those commits as `have` lines. Blob-fill rounds (`iter_blob_packs`, `_fill_round`) walk trees through
+  `PackStore`/`ObjectExtractor`; a memory-resident fill pack becomes loose objects, a file a pack. `clone_with_bundle`
+  downloads each bundle to a file (`fetch_bundle(spool_threshold=, temp_dir=)`), `apply_bundle(consume=True)` verifies
+  the trailer in 1 MiB chunks and installs it with `save_file`, and what the repository holds is asked of the pack
+  indexes (`_RepoObjects`) instead of a set of every name. The write order and the crash-safety points are unchanged:
+  the `.pack` renamed first, the `.idx` last, refs after; `tests/test_crash_safety.py` runs clone, fetch and bundle apply
+  in both modes.
 - **Crash safety (`core/repository/atomic.py`).** A file is never seen half-written. `atomic_write_bytes` writes
   `.<name>.<pid>.<8 hex>.tmp` beside the target, fsyncs it and renames it over the target (the parent directory is
   fsynced afterwards on POSIX); `locked_write_bytes` and `ref_lock` take git's `<file>.lock` with `O_EXCL` for refs,
