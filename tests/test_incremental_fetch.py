@@ -25,7 +25,7 @@ from aiogit import (
     fetch,
     fetch_or_raise,
 )
-from aiogit.core.protocol.upload_pack import FetchResult, GitProtocolV2Client
+from aiogit.core.protocol.upload_pack import FetchFileResult, GitProtocolV2Client
 from aiogit.core.repository.incremental import collect_haves, pack_object_count
 from aiogit.errors import FetchError, ObjectNotFoundError
 
@@ -303,10 +303,10 @@ async def test_a_pack_without_the_new_tip_changes_no_ref(
     empty = b"PACK" + struct.pack(">II", 2, 0)
     empty += hashlib.sha1(empty).digest()
 
-    async def nothing(self: GitProtocolV2Client, *a: object, **kw: object) -> FetchResult:
-        return FetchResult(pack_data=empty)
+    async def nothing(self: GitProtocolV2Client, *a: object, **kw: object) -> FetchFileResult:
+        return FetchFileResult(pack_size=len(empty), _memory=empty)
 
-    monkeypatch.setattr(GitProtocolV2Client, "fetch", nothing)
+    monkeypatch.setattr(GitProtocolV2Client, "fetch_to_file", nothing)
     with pytest.raises(FetchError, match="no ref was changed"):
         await fetch_or_raise(git_server.url(NAME), dest, timeout=60)
     assert _ref(dest, "refs/remotes/origin/master") == c2

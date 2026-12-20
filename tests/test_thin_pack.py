@@ -17,7 +17,7 @@ import pytest
 from conftest import BLOB, OFS_DELTA, REF_DELTA, FakeRepo, PackEntry, _make_delta, assemble_pack
 
 from aiogit import clone, fetch_or_raise
-from aiogit.core.protocol.upload_pack import FetchResult, GitProtocolV2Client
+from aiogit.core.protocol.upload_pack import FetchFileResult, GitProtocolV2Client
 from aiogit.core.repository.fetch import (
     NativePackStore,
     ObjectSet,
@@ -70,15 +70,16 @@ async def _fsck(dest: pathlib.Path) -> None:
 
 
 def _record_packs(monkeypatch: pytest.MonkeyPatch) -> list[bytes]:
-    real = GitProtocolV2Client.fetch
+    real = GitProtocolV2Client.fetch_to_file
     seen: list[bytes] = []
 
-    async def recording(self: GitProtocolV2Client, *a: object, **kw: object) -> FetchResult:
+    async def recording(self: GitProtocolV2Client, *a: object, **kw: object) -> FetchFileResult:
         result = await real(self, *a, **kw)  # type: ignore[arg-type]
-        seen.append(result.pack_data)
+        with result.open() as handle:
+            seen.append(handle.read())
         return result
 
-    monkeypatch.setattr(GitProtocolV2Client, "fetch", recording)
+    monkeypatch.setattr(GitProtocolV2Client, "fetch_to_file", recording)
     return seen
 
 

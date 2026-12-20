@@ -11,6 +11,7 @@ import subprocess
 import zlib
 from pathlib import Path
 
+from aiogit.core.objects.format import read_object_format
 from aiogit.core.objects.pack import PackIndex
 from aiogit.core.repository.packstore import PackStore
 
@@ -30,9 +31,10 @@ def objects(git_dir: Path) -> dict[str, tuple[int, bytes]]:
     """Every object of the repository: hex name -> (type number, body)."""
     objects_dir = git_dir / "objects"
     found: dict[str, tuple[int, bytes]] = {}
-    store = PackStore(objects_dir / "pack", "sha1")
+    algo = read_object_format(git_dir)
+    store = PackStore(objects_dir / "pack", algo)
     for idx in sorted((objects_dir / "pack").glob("pack-*.idx")):
-        for oid in PackIndex(idx, "sha1").oids:
+        for oid in PackIndex(idx, algo).oids:
             read = store.read(oid)
             assert read is not None, oid
             found[oid] = read

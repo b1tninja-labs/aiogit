@@ -36,14 +36,15 @@ from .core.repository.bundle_apply import _complete_thin_pack
 from .core.repository.fetch import (
     DEFAULT_MAX_INFLATED_BYTES,
     NativePackStore,
-    fetch_pack_set,
     missing_delta_bases,
     store_loose_objects,
 )
 from .core.repository.streamfetch import (
+    fetch_and_save_pack_set,
     header_count,
     install,
     iter_blob_packs,
+    request_pack,
     spool_threshold,
 )
 from .core.repository.graph import CommitGraph, read_shallow
@@ -53,7 +54,6 @@ from .core.repository.incremental import (
     collect_haves,
     current_branch,
     holds_tip,
-    pack_object_count,
     ref_prefixes,
     remote_branch_for,
     select_remote_refs,
@@ -79,6 +79,7 @@ from .errors import (
     NotARepositoryError,
     ObjectNotFoundError,
     ServerError,
+    ThinPackError,
     UnsupportedSchemeError,
     translate,
 )
@@ -873,23 +874,19 @@ async def clone(
         # A shallow fetch of a large repository comes back thin: the server
         # sends deltas whose bases it withholds, in several packs. Chase those
         # bases and index the whole set together.
-        packs, result = await fetch_pack_set(
-            repo_url,
-            want_oids=plan.wants,
-            timeout=timeout,
+        # The packs are stored as they arrive (a small one held in memory, a large one written to a file and
+        # indexed from it), objects first and then everything that names them: a clone interrupted here leaves no
+        # ref and no shallow file that points at objects which are not on disk.
+        landed = await fetch_and_save_pack_set(
+            client,
+            git_dir,
+            plan.wants,
             depth=depth,
             filter_spec=filter_spec,
             progress=tracker,
-            session=session,
             max_inflated_bytes=max_inflated_bytes,
-            client=client,
         )
-
-        # Objects first, then everything that names them: a clone interrupted here leaves no ref and no
-        # shallow file that points at objects which are not on disk.
-        NativePackStore(git_dir / "objects" / "pack", max_inflated_bytes=max_inflated_bytes).save(
-            packs[0], extra_packs=packs[1:]
-        )
+        result = landed.result
         if result.shallow_oids:
             locked_write_bytes(
                 git_dir / "shallow", ("\n".join(result.shallow_oids) + "\n").encode()
@@ -914,7 +911,7 @@ async def clone(
                 git_dir,
                 head_oid,
                 dest,
-                packs,
+                landed.packs,
                 timeout,
                 filter_spec,
                 progress=tracker,
@@ -935,7 +932,7 @@ async def clone(
             error="",
             returncode=0,
             commit_oid=head_oid,
-            pack_size=len(result.pack_data),
+            pack_size=landed.pack_size,
             object_count=object_count,
             refs_updated=updated,
             pruned=pruned,
@@ -1032,23 +1029,19 @@ async def clone_or_raise(
         git_dir = await _init_repo_layout(
             dest, repo_url, remote_name, object_format=await client.object_format()
         )
-        packs, result = await fetch_pack_set(
-            repo_url,
-            want_oids=plan.wants,
-            timeout=timeout,
+        # The packs are stored as they arrive (a small one held in memory, a large one written to a file and
+        # indexed from it), objects first and then everything that names them: a clone interrupted here leaves no
+        # ref and no shallow file that points at objects which are not on disk.
+        landed = await fetch_and_save_pack_set(
+            client,
+            git_dir,
+            plan.wants,
             depth=depth,
             filter_spec=filter_spec,
             progress=tracker,
-            session=session,
             max_inflated_bytes=max_inflated_bytes,
-            client=client,
         )
-
-        # Objects first, then everything that names them: a clone interrupted here leaves no ref and no
-        # shallow file that points at objects which are not on disk.
-        NativePackStore(git_dir / "objects" / "pack", max_inflated_bytes=max_inflated_bytes).save(
-            packs[0], extra_packs=packs[1:]
-        )
+        result = landed.result
         if result.shallow_oids:
             locked_write_bytes(
                 git_dir / "shallow", ("\n".join(result.shallow_oids) + "\n").encode()
@@ -1068,7 +1061,7 @@ async def clone_or_raise(
                 git_dir,
                 head_oid,
                 dest,
-                packs,
+                landed.packs,
                 timeout,
                 filter_spec,
                 progress=tracker,
@@ -1089,7 +1082,7 @@ async def clone_or_raise(
         error="",
         returncode=0,
         commit_oid=head_oid,
-        pack_size=len(result.pack_data),
+        pack_size=landed.pack_size,
         object_count=object_count,
         refs_updated=updated,
         pruned=pruned,
@@ -1450,25 +1443,39 @@ async def _fetch_new_objects(
     pack_dir = git_dir / "objects" / "pack"
     received_before = client.received
     result = None
+    got = None
     try:
-        result = await client.fetch(
-            want_oids=want_oids,
+        got = await request_pack(
+            client,
+            want_oids,
+            pack_dir=pack_dir,
             have_oids=haves,
             deepen=depth,
             filter_spec=filter_spec,
             shallow_oids=shallow,
         )
-        count = pack_object_count(result.pack_data)
-        if count:
+        result = got
+        count = header_count(got)
+        if count and got.pack_path is not None:
+            # a pack too large to hold: indexed from its file, completed from the repository if it is thin
+            try:
+                NativePackStore(pack_dir, max_inflated_bytes=max_inflated_bytes).save_file(
+                    got.pack_path, move=True, fix_thin=True
+                )
+            except ThinPackError:
+                result = None
+        elif count:
+            with got.open() as handle:
+                data = handle.read()
             if max_inflated_bytes is not None:
                 # the thin pack is completed (and so resolved) before the store sees it: bound it first
                 missing_delta_bases(
-                    result.pack_data,
+                    data,
                     read_object_format(git_dir),
                     max_inflated_bytes=max_inflated_bytes,
                 )
             NativePackStore(pack_dir, max_inflated_bytes=max_inflated_bytes).save(
-                _complete_thin_pack(git_dir, result.pack_data)
+                _complete_thin_pack(git_dir, data)
             )
     except EmptyPackError:
         if not haves:
@@ -1476,22 +1483,22 @@ async def _fetch_new_objects(
         result = None
     except ObjectNotFoundError:
         result = None
+    finally:
+        if got is not None:
+            got.close()
 
     if result is None:
-        packs, result = await fetch_pack_set(
-            client.repo_url,
+        landed = await fetch_and_save_pack_set(
+            client,
+            git_dir,
             want_oids,
-            timeout=client.timeout,
             depth=depth,
             filter_spec=filter_spec,
             progress=client.progress,
-            client=client,
             max_inflated_bytes=max_inflated_bytes,
         )
-        NativePackStore(pack_dir, max_inflated_bytes=max_inflated_bytes).save(
-            packs[0], extra_packs=packs[1:]
-        )
-        count = sum(pack_object_count(p) for p in packs)
+        result = landed.result
+        count = landed.object_count
 
     update_shallow(git_dir, result.shallow_oids, result.unshallow_oids)
     return client.received - received_before, count
