@@ -41,6 +41,7 @@ import re
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from typing import Protocol
 from urllib.parse import urlparse
 
 import aiohttp
@@ -133,6 +134,49 @@ class FetchResult:
     @property
     def ok(self) -> bool:
         return bool(self.pack_data)
+
+
+class _PackSink(Protocol):
+    """Where the pack bytes of one fetch response go: side-band channel 1, in the order they arrive."""
+
+    ended_by_flush: bool
+
+    @property
+    def size(self) -> int:
+        """Pack bytes written since :meth:`begin`."""
+
+    def begin(self) -> None:
+        """A ``packfile`` section starts. Anything an earlier section wrote is discarded."""
+
+    def write(self, data: bytes) -> None: ...
+
+    def buffered(self) -> bytes:
+        """The whole pack, for a sink that holds it in memory."""
+
+
+class _MemorySink:
+    """The pack in a ``bytearray``: what :meth:`GitProtocolV2Client.fetch` has always done."""
+
+    def __init__(self) -> None:
+        self._pack = bytearray()
+        self.ended_by_flush = False
+
+    @property
+    def size(self) -> int:
+        return len(self._pack)
+
+    def begin(self) -> None:
+        self._pack = bytearray()
+
+    def write(self, data: bytes) -> None:
+        self._pack.extend(data)
+
+    def buffered(self) -> bytes:
+        return bytes(self._pack)
+
+
+# What the section parsers fill in; :class:`FetchFileResult` joins it with the file-writing fetch.
+_Sections = FetchResult
 
 
 @dataclass(frozen=True)
@@ -496,6 +540,44 @@ class GitProtocolV2Client:
         commits the local repository holds as shallow boundaries (``.git/shallow``); they are sent as ``shallow``
         lines when the server advertises that feature.
         """
+        result = FetchResult()
+        sink = _MemorySink()
+        await self._run_fetch(
+            result,
+            sink,
+            want_oids,
+            have_oids,
+            deepen,
+            deepen_since,
+            filter_spec,
+            want_refs,
+            max_bytes,
+            shallow_oids,
+        )
+        result.pack_data = sink.buffered()
+        if not result.pack_data:
+            raise EmptyPackError(
+                "server returned no pack data; the repository may be empty",
+                url=self._upload_pack_url(),
+            )
+
+        return result
+
+    async def _run_fetch(
+        self,
+        result: _Sections,
+        sink: _PackSink,
+        want_oids: list[str],
+        have_oids: list[str] | None,
+        deepen: int | None,
+        deepen_since: int | None,
+        filter_spec: str | None,
+        want_refs: list[str] | None,
+        max_bytes: int | None,
+        shallow_oids: list[str] | None,
+    ) -> None:
+        """Send one ``fetch`` request and parse the answer into ``result`` (the non-pack sections) and ``sink``
+        (the pack bytes). The one place a fetch request is made, whether the pack is buffered or written out."""
         if max_bytes is not None:
             self.max_bytes = max_bytes
         server_caps = await self.discover_capabilities()
@@ -520,7 +602,7 @@ class GitProtocolV2Client:
             shallow_oids=shallow_oids,
         )
 
-        result = FetchResult(server_agent=server_caps.get("agent", ""))
+        result.server_agent = server_caps.get("agent", "")
         url = self._upload_pack_url()
 
         try:
@@ -549,22 +631,30 @@ class GitProtocolV2Client:
                         self.progress.fetch_started(len(want_oids))
 
                     reader = PktLineReader(resp.content)
-                    await self._read_response(reader, result)
+                    await self._read_response(reader, result, sink)
         except FetchError:
             raise
         except Exception as exc:
             raise translate(exc, url=url) from exc
 
-        if not result.pack_data:
-            raise EmptyPackError(
-                "server returned no pack data; the repository may be empty",
-                url=url,
-            )
+    async def _read_response(
+        self, reader: PktLineReader, result: _Sections, sink: _PackSink | None = None
+    ) -> None:
+        """Parse the v2 response, which is a sequence of sections.
 
-        return result
+        The shallow-info, wanted-refs and acknowledgments sections fill ``result``; the pack bytes go to
+        ``sink``. Without one the pack is buffered and, for a :class:`FetchResult`, left in ``pack_data``.
+        """
+        buffered = sink is None
+        if sink is None:
+            sink = _MemorySink()
+        await self._read_sections(reader, result, sink)
+        if buffered and isinstance(result, FetchResult):
+            result.pack_data = sink.buffered()
 
-    async def _read_response(self, reader: PktLineReader, result: FetchResult) -> None:
-        """Parse the v2 response, which is a sequence of sections."""
+    async def _read_sections(
+        self, reader: PktLineReader, result: _Sections, sink: _PackSink
+    ) -> None:
         while True:
             res = await reader.read()
 
@@ -584,7 +674,7 @@ class GitProtocolV2Client:
             elif header == "acknowledgments":
                 await self._read_acknowledgments(reader, result)
             elif header.startswith("packfile"):
-                await self._read_packfile(reader, result)
+                await self._read_packfile(reader, sink)
             elif header.startswith("ERR "):
                 raise ServerSideError(header[4:], url=self.repo_url)
 
@@ -597,7 +687,7 @@ class GitProtocolV2Client:
             )
         return lines + 1
 
-    async def _read_shallow_info(self, reader: PktLineReader, result: FetchResult) -> None:
+    async def _read_shallow_info(self, reader: PktLineReader, result: _Sections) -> None:
         """Read shallow/unshallow lines until the section ends.
 
         The section is terminated by a delimiter (0001) or a flush (0000);
@@ -618,7 +708,7 @@ class GitProtocolV2Client:
             elif res in (PktLineResult.DELIMITER, PktLineResult.FLUSH, PktLineResult.EOF):
                 return
 
-    async def _read_wanted_refs(self, reader: PktLineReader, result: FetchResult) -> None:
+    async def _read_wanted_refs(self, reader: PktLineReader, result: _Sections) -> None:
         lines = 0
         while True:
             res = await reader.read()
@@ -631,7 +721,7 @@ class GitProtocolV2Client:
             elif res in (PktLineResult.DELIMITER, PktLineResult.FLUSH, PktLineResult.EOF):
                 return
 
-    async def _read_acknowledgments(self, reader: PktLineReader, result: FetchResult) -> None:
+    async def _read_acknowledgments(self, reader: PktLineReader, result: _Sections) -> None:
         lines = 0
         while True:
             res = await reader.read()
@@ -648,22 +738,24 @@ class GitProtocolV2Client:
             elif res in (PktLineResult.DELIMITER, PktLineResult.FLUSH, PktLineResult.EOF):
                 return
 
-    async def _read_packfile(self, reader: PktLineReader, result: FetchResult) -> None:
+    async def _read_packfile(self, reader: PktLineReader, sink: _PackSink) -> None:
         """Read the side-band-64k multiplexed packfile stream.
 
         The pack section ends at the next flush packet. Progress messages
         (channel 2) can be interleaved with pack data (channel 1) at any
         point, including after the pack bytes, so keep reading until flush/EOF.
         """
-        pack = bytearray()
+        sink.begin()
         while True:
             res = await reader.read()
 
             if res is PktLineResult.EOF:
+                sink.ended_by_flush = False
                 break
 
             if res is PktLineResult.FLUSH:
                 # End of the packfile section.
+                sink.ended_by_flush = True
                 break
 
             if res is PktLineResult.DELIMITER:
@@ -684,13 +776,13 @@ class GitProtocolV2Client:
                         f"the server sent more than the {self.max_bytes} bytes allowed; the transfer was aborted",
                         url=self.repo_url,
                     )
-                if self.max_pack_bytes is not None and len(pack) + len(data) > self.max_pack_bytes:
+                if self.max_pack_bytes is not None and sink.size + len(data) > self.max_pack_bytes:
                     raise SizeLimitError(
                         f"the pack is larger than the {self.max_pack_bytes} bytes one fetch may buffer; "
                         "the transfer was aborted. hint: raise max_pack_bytes, or pass None",
                         url=self.repo_url,
                     )
-                pack.extend(data)
+                sink.write(data)
                 if self.progress is not None:
                     # Chunks arrive at about 8 KiB, which is the resolution the
                     # wire actually offers; reporting finer would be theatre.
@@ -706,8 +798,6 @@ class GitProtocolV2Client:
                     )
             elif channel == 3:
                 raise ServerSideError(data.decode(errors="replace"), url=self.repo_url)
-
-        result.pack_data = bytes(pack)
 
 
 def _parse_ls_refs_line(line: str) -> RemoteRef | None:
