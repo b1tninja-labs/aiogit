@@ -974,7 +974,7 @@ class GitProtocolV2Client:
             elif header == "acknowledgments":
                 await self._read_acknowledgments(reader, result)
             elif header.startswith("packfile"):
-                await self._read_packfile(reader, sink)
+                await self._read_pack_into(reader, sink)
             elif header.startswith("ERR "):
                 raise ServerSideError(header[4:], url=self.repo_url)
 
@@ -1038,7 +1038,13 @@ class GitProtocolV2Client:
             elif res in (PktLineResult.DELIMITER, PktLineResult.FLUSH, PktLineResult.EOF):
                 return
 
-    async def _read_packfile(self, reader: PktLineReader, sink: _PackSink) -> None:
+    async def _read_packfile(self, reader: PktLineReader, result: FetchResult) -> None:
+        """Read one packfile section into ``result.pack_data`` (the buffered form)."""
+        sink = _MemorySink()
+        await self._read_pack_into(reader, sink)
+        result.pack_data = sink.buffered()
+
+    async def _read_pack_into(self, reader: PktLineReader, sink: _PackSink) -> None:
         """Read the side-band-64k multiplexed packfile stream.
 
         The pack section ends at the next flush packet. Progress messages
