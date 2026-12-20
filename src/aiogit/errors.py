@@ -30,6 +30,8 @@ know *why* it failed.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 
 class AiogitError(Exception):
     """Base class for every error aiogit raises.
@@ -190,6 +192,22 @@ class ThinPackError(FetchError):
     """
 
     kind = "thin-pack"
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        missing: Sequence[str] = (),
+        held_commits: Sequence[str] = (),
+        url: str | None = None,
+        status: int | None = None,
+        cause: BaseException | None = None,
+    ) -> None:
+        super().__init__(message, url=url, status=status, cause=cause)
+        #: hex names of the bases the pack needs and neither it nor the repository holds (when known)
+        self.missing: list[str] = list(missing)
+        #: hex names of the commits the pack does hold, so a request for the bases can say what is here
+        self.held_commits: list[str] = list(held_commits)
 
 
 class FilterNotSupportedError(AiogitError):

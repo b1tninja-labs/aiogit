@@ -36,11 +36,15 @@ from .core.repository.bundle_apply import _complete_thin_pack
 from .core.repository.fetch import (
     DEFAULT_MAX_INFLATED_BYTES,
     NativePackStore,
-    ObjectSet,
-    fetch_missing_blobs,
     fetch_pack_set,
     missing_delta_bases,
     store_loose_objects,
+)
+from .core.repository.streamfetch import (
+    header_count,
+    install,
+    iter_blob_packs,
+    spool_threshold,
 )
 from .core.repository.graph import CommitGraph, read_shallow
 from .core.repository.incremental import (
@@ -83,6 +87,10 @@ from .progress import (
     ProgressCallback,
     ProgressTracker,
 )
+
+
+# small fill packs are written as loose objects together, up to about this many bytes at a time
+_LOOSE_BATCH_BYTES = 16 * 1024**2
 
 
 @dataclass
@@ -360,7 +368,7 @@ async def _fill_missing_and_checkout(
     git_dir: pathlib.Path,
     commit_oid: str,
     dest: pathlib.Path,
-    packs: list[bytes],
+    packs: list[bytes] | None,
     timeout: int,
     filter_spec: str | None = None,
     rounds: int = 6,
@@ -377,7 +385,10 @@ async def _fill_missing_and_checkout(
 ) -> int:
     """Check out a commit, fetching any objects the server never sent.
 
-    ``saved`` says ``packs`` are already in the repository (the caller wrote them before any ref).
+    ``saved`` says ``packs`` are already in the repository (the caller wrote them before any ref). ``packs`` is
+    ``None`` when they were too large to be held, which also means they are saved: the checkout reads the
+    repository's packs through their indexes, one object at a time, and what the rounds fetch is stored without
+    a pack ever being held whole (see :func:`_fill_round`).
 
     A shallow pack can reference blobs it omits: verified against git/git,
     where 58 blobs were absent from the pack while fetching each by OID
@@ -399,8 +410,11 @@ async def _fill_missing_and_checkout(
     Returns the number of objects available after the final round.
     """
     spent = 0
-    if not saved:
-        store = NativePackStore(git_dir / "objects" / "pack", max_inflated_bytes=max_inflated_bytes)
+    pack_dir = git_dir / "objects" / "pack"
+    store = NativePackStore(pack_dir, max_inflated_bytes=max_inflated_bytes)
+    if packs is None:
+        saved = True
+    elif not saved:
         store.save(packs[0], extra_packs=packs[1:])
 
     if progress is not None:
@@ -421,11 +435,12 @@ async def _fill_missing_and_checkout(
                 rounds=round_no,
             )
 
-        have = _object_set_for(packs, read_object_format(git_dir), max_inflated_bytes)
-        extra = await fetch_missing_blobs(
+        received, stored = await _fill_round(
             repo_url,
-            needed=extractor.missing_blobs,
-            have=have,
+            git_dir,
+            store,
+            extractor.missing_blobs,
+            packs,
             timeout=timeout,
             filter_spec=filter_spec,
             progress=progress,
@@ -435,38 +450,96 @@ async def _fill_missing_and_checkout(
             client=client,
             token=token,
             max_pack_bytes=max_pack_bytes,
+            max_inflated_bytes=max_inflated_bytes,
             policy=policy,
         )
-        spent += sum(len(pack) for pack in extra)
-        if not extra:
+        spent += received
+        if received == 0 and stored == 0:
             break
-
-        # Store what came back as loose objects. Adding another pack would mean
-        # another index, and overlapping index entries make git report the
-        # affected objects as corrupt.
-        #
-        # Only the objects we were actually missing: a follow-up fetch can carry
-        # more than was asked for, and unreferenced objects show up in fsck as
-        # dangling.
-        store_loose_objects(
-            git_dir / "objects",
-            extra,
-            only=extractor.missing_blobs,
-            alongside=packs,
-            max_inflated_bytes=max_inflated_bytes,
-        )
 
     extractor = ObjectExtractor(git_dir, max_inflated_bytes=max_inflated_bytes)
     return await extractor.count_pack_objects()
 
 
-def _object_set_for(
-    packs: list[bytes],
-    algo: str = "sha1",
-    max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES,
-) -> ObjectSet:
-    """Build the object set for a list of packs in the repository's object format."""
-    return ObjectSet.from_packs(packs, algo, max_inflated_bytes=max_inflated_bytes)
+async def _fill_round(
+    repo_url: str,
+    git_dir: pathlib.Path,
+    store: NativePackStore,
+    needed: set[str],
+    packs: list[bytes] | None,
+    *,
+    timeout: int,
+    filter_spec: str | None,
+    progress: ProgressTracker | None,
+    max_bytes: int | None,
+    require_filter: bool,
+    session: aiohttp.ClientSession | None,
+    client: GitProtocolV2Client | None,
+    token: str | None,
+    max_pack_bytes: int | None,
+    max_inflated_bytes: int | None,
+    policy: HttpPolicy | None,
+) -> tuple[int, int]:
+    """Fetch the objects of ``needed`` the server never sent and store them; ``(bytes received, objects stored)``.
+
+    Each batch of the request comes back as a pack. One that is small (in memory) is written as loose objects, the
+    ones that were asked for and only those, as a pack that small has always been: no index of its own, so a repository
+    that asks for many blobs does not end up with a pack for every batch. One that is a file is indexed and installed
+    as a pack, so a blob fill of gigabytes never holds a pack. ``packs`` are the repository's packs when they were small
+    enough to be held (a delta of a small pack may lean on them); ``None`` when they were not.
+    """
+    if client is None:
+        client = GitProtocolV2Client(
+            repo_url,
+            timeout=timeout,
+            progress=progress,
+            token=token,
+            max_bytes=max_bytes,
+            require_filter=require_filter,
+            session=session,
+            max_pack_bytes=max_pack_bytes,
+            policy=policy,
+        )
+    received = stored = 0
+    held: list[bytes] = []
+    held_bytes = 0
+
+    def write_held() -> int:
+        nonlocal held, held_bytes
+        if not held:
+            return 0
+        count = store_loose_objects(
+            git_dir / "objects",
+            held,
+            only=needed,
+            alongside=packs,
+            max_inflated_bytes=max_inflated_bytes,
+        )
+        held, held_bytes = [], 0
+        return count
+
+    async for got in iter_blob_packs(
+        client,
+        needed,
+        lambda _oid: False,  # what the checkout could not read is not here
+        pack_dir=store.pack_dir,
+        filter_spec=filter_spec,
+        progress=progress,
+    ):
+        with got:
+            received += got.pack_size
+            if got.pack_path is None:
+                with got.open() as handle:
+                    held.append(handle.read())
+                held_bytes += got.pack_size
+                if held_bytes > min(spool_threshold(), _LOOSE_BATCH_BYTES):
+                    stored += write_held()
+            else:
+                objects = header_count(got)
+                install(store, got)
+                stored += objects
+    stored += write_held()
+    return received, stored
 
 
 def _clear_pack_dir(git_dir: pathlib.Path) -> None:
@@ -1459,29 +1532,34 @@ async def _checkout_filling(
     max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES,
     rounds: int = 6,
 ) -> int:
-    """Check out ``commit_oid``, fetching as loose objects the blobs the pack left out. Returns blobs fetched."""
     fetched = 0
+    store = NativePackStore(git_dir / "objects" / "pack", max_inflated_bytes=max_inflated_bytes)
     for _ in range(rounds):
         extractor = ObjectExtractor(git_dir, max_inflated_bytes=max_inflated_bytes)
         await extractor.checkout_commit(commit_oid, dest)
         if not extractor.missing_blobs:
             break
-        extra = await fetch_missing_blobs(
+        received, stored = await _fill_round(
             repo_url,
-            needed=extractor.missing_blobs,
-            have=ObjectSet.from_packs([]),
+            git_dir,
+            store,
+            extractor.missing_blobs,
+            None,
             timeout=timeout,
+            filter_spec=None,
             progress=tracker,
+            max_bytes=None,
+            require_filter=True,
+            session=None,
             client=client,
-        )
-        if not extra:
-            break
-        fetched += store_loose_objects(
-            git_dir / "objects",
-            extra,
-            only=extractor.missing_blobs,
+            token=None,
+            max_pack_bytes=DEFAULT_MAX_PACK_BYTES,
             max_inflated_bytes=max_inflated_bytes,
+            policy=None,
         )
+        if not received:
+            break
+        fetched += stored
     return fetched
 
 

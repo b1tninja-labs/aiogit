@@ -74,6 +74,9 @@ _NONE = 0xFFFFFFFF  # "no entry" in the tables of entry numbers
 _CHUNK = 1 << 16  # how much of a pack one inflate call is handed
 _HEAD_WINDOW = 128  # more than any entry header (type and size, then a 32-byte name or an offset)
 _MIN_ENTRY = 9  # a type byte and the shortest zlib stream
+_HELD_COMMITS = (
+    5000  # the commits a ThinPackError names as held: enough for a request to say what is here
+)
 _MAX_INFLATE_RATIO = 1100  # deflate cannot expand more than about 1032:1
 _WHOLE = {1: b"commit", 2: b"tree", 3: b"blob", 4: b"tag"}
 _NAMES = {1: "commit", 2: "tree", 3: "blob", 4: "tag"}
@@ -676,16 +679,30 @@ class _Indexer:
                 self._expand(i)
         self._complete_thin()
         if self.kinds.count(0):
-            raise ThinPackError(
+            raise self._thin(
                 f"pack is thin: {self.kinds.count(0)} delta entries have a base that could not be reconstructed"
             )
+
+    def _thin(self, message: str) -> ThinPackError:
+        """The error for a pack whose bases are not all here, naming what is missing and the commits that are."""
+        width = self.width
+        commits = [
+            bytes(self.names[i * width : (i + 1) * width]).hex()
+            for i in range(len(self.kinds))
+            if self.kinds[i] == 1
+        ]
+        return ThinPackError(
+            message,
+            missing=[name.hex() for name in self.waiting],
+            held_commits=commits[-_HELD_COMMITS:],
+        )
 
     def _complete_thin(self) -> None:
         if not self.waiting:
             return
         if self.reader is None:
             missing = next(iter(self.waiting)).hex()
-            raise ThinPackError(
+            raise self._thin(
                 f"pack is thin: {sum(map(len, self.waiting.values()))} delta entries have a base the pack does "
                 f"not hold (such as {missing}). hint: fetch the bases, or pass repository= to complete it "
                 "from the objects already in the repository"
@@ -715,7 +732,7 @@ class _Indexer:
                 del body
             del base_body
         if self.waiting:
-            raise ThinPackError(
+            raise self._thin(
                 f"pack is thin: its base {next(iter(self.waiting)).hex()} is neither in the pack nor in the repository"
             )
 

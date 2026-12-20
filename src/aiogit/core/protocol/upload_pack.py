@@ -42,6 +42,7 @@ import hashlib
 import io
 import os
 import re
+import secrets
 import tempfile
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
@@ -256,7 +257,7 @@ _Sections = FetchResult | FetchFileResult
 class _FileSink:
     """The pack written out as it arrives, its trailing checksum computed on the way.
 
-    ``dest`` is a path (written through a ``.part`` file beside it and renamed into place when the pack
+    ``dest`` is a path (written through a ``.tmp`` file beside it and renamed into place when the pack
     checks out), a binary stream (written to, never closed or removed) or ``None`` (memory up to
     ``spool_threshold`` bytes, then a temporary file). The last ``hash_len`` bytes of a pack are its checksum, so
     they are held back from the hash until it is known they are not the last.
@@ -307,14 +308,16 @@ class _FileSink:
     def _open_file(self) -> BinaryIO:
         try:
             if self._final is not None:
-                self._part = self._final.with_name(f".{self._final.name}.{os.getpid()}.part")
+                self._part = self._final.with_name(
+                    f".{self._final.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+                )
                 self._stream = open(self._part, "wb")
             else:
-                handle = tempfile.NamedTemporaryFile(
-                    dir=self._temp_dir, prefix="aiogit-pack-", suffix=".pack", delete=False
-                )
-                self._part = Path(handle.name)
-                self._stream = handle  # type: ignore[assignment]
+                # named as the temporary files of ``atomic`` are, so that a run that was killed leaves
+                # something sweep_stale_temps removes
+                where = Path(self._temp_dir or tempfile.gettempdir())
+                self._part = where / f".aiogit-pack.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+                self._stream = open(self._part, "xb")
         except OSError as exc:
             self._part = None
             raise self._local(exc, self._final or self._temp_dir or tempfile.gettempdir()) from exc
@@ -814,7 +817,7 @@ class GitProtocolV2Client:
         :meth:`fetch`. The pack never sits in memory beyond ``spool_threshold`` bytes (and not at all when
         ``dest`` names somewhere to put it), so a 25 GiB pack costs what a 25 GiB file costs.
 
-        ``dest`` is where the pack goes. A path: written beside it as a ``.part`` file and renamed into place
+        ``dest`` is where the pack goes. A path: written beside it as a ``.tmp`` file and renamed into place
         once the pack checks out; an existing file there is replaced only then. A binary stream: written to,
         left open, and, if the fetch fails, left holding the partial bytes (it cannot be unwritten). ``None``:
         kept in memory up to ``spool_threshold`` bytes (``0`` means always a file), then a temporary file in
