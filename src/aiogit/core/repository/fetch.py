@@ -11,16 +11,21 @@ request with HTTP 200 and an empty body. Protocol v2 is required.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import os
+import secrets
 import struct
 import zlib
 from array import array
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import aiohttp
 
 from ...errors import (
+    ConfigurationError,
     CorruptDataError,
     EmptyPackError,
     FetchError,
@@ -31,7 +36,7 @@ from ...progress import PHASE_FETCH, PHASE_FILL, ProgressTracker
 from ..objects.format import DEFAULT_FORMAT, hash_object, raw_len, read_object_format
 from ..protocol.upload_pack import DEFAULT_MAX_PACK_BYTES, FetchResult, GitProtocolV2Client
 from ..transport.guarded import HttpPolicy
-from .atomic import atomic_write_bytes
+from .atomic import atomic_install_file, atomic_write_bytes
 
 # How many missing delta bases to request per follow-up round. Small on
 # purpose: see fetch_pack_set.
@@ -238,6 +243,9 @@ def build_pack_index(
     *,
     algo: str | None = None,
     max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES,
+    streaming: bool | None = None,
+    stream_threshold: int | None = None,
+    base_cache_bytes: int | None = None,
 ) -> bytes:
     """Build a pack index (``.idx`` v2) for ``pack_data``.
 
@@ -252,8 +260,34 @@ def build_pack_index(
     ``algo`` is the object format of the pack (``sha1`` or ``sha256``); by default the set's, else ``sha1``.
     ``max_inflated_bytes`` is the per-pack inflation cap (see :meth:`ObjectSet.from_packs`); a given
     ``object_set`` keeps its own for the delta output.
+
+    A pack over ``stream_threshold`` bytes (default :data:`~aiogit.core.repository.indexer.STREAMING_THRESHOLD_BYTES`,
+    64 MiB), or any pack when ``streaming=True``, is indexed by :func:`~aiogit.core.repository.indexer.index_pack`
+    in one pass that keeps no inflated body (``base_cache_bytes`` bounds the bases it keeps); ``streaming=False``
+    keeps the whole-pack path at any size. The streaming path indexes the pack on its own, so combining it
+    with an ``object_set`` is a :class:`~aiogit.errors.ConfigurationError`; a given ``object_set`` always takes
+    the whole-pack path.
     """
     algo = algo or (object_set.algo if object_set is not None else DEFAULT_FORMAT)
+    if streaming and object_set is not None:
+        raise ConfigurationError(
+            "streaming indexes one pack on its own and cannot use an object_set. "
+            "hint: drop object_set, or pass streaming=False"
+        )
+    if object_set is None and _should_stream(len(pack_data), streaming, stream_threshold):
+        from .indexer import DEFAULT_BASE_CACHE_BYTES, index_pack
+
+        result = index_pack(
+            pack_data,
+            algo=algo,
+            base_cache_bytes=DEFAULT_BASE_CACHE_BYTES
+            if base_cache_bytes is None
+            else base_cache_bytes,
+            max_inflated_bytes=max_inflated_bytes,
+        )
+        if not result.count:
+            raise CorruptDataError("pack contains no entries")
+        return result.idx_bytes()
     if pack_data[:4] == b"PACK":
         verify_pack_trailer(pack_data, algo)
 
@@ -297,6 +331,15 @@ def build_pack_index(
     indexed.sort(key=lambda row: row[0])
 
     return _encode_idx(indexed, pack_data, algo)
+
+
+def _should_stream(size: int, streaming: bool | None, threshold: int | None) -> bool:
+    """Whether a pack of ``size`` bytes goes through the streaming indexer (see :func:`build_pack_index`)."""
+    if streaming is not None:
+        return streaming
+    from .indexer import STREAMING_THRESHOLD_BYTES
+
+    return size > (STREAMING_THRESHOLD_BYTES if threshold is None else threshold)
 
 
 def _resolve_order(entries: list[_PackEntry]) -> list[_PackEntry]:
@@ -729,14 +772,34 @@ class NativePackStore:
         self,
         pack_data: bytes,
         extra_packs: list[bytes] | None = None,
+        *,
+        streaming: bool | None = None,
+        stream_threshold: int | None = None,
+        base_cache_bytes: int | None = None,
+        repository: Any = None,
+        fix_thin: bool = False,
     ) -> tuple[Path, Path]:
         """Persist a pack and index, returning their paths (see :meth:`save_set`)."""
-        return self.save_set(pack_data, extra_packs)[0]
+        return self.save_set(
+            pack_data,
+            extra_packs,
+            streaming=streaming,
+            stream_threshold=stream_threshold,
+            base_cache_bytes=base_cache_bytes,
+            repository=repository,
+            fix_thin=fix_thin,
+        )[0]
 
     def save_set(
         self,
         pack_data: bytes,
         extra_packs: list[bytes] | None = None,
+        *,
+        streaming: bool | None = None,
+        stream_threshold: int | None = None,
+        base_cache_bytes: int | None = None,
+        repository: Any = None,
+        fix_thin: bool = False,
     ) -> list[tuple[Path, Path]]:
         """Persist a pack and index, returning the (pack, idx) paths of every pack written.
 
@@ -749,6 +812,20 @@ class NativePackStore:
 
         Each file appears under its final name whole or not at all, every ``.pack`` before any ``.idx``.
         The primary pack's pair is first in the result.
+
+        **Large packs.** When the packs together are over ``stream_threshold`` bytes (default 64 MiB,
+        :data:`~aiogit.core.repository.indexer.STREAMING_THRESHOLD_BYTES`), or with ``streaming=True``, each pack is
+        indexed by :func:`~aiogit.core.repository.indexer.index_pack` in one pass that holds no inflated body, and the
+        bases it keeps for deltas are bounded by ``base_cache_bytes`` (default 256 MiB); ``streaming=False`` keeps
+        the whole-pack path at any size. That path indexes the packs one after another, each pair (``.pack`` then
+        ``.idx``) installed before the next is read, and a delta may name a base in an earlier pack of the set or
+        in the repository's own packs, but not in a later one (use ``streaming=False`` for packs whose deltas point
+        at each other). ``repository`` completes a thin pack from objects already stored: ``True`` for this
+        store's own repository, or anything :func:`~aiogit.core.repository.indexer.index_pack` accepts. A pack
+        indexed that way is stored as it arrived, its outside bases unresolved inside it, which git cannot read on
+        its own; ``fix_thin=True`` (implies ``repository=True``) appends the bases it used as whole objects first,
+        as ``git index-pack --fix-thin`` does, and the stored pack is that one. The small-pack path is unchanged.
+        See :meth:`save_file` for a pack that is already a file.
         """
         if not pack_data:
             raise CorruptDataError("refusing to save an empty pack")
@@ -756,6 +833,9 @@ class NativePackStore:
             raise CorruptDataError("refusing to save data that is not a pack file")
 
         all_packs = [pack_data] + [p for p in (extra_packs or ()) if p]
+
+        if _should_stream(sum(map(len, all_packs)), streaming, stream_threshold):
+            return self._save_streaming(all_packs, base_cache_bytes, repository, fix_thin)
 
         # Nothing is written for a pack whose trailing hash does not match its content.
         for pack in all_packs:
@@ -789,6 +869,125 @@ class NativePackStore:
             atomic_write_bytes(idx_path, idx_data)
 
         return results
+
+    # ------------------------------------------------------------------
+    # large packs
+    # ------------------------------------------------------------------
+
+    def _own_repository(self) -> Path:
+        return self.pack_dir.parent.parent
+
+    def _repository_for(self, repository: Any, siblings: bool, fix_thin: bool = False) -> Any:
+        """What thin bases are read from: what was given; else this store's own repository when the pack is
+        to be completed or has siblings it may lean on; else nothing."""
+        if repository is True or (
+            (repository is None or repository is False) and (fix_thin or siblings)
+        ):
+            return self._own_repository()
+        return None if repository is False else repository
+
+    def _completing(self, fix_thin: bool) -> Path | None:
+        """A name for the temporary file a completed thin pack is written to (swept if it is left behind)."""
+        if not fix_thin:
+            return None
+        self.pack_dir.mkdir(parents=True, exist_ok=True)
+        return self.pack_dir / f".completing.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+
+    def _save_streaming(
+        self, all_packs: list[bytes], base_cache_bytes: int | None, repository: Any, fix_thin: bool
+    ) -> list[tuple[Path, Path]]:
+        from .indexer import DEFAULT_BASE_CACHE_BYTES, index_pack
+
+        results: list[tuple[Path, Path]] = []
+        for pack in all_packs:
+            completing = self._completing(fix_thin)
+            try:
+                result = index_pack(
+                    pack,
+                    algo=self.algo,
+                    base_cache_bytes=DEFAULT_BASE_CACHE_BYTES
+                    if base_cache_bytes is None
+                    else base_cache_bytes,
+                    max_inflated_bytes=self.max_inflated_bytes,
+                    repository=self._repository_for(repository, len(all_packs) > 1, fix_thin),
+                    complete_to=completing,
+                )
+                if not result.count:
+                    raise CorruptDataError("pack contains no entries")
+                pack_path = self.pack_dir / f"{result.pack_name}.pack"
+                if result.pack_path is not None and completing is not None:
+                    atomic_install_file(completing, pack_path, move=True)
+                elif not (pack_path.is_file() and pack_path.stat().st_size == len(pack)):
+                    atomic_write_bytes(pack_path, pack)
+            finally:
+                if completing is not None:
+                    with contextlib.suppress(OSError):
+                        completing.unlink()
+            idx_path = pack_path.with_suffix(".idx")
+            result.write_idx(idx_path)
+            results.append((pack_path, idx_path))
+        return results
+
+    def save_file(
+        self,
+        pack_path: Path | str,
+        *,
+        move: bool = False,
+        base_cache_bytes: int | None = None,
+        repository: Any = None,
+        fix_thin: bool = False,
+    ) -> tuple[Path, Path]:
+        """Index and install a pack that is already a file, without reading it into memory.
+
+        The file is indexed in one pass over a map of it (:func:`~aiogit.core.repository.indexer.index_pack`), then
+        put in the pack directory as ``pack-<checksum>.pack`` (copied a megabyte at a time, or with ``move=True``
+        renamed, falling back to a copy and a delete across volumes; a pack already there with that name and size
+        is left alone, and a moved source is removed), and only then is the ``.idx`` written, atomically, so
+        nothing sees an index for a pack that is not whole. Returns the ``(pack, idx)`` paths.
+
+        A pack that fails its checksum, does not parse or is over this store's ``max_inflated_bytes`` is refused
+        before anything is written. ``repository`` completes a thin pack from stored objects (``True``: this store's
+        own repository); the pack is then stored as it arrived unless ``fix_thin=True``, which appends the bases it
+        used to a copy of it, as ``git index-pack --fix-thin`` does, and stores that (the source is left as it was,
+        or removed with ``move=True``). ``base_cache_bytes`` bounds the bases kept while deltas are resolved.
+        """
+        from .indexer import DEFAULT_BASE_CACHE_BYTES, index_pack
+
+        source = Path(pack_path)
+        completing = self._completing(fix_thin)
+        try:
+            result = index_pack(
+                source,
+                algo=self.algo,
+                base_cache_bytes=DEFAULT_BASE_CACHE_BYTES
+                if base_cache_bytes is None
+                else base_cache_bytes,
+                max_inflated_bytes=self.max_inflated_bytes,
+                repository=self._repository_for(repository, False, fix_thin),
+                complete_to=completing,
+            )
+            if not result.count:
+                raise CorruptDataError("pack contains no entries")
+            target = self.pack_dir / f"{result.pack_name}.pack"
+            if result.pack_path is not None and completing is not None:
+                atomic_install_file(completing, target, move=True)
+                if move:
+                    source.unlink()
+            else:
+                same_file = target.exists() and os.path.samefile(source, target)
+                if not same_file:
+                    if target.is_file() and target.stat().st_size == result.pack_size:
+                        if move:
+                            source.unlink()
+                    else:
+                        atomic_install_file(source, target, move=move)
+        finally:
+            if completing is not None:
+                with contextlib.suppress(OSError):
+                    completing.unlink()
+        idx_path = target.with_suffix(".idx")
+        result.write_idx(idx_path)
+        return target, idx_path
 
 
 async def fetch_pack(

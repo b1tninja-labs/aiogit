@@ -34,15 +34,17 @@ import os
 import re
 import secrets
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 
 from ...errors import AiogitError, LocalRepositoryError
 
 __all__ = [
     "LockHeldError",
+    "atomic_install_file",
     "atomic_symlink",
     "atomic_write_bytes",
+    "atomic_write_chunks",
     "REPLACE_BACKOFF_SECONDS",
     "STALE_TEMP_SECONDS",
     "TEMP_NAME",
@@ -181,6 +183,70 @@ def atomic_write_bytes(
         with contextlib.suppress(OSError):
             tmp.unlink()
         raise
+
+
+def atomic_write_chunks(
+    path: Path | str, chunks: Iterable[bytes | bytearray | memoryview], *, fsync: bool = True
+) -> None:
+    """:func:`atomic_write_bytes` for content produced piece by piece: nothing is held whole.
+
+    ``chunks`` is consumed as it is written into the temporary file; an exception from it removes the
+    temporary file and leaves ``path`` as it was.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o666)
+        try:
+            for chunk in chunks:
+                view = memoryview(chunk)
+                while view:
+                    view = view[os.write(fd, view) :]
+            if fsync:
+                _fsync_path(fd)
+        finally:
+            os.close(fd)
+        _replace(tmp, path, fsync=fsync)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
+_COPY_CHUNK = 1 << 20
+
+
+def _file_chunks(path: Path) -> Iterator[bytes]:
+    with path.open("rb") as handle:
+        while chunk := handle.read(_COPY_CHUNK):
+            yield chunk
+
+
+def atomic_install_file(
+    src: Path | str, dst: Path | str, *, move: bool = False, fsync: bool = True
+) -> None:
+    """Put the file ``src`` at ``dst`` so that ``dst`` is never seen half-written, without reading it whole.
+
+    ``move=False`` copies it a megabyte at a time into a temporary file beside ``dst`` and renames that; ``src``
+    stays. ``move=True`` renames ``src`` over ``dst`` (atomic, no copy) and, when the two are on different
+    volumes and the rename is refused, falls back to the copy and then removes ``src``.
+    """
+    src, dst = Path(src), Path(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if move:
+        try:
+            _replace(src, dst, fsync=fsync)
+            return
+        except FileNotFoundError:
+            raise
+        except LocalRepositoryError:
+            raise
+        except OSError:
+            pass  # most likely another volume: copy, then drop the source
+    atomic_write_chunks(dst, _file_chunks(src), fsync=fsync)
+    if move:
+        src.unlink()
 
 
 def atomic_symlink(path: Path | str, target: str) -> bool:
