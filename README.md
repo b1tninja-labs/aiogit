@@ -242,7 +242,7 @@ Requires Python 3.10+ and `aiohttp`.
 
 - `examples/README.md` — working snippets for every public function
 - `CLI.md` — the CLI, its exit codes, and the library decisions it forced
-- `ARCHITECTURE.md` — the package layout and the behaviour worth knowing before changing it
+- `ARCHITECTURE.md` — the package layout and the behaviour worth knowing before changing it (large packs: `index_pack`, `NativePackStore.save_file`)
 - `CHANGELOG.md` — what changed in each release
 - `ROADMAP.md` — current status, verified against the test suite
 

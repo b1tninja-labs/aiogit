@@ -18,6 +18,11 @@ Scenarios (``full`` sizes in brackets):
 * ``blobs_save``    ``NativePackStore.save`` of a pack of 300k blobs of 100 random bytes (~35 MiB)
 * ``blobs_read``    1000 ``PackFile.get_object`` reads from that pack, through its index
 * ``blobs_extract`` 1000 ``ObjectExtractor.extract_object`` reads from it
+* ``stream_old``    index a pack of 300 MiB (random 256 KiB blobs, a third of the entries OFS_DELTAs) with the
+                    whole-pack path (``build_pack_index(..., streaming=False)``, the pack read into memory)
+* ``stream_new``    the same pack with ``index_pack`` on its path (one pass, mapped, no bodies kept)
+* ``stream_save``   ``NativePackStore.save_file`` of the same pack (index, install, write the .idx last)
+* ``blobs_stream`` ``index_pack`` of the ``blobs_save`` pack (300k small objects), for its per-object cost
 """
 
 from __future__ import annotations
@@ -281,6 +286,10 @@ def ensure(work: Path, what: str, *args: int) -> Path:
         make_blobs_repo(marker / "repo", *args)
     elif what == "delta":
         make_delta_repo(marker / "repo", *args)
+    elif what == "bigpack":
+        import packstream
+
+        packstream.write_big_pack(marker / "big.pack", args[0] * 2**20)
     done.write_text("ok")
     return marker
 
@@ -449,6 +458,47 @@ def run_scenario(name: str, work: Path, size: str) -> dict[str, object]:
 
                 total, t = timed(lambda: asyncio.run(go()))
             out.update(blobs=count, bytes=total, read_1000_s=round(t, 2))
+    elif name == "blobs_stream":
+        from aiogit.core.repository.indexer import index_pack
+
+        count = 300_000 if full else 30_000
+        d = ensure(work, "blobs", count)
+        pack_path = next((d / "repo" / ".git" / "objects" / "pack").glob("*.pack"))
+        result, t = timed(lambda: index_pack(pack_path))
+        out.update(
+            blobs=count, pack_mib=round(pack_path.stat().st_size / 2**20, 1), index_s=round(t, 2)
+        )
+        assert result.count == count
+    elif name in ("stream_old", "stream_new", "stream_save"):
+        mib = 300 if full else 30
+        d = ensure(work, "bigpack", mib)
+        pack_path = d / "big.pack"
+        out["pack_mib"] = round(pack_path.stat().st_size / 2**20, 1)
+        if name == "stream_old":
+            from aiogit.core.repository.fetch import build_pack_index
+
+            def old() -> int:
+                return len(build_pack_index(pack_path.read_bytes(), streaming=False))
+
+            idx_len, t = timed(old)
+            out.update(idx_bytes=idx_len, index_s=round(t, 2))
+        elif name == "stream_new":
+            from aiogit.core.repository.indexer import index_pack
+
+            result, t = timed(lambda: index_pack(pack_path))
+            out.update(objects=result.count, idx_bytes=len(result.idx_bytes()), index_s=round(t, 2))
+        else:
+            import shutil
+
+            from aiogit.core.repository.fetch import NativePackStore
+
+            scratch = d / "installed"
+            if scratch.exists():
+                shutil.rmtree(scratch)
+            _, t = timed(
+                lambda: NativePackStore(scratch / "objects" / "pack", "sha1").save_file(pack_path)
+            )
+            out.update(save_file_s=round(t, 2))
     else:
         raise SystemExit(f"unknown scenario {name}")
     out["peak_mib"] = round(peak_memory_mib(), 1)
@@ -473,6 +523,10 @@ SCENARIOS = [
     "blobs_save",
     "blobs_read",
     "blobs_extract",
+    "stream_old",
+    "stream_new",
+    "stream_save",
+    "blobs_stream",
 ]
 
 

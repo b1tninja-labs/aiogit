@@ -9,6 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `aiogit.core.repository.indexer.index_pack(source, *, algo=None, base_cache_bytes=256 MiB, max_inflated_bytes=None,
+  repository=None, idx_path=None, complete_to=None) -> PackIndexResult`: a `git index-pack`-style indexer for packs
+  too large for `ObjectSet`. One pass hashes each object while inflating it and discards the body; deltas (`OFS_DELTA`
+  and `REF_DELTA`) are resolved depth first through a cache bounded by total bytes and re-inflated from the pack when
+  evicted; the trailer is verified for sha1 and sha256; the v2 `.idx` (with the 8-byte table past 2 GiB) is written in
+  pieces and atomically. Memory is about 60 bytes an object plus the cache: a 316 MiB pack that took 1140 MiB through
+  `build_pack_index` took 38 MiB. The result has names, offsets, CRC-32s, types, sizes, object counts and delta counts.
+  A thin pack is completed from `repository` (a git directory, a `PackStore` or a function); `complete_to` also writes
+  the pack with the bases it used appended, as `git index-pack --fix-thin` does. The output is identical to
+  `build_pack_index`'s, byte for byte.
+- `NativePackStore.save`, `save_set` and `build_pack_index` take keyword-only `streaming`, `stream_threshold` (default
+  64 MiB) and `base_cache_bytes`; a pack over the threshold, or any with `streaming=True`, goes through `index_pack`.
+  `save` and `save_set` also take `repository` and `fix_thin`. Packs under the threshold take the code they always did.
+- `NativePackStore.save_file(pack_path, *, move=False, base_cache_bytes=None, repository=None, fix_thin=False)`:
+  index and install a pack that is already a file without reading it into memory; the `.pack` is renamed or copied
+  into place first and the `.idx` written last.
+- `atomic_write_chunks` and `atomic_install_file` in `core/repository/atomic.py`: the crash-safe write of content
+  produced piece by piece, and of a file moved or copied into place without reading it whole.
+- `tools/bench_scale.py` scenarios `stream_old`, `stream_new`, `stream_save` and `blobs_stream`.
+
 - `LocalRepositoryError` (`aiogit.errors`, `kind = "local-repository"`, exit code 10): a rename or write of a local file
   failed. Raised by `atomic.py` when Windows refuses a rename after retries (see Changed) and by `clone_with_bundle`
   when an `OSError` interrupts writing a bundle.

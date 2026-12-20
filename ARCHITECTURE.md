@@ -30,6 +30,7 @@ src/aiogit/
 │       ├── atomic.py      crash-safe writes: atomic_write_bytes, locked_write_bytes, ref_lock, sweep_stale_temps
 │       ├── boundedread.py reads of small text files in .git with a ceiling (HEAD, refs, config, index, tag record)
 │       ├── fetch.py       fetch_pack, fetch_pack_set, NativePackStore, build_pack_index, thin-pack helpers
+│       ├── indexer.py     index_pack: one-pass, bounded-memory pack indexer (see Large packs)
 │       ├── checkout.py    ObjectExtractor, WorkingDirectoryChecker, write_index, read_index, checkout
 │       ├── refs.py        list_refs, resolve_rev (HEAD, branches, tags, packed-refs, abbreviated ids)
 │       ├── graph.py       Commit, Signature, CommitGraph, walk_commits (what rev_list runs on)
@@ -89,6 +90,25 @@ the same one is used for every request of it.
   refused), `mode=all` in `creationToken` order, `mode=any` one bundle. `apply_bundle` refuses a bundle of another
   object format with `ProtocolError`, and raises `BundlePrerequisiteError` when the repository lacks a prerequisite.
   Afterwards the remaining history comes from a normal fetch with the bundle tips as `have` lines.
+- **Large packs (`core/repository/indexer.py`).** `ObjectSet` and the whole-pack `build_pack_index` hold the pack and
+  every inflated body (about 0.9 KB of bookkeeping an object): a 2.4 to 25 GiB pack cannot go through them.
+  `index_pack(source, ...)` indexes the way `git index-pack` does, in two passes over bytes, a path (mapped) or a seekable
+  file, and keeps about 60 bytes an object. Pass 1 hashes each whole object while inflating it a chunk at a time (the body
+  is never held), inflates a delta only to find its end, records offset, CRC-32 and the base (an `OFS_DELTA`'s entry, a
+  `REF_DELTA`'s name), and checks the trailing checksum with the algorithm from `format.py`. Pass 2 resolves deltas depth
+  first from each whole object; the base of the delta in hand comes from an LRU of bodies bounded by total bytes
+  (`base_cache_bytes`, default 256 MiB; the object last used is always kept, a finished subtree is dropped), and an
+  evicted base is rebuilt from the nearest cached ancestor or whole object by re-inflating the chain from the pack, so
+  the output does not depend on the cache size. The `.idx` is written in pieces through `atomic_write_chunks`; the pack
+  is installed first (`atomic_install_file`: rename, or a copy across volumes) and the `.idx` last. `NativePackStore.save`
+  and `build_pack_index` use it above 64 MiB (`stream_threshold=`) or with `streaming=True`; below that the old code runs
+  unchanged. `save_file(path, move=)` indexes and installs a pack that is already on disk. A thin pack is completed from
+  a `repository` (git directory, `PackStore` or function): the index still lists only the pack's own entries, and
+  `fix_thin` / `complete_to` append the bases it used as `git index-pack --fix-thin` does, so git can read the pack on its
+  own. Unlike the whole-pack reader, an entry whose stream inflates to other than its declared size is refused. The caps
+  are those of `ObjectSet`: `max_inflated_bytes` bounds the declared sizes of all entries and, separately, what the
+  deltas reconstruct. `tools/bench_scale.py` (`stream_old`, `stream_new`, `stream_save`) measures it; `tests/test_stream_index.py`
+  pins it against `build_pack_index` byte for byte and against git when git is installed.
 - **Crash safety (`core/repository/atomic.py`).** A file is never seen half-written. `atomic_write_bytes` writes
   `.<name>.<pid>.<8 hex>.tmp` beside the target, fsyncs it and renames it over the target (the parent directory is
   fsynced afterwards on POSIX); `locked_write_bytes` and `ref_lock` take git's `<file>.lock` with `O_EXCL` for refs,
