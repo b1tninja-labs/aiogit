@@ -18,7 +18,7 @@ import re
 import shutil
 import struct
 import zlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Container
 from typing import TYPE_CHECKING
 
 from ...errors import (
@@ -30,6 +30,7 @@ from ...errors import (
     ObjectNotFoundError,
     ProtocolError,
     SizeLimitError,
+    ThinPackError,
 )
 from ..objects.format import raw_len, read_object_format
 from ..objects.pack import PackIndex
@@ -49,10 +50,11 @@ from .fetch import (
     DEFAULT_MAX_INFLATED_BYTES,
     NativePackStore,
     ObjectSet,
-    fetch_pack_set,
     missing_delta_bases,
     pack_checksum,
 )
+from .packstore import PackStore, StoreFallback
+from .streamfetch import fetch_and_save_pack_set, request_pack, spool_threshold
 
 if TYPE_CHECKING:
     from ...auth.credentials import CredentialManager
@@ -184,26 +186,41 @@ def _complete_thin_pack(
         return pack
     objects_dir = git_dir / "objects"
     pack_dir = objects_dir / "pack"
-    existing = [
-        p.read_bytes()
-        for p in sorted(pack_dir.glob("pack-*.pack"))
-        if p.with_suffix(".idx").exists()
-    ]
-    in_packs = (
-        ObjectSet.from_packs(existing, algo, max_inflated_bytes=max_inflated_bytes).objects
-        if existing
-        else {}
-    )
+    on_disk = [p for p in sorted(pack_dir.glob("pack-*.pack")) if p.with_suffix(".idx").exists()]
+    store: PackStore | None = None
+    in_packs: dict[bytes, tuple[int, bytes]] = {}
+    if sum(p.stat().st_size for p in on_disk) <= spool_threshold():
+        # the repository's packs are small: read whole, as they always were
+        existing = [p.read_bytes() for p in on_disk]
+        if existing:
+            in_packs = ObjectSet.from_packs(
+                existing, algo, max_inflated_bytes=max_inflated_bytes
+            ).objects
+    else:
+        # too large to read whole: a base is looked up through the pack indexes, one object at a time
+        store = PackStore(pack_dir, algo, max_inflated_bytes=max_inflated_bytes)
+
+    def from_store(oid: str) -> tuple[int, bytes] | None:
+        assert store is not None
+        try:
+            return store.read(oid)
+        except StoreFallback as exc:
+            raise CorruptDataError(f"a base cannot be read from the repository: {exc}") from exc
+
     appended = bytearray()
     missing: list[str] = []
-    for oid in wanted:
-        found = _read_loose(
-            objects_dir, oid, max_inflated_bytes=max_inflated_bytes
-        ) or in_packs.get(bytes.fromhex(oid))
-        if found is None:
-            missing.append(oid)
-            continue
-        appended += _encode_entry(found[0], found[1])
+    try:
+        for oid in wanted:
+            found = _read_loose(objects_dir, oid, max_inflated_bytes=max_inflated_bytes)
+            if found is None:
+                found = from_store(oid) if store is not None else in_packs.get(bytes.fromhex(oid))
+            if found is None:
+                missing.append(oid)
+                continue
+            appended += _encode_entry(found[0], found[1])
+    finally:
+        if store is not None:
+            store.close()
     if missing:
         raise ObjectNotFoundError(
             f"the pack is built on {len(missing)} object(s) the repository does not have: "
@@ -223,6 +240,62 @@ def _verify_pack(pack: bytes, algo: str = "sha1") -> None:
     if pack_checksum(pack, algo) != pack[-width:]:
         raise CorruptDataError(
             "the bundle's pack fails its trailing checksum; it is corrupt or truncated"
+        )
+
+
+def _verify_pack_file(path: pathlib.Path, algo: str = "sha1") -> int:
+    """:func:`_verify_pack` for a pack in a file, read a megabyte at a time; returns the object count of its header."""
+    width = raw_len(algo)
+    size = path.stat().st_size
+    with open(path, "rb") as handle:
+        head = handle.read(12)
+        if size < 12 + width or head[:4] != b"PACK":
+            raise CorruptDataError("the bundle's pack is truncated or is not a pack")
+        if struct.unpack(">I", head[4:8])[0] not in (2, 3):
+            raise CorruptDataError("the bundle's pack has an unsupported version")
+        digest = hashlib.new(algo, head)
+        remaining = size - width - len(head)
+        while remaining > 0:
+            chunk = handle.read(min(1 << 20, remaining))
+            if not chunk:
+                raise CorruptDataError("the bundle's pack is truncated or is not a pack")
+            digest.update(chunk)
+            remaining -= len(chunk)
+        trailer = handle.read(width)
+    if digest.digest() != trailer:
+        raise CorruptDataError(
+            "the bundle's pack fails its trailing checksum; it is corrupt or truncated"
+        )
+    return int(struct.unpack(">I", head[8:12])[0])
+
+
+class _RepoObjects:
+    """Which objects a repository has, asked of its pack indexes and its loose files; it is never listed."""
+
+    def __init__(self, git_dir: pathlib.Path, algo: str) -> None:
+        self.objects_dir = git_dir / "objects"
+        self.algo = algo
+        self._indexes: list[PackIndex] = []
+        self.refresh()
+
+    def refresh(self) -> None:
+        pack_dir = self.objects_dir / "pack"
+        self._indexes = (
+            [
+                PackIndex(idx, self.algo)
+                for idx in sorted(pack_dir.glob("pack-*.idx"))
+                if idx.with_suffix(".pack").exists()
+            ]
+            if pack_dir.is_dir()
+            else []
+        )
+
+    def __contains__(self, oid: object) -> bool:
+        if not isinstance(oid, str):
+            return False
+        return (
+            any(oid in index.oids for index in self._indexes)
+            or (self.objects_dir / oid[:2] / oid[2:]).is_file()
         )
 
 
@@ -267,6 +340,7 @@ def apply_bundle(
     remote_name: str | None = None,
     object_format: str | None = None,
     max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES,
+    consume: bool = False,
 ) -> dict[str, str]:
     """Install ``bundle`` into the repository at ``git_dir`` and return the refs written (name as written -> oid).
 
@@ -285,6 +359,13 @@ def apply_bundle(
     ``max_inflated_bytes`` is the per-pack cap on the bytes a pack inflates to and its deltas reconstruct, applied
     to the bundle's pack and to the repository's packs read to complete a thin one; off by default
     (:class:`~aiogit.errors.SizeLimitError` past it, before anything is written).
+
+    **A pack in a file.** A bundle whose pack is a file (``bundle.pack_path``: :func:`~aiogit.fetch_bundle` with
+    ``spool_threshold``, or :func:`~aiogit.parse_bundle_file`) is never read into memory: the trailing checksum is
+    verified a megabyte at a time and the pack is indexed in one pass, completed from the repository's own objects when it
+    is thin, as :meth:`~aiogit.core.repository.fetch.NativePackStore.save_file` does. The file is copied into the
+    repository, or with ``consume=True`` moved there (a rename when the volume is the same) and gone from where it was.
+    A thin pack whose bases the repository lacks is :class:`~aiogit.errors.ObjectNotFoundError`, as for one in memory.
     """
     git_dir = pathlib.Path(git_dir)
     objects_dir = git_dir / "objects"
@@ -300,38 +381,45 @@ def apply_bundle(
             "a bundle of the other hash algorithm cannot be applied; fetch from the server instead"
         )
 
-    have = _pack_oids(pack_dir, repo_format) if pack_dir.is_dir() else set()
-    missing = [
-        oid
-        for oid in bundle.prerequisites
-        if oid not in have and not (objects_dir / oid[:2] / oid[2:]).is_file()
-    ]
+    have = _RepoObjects(git_dir, repo_format)
+    missing = [oid for oid in bundle.prerequisites if oid not in have]
     if missing:
         raise BundlePrerequisiteError(missing)
 
     targets = {name: _ref_path(git_dir, name, remote_name) for name in bundle.refs}
 
-    _verify_pack(bundle.pack_data, repo_format)
-    pack = _complete_thin_pack(
-        git_dir, bundle.pack_data, repo_format, max_inflated_bytes=max_inflated_bytes
-    )
+    pack: bytes | None = None
+    if bundle.pack_path is not None:
+        count = _verify_pack_file(bundle.pack_path, repo_format)
+    else:
+        _verify_pack(bundle.pack_data, repo_format)
+        pack = _complete_thin_pack(
+            git_dir, bundle.pack_data, repo_format, max_inflated_bytes=max_inflated_bytes
+        )
+        count = struct.unpack(">I", pack[8:12])[0]
 
     before = set(pack_dir.glob("pack-*")) if pack_dir.is_dir() else set()
     pack_path: pathlib.Path | None = None
     idx_path: pathlib.Path | None = None
     try:
-        held = set(have)
         # a bundle may carry no new object (its refs name objects the repository holds): there is no pack to index
-        if struct.unpack(">I", pack[8:12])[0]:
-            pack_path, idx_path = NativePackStore(
-                pack_dir, repo_format, max_inflated_bytes=max_inflated_bytes
-            ).save(pack)
-            held |= set(PackIndex(idx_path, repo_format).oids)
-        absent = [
-            oid
-            for oid in bundle.refs.values()
-            if oid not in held and not (objects_dir / oid[:2] / oid[2:]).is_file()
-        ]
+        if count:
+            store = NativePackStore(pack_dir, repo_format, max_inflated_bytes=max_inflated_bytes)
+            if pack is not None:
+                pack_path, idx_path = store.save(pack)
+            else:
+                assert bundle.pack_path is not None
+                try:
+                    pack_path, idx_path = store.save_file(
+                        bundle.pack_path, move=consume, fix_thin=True
+                    )
+                except ThinPackError as exc:
+                    raise ObjectNotFoundError(
+                        f"the pack is built on {len(exc.missing) or 'some'} object(s) the repository does not have: "
+                        + ", ".join(exc.missing[:5])
+                    ) from exc
+            have.refresh()
+        absent = [oid for oid in bundle.refs.values() if oid not in have]
         if absent:
             raise CorruptDataError(
                 f"the bundle names {len(absent)} ref tip(s) that its pack does not contain: "
@@ -390,6 +478,7 @@ async def _walk_bundles(
     policy: HttpPolicy | None = None,
     depth: int = 0,
     path: frozenset[str] = frozenset(),
+    spool_dir: pathlib.Path | None = None,
 ) -> AsyncIterator[Bundle]:
     """Yield the bundles ``infos`` lead to, in the order to apply them, following bundle lists.
 
@@ -420,6 +509,8 @@ async def _walk_bundles(
             self_contained_only=probe,
             max_bundle_bytes=max_bundle_bytes,
             policy=policy,
+            spool_threshold=None if spool_dir is None else spool_threshold(),
+            temp_dir=spool_dir,
         )
         budget.spend(got.received_bytes)
         if isinstance(got, DeclinedBundle):
@@ -441,6 +532,7 @@ async def _walk_bundles(
                 policy=policy,
                 depth=depth + 1,
                 path=path | {info.uri},
+                spool_dir=spool_dir,
             ):
                 yield bundle
         else:
@@ -465,7 +557,7 @@ async def _server_branches(
 
 
 def _update_remote_branches(
-    git_dir: pathlib.Path, branches: dict[str, str], held: set[str]
+    git_dir: pathlib.Path, branches: dict[str, str], held: Container[str]
 ) -> None:
     """Point ``refs/remotes/origin/<branch>`` at the server's tip for every branch it advertises.
 
@@ -587,14 +679,19 @@ async def clone_with_bundle(
                 repo_url=repo_url,
                 max_bundle_bytes=max_bundle_bytes,
                 policy=policy,
+                spool_dir=git_dir / "objects" / "pack",
             ):
-                written = apply_bundle(
-                    git_dir,
-                    bundle,
-                    remote_name="origin",
-                    object_format=server_format,
-                    max_inflated_bytes=max_inflated_bytes,
-                )
+                try:
+                    written = apply_bundle(
+                        git_dir,
+                        bundle,
+                        remote_name="origin",
+                        object_format=server_format,
+                        max_inflated_bytes=max_inflated_bytes,
+                        consume=True,
+                    )
+                finally:
+                    bundle.close()
                 if bundle.filter:
                     filters.add(bundle.filter)
                 tips.update(written.values())
@@ -625,8 +722,8 @@ async def clone_with_bundle(
 
         pack_dir = git_dir / "objects" / "pack"
         branches = await _server_branches(client, refs)
-        held = _pack_oids(pack_dir)
-        wanted = sorted({head_oid, *branches.values()} - held)
+        held = _RepoObjects(git_dir, server_format)
+        wanted = sorted(oid for oid in {head_oid, *branches.values()} if oid not in held)
         if wanted:
             fetcher = GitProtocolV2Client(
                 repo_url,
@@ -638,51 +735,69 @@ async def clone_with_bundle(
                 policy=policy,
             )
             try:
-                result = await fetcher.fetch(want_oids=wanted, have_oids=sorted(tips))
-                extra = _complete_thin_pack(
-                    git_dir, result.pack_data, max_inflated_bytes=max_inflated_bytes
-                )
-                NativePackStore(pack_dir, max_inflated_bytes=max_inflated_bytes).save(extra)
+                got = await request_pack(fetcher, wanted, pack_dir=pack_dir, have_oids=sorted(tips))
+                try:
+                    store = NativePackStore(pack_dir, max_inflated_bytes=max_inflated_bytes)
+                    if got.pack_path is None:
+                        with got.open() as handle:
+                            extra = _complete_thin_pack(
+                                git_dir, handle.read(), max_inflated_bytes=max_inflated_bytes
+                            )
+                        store.save(extra)
+                    else:
+                        try:
+                            store.save_file(got.pack_path, move=True, fix_thin=True)
+                        except ThinPackError as exc:
+                            raise ObjectNotFoundError(
+                                "the pack is built on object(s) the repository does not have: "
+                                + ", ".join(exc.missing[:5])
+                            ) from exc
+                finally:
+                    got.close()
             except (EmptyPackError, ObjectNotFoundError):
                 # the server's answer cannot be completed from what we hold: take the whole history instead
                 # fetched whole first, written, and only then are the old packs dropped: removing them
                 # before the new ones are on disk leaves refs naming objects that no pack holds
                 old_packs = {*pack_dir.glob("pack-*.idx"), *pack_dir.glob("pack-*.pack")}
-                packs, _ = await fetch_pack_set(
+                async with GitProtocolV2Client(
                     repo_url,
-                    wanted,
                     timeout=timeout,
                     progress=tracker,
                     token=token,
                     max_bytes=remaining,
                     require_filter=require_filter,
-                    max_inflated_bytes=max_inflated_bytes,
                     policy=policy,
-                )
-                kept = {
-                    path
-                    for pair in NativePackStore(
-                        pack_dir, max_inflated_bytes=max_inflated_bytes
-                    ).save_set(packs[0], extra_packs=packs[1:])
-                    for path in pair
-                }
+                ) as whole:
+                    landed = await fetch_and_save_pack_set(
+                        whole,
+                        git_dir,
+                        wanted,
+                        progress=tracker,
+                        max_inflated_bytes=max_inflated_bytes,
+                    )
+                kept = {path for pair in landed.paths for path in pair}
                 for old in sorted(old_packs - kept, key=lambda path: path.suffix != ".idx"):
                     old.unlink(missing_ok=True)
 
-        _update_remote_branches(git_dir, branches, _pack_oids(pack_dir))
-        packs = [p.read_bytes() for p in sorted(pack_dir.glob("pack-*.pack"))]
+        _update_remote_branches(git_dir, branches, _RepoObjects(git_dir, server_format))
+        pack_files = sorted(pack_dir.glob("pack-*.pack"))
+        pack_size = sum(path.stat().st_size for path in pack_files)
+        # packs that fit in memory go to the fill as they always did; larger ones are read through their indexes
+        held_packs = (
+            [path.read_bytes() for path in pack_files] if pack_size <= spool_threshold() else None
+        )
         ops._write_ref(git_dir / "refs" / "heads" / branch, head_oid)
         ops._write_ref(git_dir / "refs" / "remotes" / "origin" / branch, head_oid)
         ops._write_ref(git_dir / "HEAD", f"ref: refs/heads/{branch}")
 
-        object_count = len(set(_pack_oids(pack_dir)))
+        object_count = PackStore(pack_dir, server_format).count()
         if checkout:
             object_count = await ops._fill_missing_and_checkout(
                 repo_url,
                 git_dir,
                 head_oid,
                 dest,
-                packs,
+                held_packs,
                 timeout,
                 progress=tracker,
                 max_bytes=remaining,
@@ -706,7 +821,7 @@ async def clone_with_bundle(
             error="",
             returncode=0,
             commit_oid=head_oid,
-            pack_size=sum(map(len, packs)),
+            pack_size=pack_size,
             object_count=object_count,
         )
     except Exception as exc:

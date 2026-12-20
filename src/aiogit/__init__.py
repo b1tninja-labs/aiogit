@@ -47,6 +47,7 @@ from .core.protocol.bundle import (
     fetch_bundle_list,
     list_bundles,
     parse_bundle,
+    parse_bundle_file,
 )
 from .core.repository.bundle_apply import (
     BundlePrerequisiteError,
@@ -123,6 +124,7 @@ __all__ = [
     "fetch_bundle_list",
     "list_bundles",
     "parse_bundle",
+    "parse_bundle_file",
     "PHASE_CHECKOUT",
     "PHASE_DISCOVER",
     "PHASE_DONE",
