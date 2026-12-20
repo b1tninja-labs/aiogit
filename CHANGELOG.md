@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `GitProtocolV2Client.fetch_to_file(want_oids, have_oids=None, dest=None, *, deepen, deepen_since, filter_spec,
+  want_refs, max_bytes, shallow_oids, spool_threshold=64 MiB, temp_dir=None)` and `FetchFileResult` (exported from
+  `aiogit`): `fetch` with the pack streamed to a path, a binary stream, or memory then a temporary file, never held
+  as one `bytes`. The pack's trailing checksum (SHA-1 or SHA-256 by the server's object format) is computed while it
+  arrives and checked at the end (`CorruptDataError`); `max_bytes`/`max_pack_bytes` raise `SizeLimitError` mid-stream;
+  a failed or cancelled fetch removes its partial file. `FetchFileResult` has the non-pack fields of `FetchResult`
+  plus `pack_path`, `pack_size`, `pack_checksum`, `open()` and `close()` (also a context manager; it deletes only a
+  temporary file the client made). `fetch` and `FetchResult.pack_data` are unchanged.
+- `DEFAULT_SPOOL_THRESHOLD` in `aiogit.core.protocol.upload_pack`.
 - `LocalRepositoryError` (`aiogit.errors`, `kind = "local-repository"`, exit code 10): a rename or write of a local file
   failed. Raised by `atomic.py` when Windows refuses a rename after retries (see Changed) and by `clone_with_bundle`
   when an `OSError` interrupts writing a bundle.

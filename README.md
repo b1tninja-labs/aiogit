@@ -92,6 +92,30 @@ refuses (`WorktreeConflictError`, which names the paths, before anything is writ
 overwrite or delete a file with local modifications or to overwrite an untracked one. A file the commit shares
 unchanged with the index is not rewritten, so local edits to it survive.
 
+## Large packs
+
+`GitProtocolV2Client.fetch` returns the whole pack as `FetchResult.pack_data`, which for a repository of several
+gigabytes is that much memory. `fetch_to_file` takes the same request and writes the pack out as it arrives:
+
+```python
+async with GitProtocolV2Client(url) as client:
+    with await client.fetch_to_file(wants, haves, spool_threshold=64 * 1024**2) as got:
+        # got.pack_path is a temporary file (None while the pack is still under the threshold; got.open() reads
+        # either); got.pack_size and got.pack_checksum describe it, and got.shallow_oids and the other
+        # non-pack fields are those of FetchResult
+        ...
+    # the temporary file is deleted here
+
+await client.fetch_to_file(wants, haves, "objects/pack/pack-x.pack")   # straight to a path, never deleted
+```
+
+`dest` may be a path (written beside it as a `.part` file and renamed into place once the pack checks out), a
+binary stream (written to and left open) or `None`. With `None` the pack stays in memory up to `spool_threshold`
+bytes (64 MiB by default, `0` for always a file), then goes to a temporary file in `temp_dir`. The pack's trailing
+checksum, SHA-1 or SHA-256 as the server's object format says, is computed while the bytes arrive and checked
+against the last bytes: a mismatch is `CorruptDataError`. A failure, `max_bytes` or `max_pack_bytes` exceeded
+(`SizeLimitError`, raised mid-stream) or a cancelled task removes the partial file. `fetch` is unchanged.
+
 ## Commit history and bundles
 
 ```python
