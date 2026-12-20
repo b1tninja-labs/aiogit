@@ -82,6 +82,14 @@ the same one is used for every request of it.
   moment the total passes it; bundle downloads are counted exactly and a `Content-Length` over the remaining budget is
   refused before the body is read. A filtered fetch against a server that does not advertise `filter` raises
   `FilterNotSupportedError` before any pack is requested (`require_filter=False` opts out).
+- **One response parser, two sinks (`core/protocol/upload_pack.py`).** `fetch` and `fetch_to_file` run the same
+  request (`_run_fetch`) and the same section parser (`_read_response`); only the pack sink differs. `_MemorySink`
+  buffers (what `fetch` returns as `pack_data`); `_FileSink` writes each side-band channel-1 packet to a path, a
+  caller's stream or a memory-then-temporary-file spool, and hashes it holding back the last 20 (SHA-1) or 32
+  (SHA-256) bytes, which are the checksum. The check happens when the pack section ends, so a damaged or cut-short
+  pack is `CorruptDataError` and its file is removed along with any failure or cancellation (`except BaseException`).
+  A caller-named `dest` goes through a `.part` file and `os.replace`; a stream the caller supplied cannot be unwritten
+  and is left as it is. `max_bytes`, `max_pack_bytes` and progress sit in `_read_packfile`, so both paths share them.
 - **Checkout is exact and cautious.** The working tree and `.git/index` are made to match the target commit: removed
   files and directories left empty are deleted, executable bits and symlinks follow the commit. Untracked files are never
   deleted; a tracked file with local edits that would be overwritten, or an untracked file in the way, raises

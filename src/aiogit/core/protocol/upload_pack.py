@@ -37,18 +37,28 @@ v2 flow over HTTP:
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
+import io
+import os
 import re
+import tempfile
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
+from typing import BinaryIO, Protocol
 from urllib.parse import urlparse
 
 import aiohttp
 
 from ...errors import (
+    ConfigurationError,
+    CorruptDataError,
     EmptyPackError,
     FetchError,
     FilterNotSupportedError,
+    LocalRepositoryError,
     ProtocolError,
     RepositoryNotFound,
     ServerError,
@@ -57,6 +67,7 @@ from ...errors import (
     translate,
 )
 from ...progress import PHASE_FETCH, ProgressTracker
+from ..objects.format import DEFAULT_FORMAT, check_format
 from ..transport.guarded import HttpPolicy, guarded_request
 from .pkt_line import (
     FLUSH_PKT,
@@ -74,6 +85,8 @@ _OID_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 # The pack one fetch buffers: no default ceiling, since packs of tens of gigabytes are legitimate. A caller who
 # wants one sets ``max_bytes`` (all fetches of the client) or ``max_pack_bytes`` (one fetch).
 DEFAULT_MAX_PACK_BYTES: int | None = None
+# How much of a pack ``fetch_to_file`` keeps in memory before it moves to a temporary file on disk.
+DEFAULT_SPOOL_THRESHOLD = 64 * 1024**2
 # What ``ls_refs`` accepts: refs, bytes of the whole answer, and bytes of one line (pkt-lines are 65516 at most).
 DEFAULT_MAX_LS_REFS = 1_000_000
 DEFAULT_MAX_LS_REFS_BYTES = 256 * 1024**2
@@ -133,6 +146,267 @@ class FetchResult:
     @property
     def ok(self) -> bool:
         return bool(self.pack_data)
+
+
+class _PackSink(Protocol):
+    """Where the pack bytes of one fetch response go: side-band channel 1, in the order they arrive."""
+
+    ended_by_flush: bool
+
+    @property
+    def size(self) -> int:
+        """Pack bytes written since :meth:`begin`."""
+
+    def begin(self) -> None:
+        """A ``packfile`` section starts. Anything an earlier section wrote is discarded."""
+
+    def write(self, data: bytes) -> None: ...
+
+    def buffered(self) -> bytes:
+        """The whole pack, for a sink that holds it in memory."""
+
+
+class _MemorySink:
+    """The pack in a ``bytearray``: what :meth:`GitProtocolV2Client.fetch` has always done."""
+
+    def __init__(self) -> None:
+        self._pack = bytearray()
+        self.ended_by_flush = False
+
+    @property
+    def size(self) -> int:
+        return len(self._pack)
+
+    def begin(self) -> None:
+        self._pack = bytearray()
+
+    def write(self, data: bytes) -> None:
+        self._pack.extend(data)
+
+    def buffered(self) -> bytes:
+        return bytes(self._pack)
+
+
+# What the section parsers fill in; :class:`FetchFileResult` joins it with the file-writing fetch.
+
+
+@dataclass
+class FetchFileResult:
+    """Result of :meth:`GitProtocolV2Client.fetch_to_file`: the non-pack fields of :class:`FetchResult` and a
+    pack that was written out as it arrived rather than held as ``bytes``.
+
+    ``pack_path`` is the file the pack is in: the ``dest`` path the caller gave, or a temporary file this client
+    created. It is ``None`` when the pack is not in a file of its own: a ``dest`` stream the caller supplied, or a
+    pack that stayed under ``spool_threshold`` and is still in memory. :meth:`open` reads the pack in every case
+    but the caller's own stream. ``pack_size`` counts the bytes, trailer included, and ``pack_checksum`` is the
+    hex digest the pack ends with, which was checked against the bytes as they arrived.
+
+    A temporary file is deleted by :meth:`close` (or leaving a ``with`` block); a file at a ``dest`` the caller
+    named is never deleted. Nothing deletes the temporary file for a caller who does neither.
+    """
+
+    shallow_oids: list[str] = field(default_factory=list)
+    unshallow_oids: list[str] = field(default_factory=list)
+    wanted_refs: dict[str, str] = field(default_factory=dict)
+    server_agent: str = ""
+    acknowledged: bool = False
+    pack_path: Path | None = None
+    pack_size: int = 0
+    pack_checksum: str = ""
+    _memory: bytes | None = field(default=None, repr=False)
+    _owned: bool = field(default=False, repr=False)
+
+    @property
+    def ok(self) -> bool:
+        return self.pack_size > 0
+
+    @property
+    def is_temporary(self) -> bool:
+        """Whether :meth:`close` will delete ``pack_path``."""
+        return self._owned and self.pack_path is not None
+
+    def open(self) -> BinaryIO:
+        """The pack, opened for reading at its start. The caller closes it."""
+        if self.pack_path is not None:
+            return open(self.pack_path, "rb")
+        if self._memory is not None:
+            return io.BytesIO(self._memory)
+        raise ConfigurationError(
+            "the pack was written to a stream the caller supplied, which this result cannot reopen"
+        )
+
+    def close(self) -> None:
+        """Delete the temporary file this client created, if any, and drop an in-memory pack. Safe to repeat."""
+        self._memory = None
+        if self._owned and self.pack_path is not None:
+            with contextlib.suppress(FileNotFoundError):
+                self.pack_path.unlink()
+            self._owned = False
+
+    def __enter__(self) -> FetchFileResult:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+
+_Sections = FetchResult | FetchFileResult
+
+
+class _FileSink:
+    """The pack written out as it arrives, its trailing checksum computed on the way.
+
+    ``dest`` is a path (written through a ``.part`` file beside it and renamed into place when the pack
+    checks out), a binary stream (written to, never closed or removed) or ``None`` (memory up to
+    ``spool_threshold`` bytes, then a temporary file). The last ``hash_len`` bytes of a pack are its checksum, so
+    they are held back from the hash until it is known they are not the last.
+    """
+
+    def __init__(
+        self,
+        dest: str | os.PathLike[str] | BinaryIO | None,
+        *,
+        algo: str,
+        spool_threshold: int,
+        temp_dir: str | os.PathLike[str] | None,
+        url: str,
+    ) -> None:
+        self._algo = check_format(algo)
+        self._hash_len = hashlib.new(self._algo).digest_size
+        self._url = url
+        self._threshold = spool_threshold
+        self._temp_dir = temp_dir
+        self._stream: BinaryIO | None = None
+        self._final: Path | None = None
+        if dest is None or hasattr(dest, "write"):
+            self._caller_stream: BinaryIO | None = dest  # type: ignore[assignment]
+        else:
+            self._caller_stream = None
+            self._final = Path(os.fspath(dest))  # type: ignore[arg-type]
+        self._memory: io.BytesIO | None = io.BytesIO() if dest is None else None
+        self._part: Path | None = None
+        self.ended_by_flush = False
+        self._reset_counters()
+
+    def _reset_counters(self) -> None:
+        self._hasher = hashlib.new(self._algo)
+        self._tail = b""
+        self._size = 0
+
+    @property
+    def size(self) -> int:
+        return self._size
+
+    def buffered(self) -> bytes:
+        raise NotImplementedError("a file sink does not hold the pack in memory")
+
+    def begin(self) -> None:
+        if self._size:
+            raise ProtocolError("the server sent more than one packfile section", url=self._url)
+
+    def _open_file(self) -> BinaryIO:
+        try:
+            if self._final is not None:
+                self._part = self._final.with_name(f".{self._final.name}.{os.getpid()}.part")
+                self._stream = open(self._part, "wb")
+            else:
+                handle = tempfile.NamedTemporaryFile(
+                    dir=self._temp_dir, prefix="aiogit-pack-", suffix=".pack", delete=False
+                )
+                self._part = Path(handle.name)
+                self._stream = handle  # type: ignore[assignment]
+        except OSError as exc:
+            self._part = None
+            raise self._local(exc, self._final or self._temp_dir or tempfile.gettempdir()) from exc
+        return self._stream  # type: ignore[return-value]
+
+    @staticmethod
+    def _local(exc: OSError, where: object) -> LocalRepositoryError:
+        return LocalRepositoryError(
+            f"could not write the pack at {where}: {exc}. hint: check that the directory exists and has room",
+            cause=exc,
+        )
+
+    def write(self, data: bytes) -> None:
+        try:
+            self._write(data)
+        except OSError as exc:
+            raise self._local(exc, self._part or self._final or "the destination") from exc
+
+    def _write(self, data: bytes) -> None:
+        window = self._tail + data
+        if len(window) > self._hash_len:
+            self._hasher.update(memoryview(window)[: -self._hash_len])
+            self._tail = bytes(window[-self._hash_len :])
+        else:
+            self._tail = window
+        if self._memory is not None:
+            if self._size + len(data) <= self._threshold:
+                self._memory.write(data)
+            else:
+                handle = self._open_file()
+                handle.write(self._memory.getvalue())
+                handle.write(data)
+                self._memory = None
+        elif self._caller_stream is not None:
+            self._caller_stream.write(data)
+        else:
+            (self._stream or self._open_file()).write(data)
+        self._size += len(data)
+
+    def finish(self, result: FetchFileResult) -> None:
+        """Check the checksum and fill the pack fields of ``result``; raises :class:`CorruptDataError`."""
+        if self._size < 12 + self._hash_len:
+            raise CorruptDataError(
+                f"the pack is {self._size} bytes, too short to hold a header and its checksum; "
+                "the transfer may have been cut short",
+                url=self._url,
+            )
+        if self._hasher.digest() != self._tail:
+            cut = (
+                ""
+                if self.ended_by_flush
+                else " (the response ended without closing the pack section)"
+            )
+            raise CorruptDataError(
+                f"the pack's trailing checksum does not match its bytes{cut}; "
+                "the transfer was damaged or cut short",
+                url=self._url,
+            )
+        result.pack_size = self._size
+        result.pack_checksum = self._tail.hex()
+        if self._memory is not None:
+            result._memory = self._memory.getvalue()
+        elif self._caller_stream is not None:
+            self._caller_stream.flush()
+        else:
+            assert self._stream is not None and self._part is not None
+            try:
+                self._stream.close()
+            except OSError as exc:
+                raise self._local(exc, self._part) from exc
+            self._stream = None
+            if self._final is not None:
+                try:
+                    os.replace(self._part, self._final)
+                except OSError as exc:
+                    raise self._local(exc, self._final) from exc
+                result.pack_path = self._final
+            else:
+                result.pack_path = self._part
+                result._owned = True
+            self._part = None
+
+    def abort(self) -> None:
+        """Remove what was written, except to a stream the caller supplied (which is left as it is)."""
+        stream, part = self._stream, self._part
+        self._stream = self._part = None
+        if stream is not None:
+            with contextlib.suppress(OSError):
+                stream.close()
+        if part is not None:
+            with contextlib.suppress(OSError):
+                part.unlink()
 
 
 @dataclass(frozen=True)
@@ -496,6 +770,114 @@ class GitProtocolV2Client:
         commits the local repository holds as shallow boundaries (``.git/shallow``); they are sent as ``shallow``
         lines when the server advertises that feature.
         """
+        result = FetchResult()
+        sink = _MemorySink()
+        await self._run_fetch(
+            result,
+            sink,
+            want_oids,
+            have_oids,
+            deepen,
+            deepen_since,
+            filter_spec,
+            want_refs,
+            max_bytes,
+            shallow_oids,
+        )
+        result.pack_data = sink.buffered()
+        if not result.pack_data:
+            raise EmptyPackError(
+                "server returned no pack data; the repository may be empty",
+                url=self._upload_pack_url(),
+            )
+
+        return result
+
+    async def fetch_to_file(
+        self,
+        want_oids: list[str],
+        have_oids: list[str] | None = None,
+        dest: str | os.PathLike[str] | BinaryIO | None = None,
+        *,
+        deepen: int | None = None,
+        deepen_since: int | None = None,
+        filter_spec: str | None = None,
+        want_refs: list[str] | None = None,
+        max_bytes: int | None = None,
+        shallow_oids: list[str] | None = None,
+        spool_threshold: int = DEFAULT_SPOOL_THRESHOLD,
+        temp_dir: str | os.PathLike[str] | None = None,
+    ) -> FetchFileResult:
+        """:meth:`fetch`, but the pack is written out as it arrives instead of returned as ``bytes``.
+
+        The request, the sections other than the pack, ``max_bytes``, ``max_pack_bytes`` and progress are as in
+        :meth:`fetch`. The pack never sits in memory beyond ``spool_threshold`` bytes (and not at all when
+        ``dest`` names somewhere to put it), so a 25 GiB pack costs what a 25 GiB file costs.
+
+        ``dest`` is where the pack goes. A path: written beside it as a ``.part`` file and renamed into place
+        once the pack checks out; an existing file there is replaced only then. A binary stream: written to,
+        left open, and, if the fetch fails, left holding the partial bytes (it cannot be unwritten). ``None``:
+        kept in memory up to ``spool_threshold`` bytes (``0`` means always a file), then a temporary file in
+        ``temp_dir`` (the system's by default), which :meth:`FetchFileResult.close` deletes.
+
+        The pack's trailing checksum (SHA-1 or SHA-256 as the server's object format says) is computed while
+        the bytes arrive and checked against the last bytes: a mismatch, or a pack too short to hold a header and
+        a checksum, raises :class:`CorruptDataError`. Any failure, :class:`SizeLimitError` included, and a
+        cancelled task, removes the partial file. A pack of 32 bytes with no objects is a pack, as in
+        :meth:`fetch`; no pack bytes at all is :class:`EmptyPackError`.
+        """
+        if spool_threshold < 0:
+            raise ConfigurationError("spool_threshold must be 0 or more")
+        algo = await self.object_format()
+        url = self._upload_pack_url()
+        sink = _FileSink(
+            dest,
+            algo=algo or DEFAULT_FORMAT,
+            spool_threshold=spool_threshold,
+            temp_dir=temp_dir,
+            url=url,
+        )
+        result = FetchFileResult()
+        try:
+            await self._run_fetch(
+                result,
+                sink,
+                want_oids,
+                have_oids,
+                deepen,
+                deepen_since,
+                filter_spec,
+                want_refs,
+                max_bytes,
+                shallow_oids,
+            )
+            if not sink.size:
+                raise EmptyPackError(
+                    "server returned no pack data; the repository may be empty",
+                    url=url,
+                )
+            sink.finish(result)
+        except BaseException:
+            # BaseException: a cancelled task must not leave its partial file behind either.
+            sink.abort()
+            raise
+        return result
+
+    async def _run_fetch(
+        self,
+        result: _Sections,
+        sink: _PackSink,
+        want_oids: list[str],
+        have_oids: list[str] | None,
+        deepen: int | None,
+        deepen_since: int | None,
+        filter_spec: str | None,
+        want_refs: list[str] | None,
+        max_bytes: int | None,
+        shallow_oids: list[str] | None,
+    ) -> None:
+        """Send one ``fetch`` request and parse the answer into ``result`` (the non-pack sections) and ``sink``
+        (the pack bytes). The one place a fetch request is made, whether the pack is buffered or written out."""
         if max_bytes is not None:
             self.max_bytes = max_bytes
         server_caps = await self.discover_capabilities()
@@ -520,7 +902,7 @@ class GitProtocolV2Client:
             shallow_oids=shallow_oids,
         )
 
-        result = FetchResult(server_agent=server_caps.get("agent", ""))
+        result.server_agent = server_caps.get("agent", "")
         url = self._upload_pack_url()
 
         try:
@@ -549,22 +931,30 @@ class GitProtocolV2Client:
                         self.progress.fetch_started(len(want_oids))
 
                     reader = PktLineReader(resp.content)
-                    await self._read_response(reader, result)
+                    await self._read_response(reader, result, sink)
         except FetchError:
             raise
         except Exception as exc:
             raise translate(exc, url=url) from exc
 
-        if not result.pack_data:
-            raise EmptyPackError(
-                "server returned no pack data; the repository may be empty",
-                url=url,
-            )
+    async def _read_response(
+        self, reader: PktLineReader, result: _Sections, sink: _PackSink | None = None
+    ) -> None:
+        """Parse the v2 response, which is a sequence of sections.
 
-        return result
+        The shallow-info, wanted-refs and acknowledgments sections fill ``result``; the pack bytes go to
+        ``sink``. Without one the pack is buffered and, for a :class:`FetchResult`, left in ``pack_data``.
+        """
+        buffered = sink is None
+        if sink is None:
+            sink = _MemorySink()
+        await self._read_sections(reader, result, sink)
+        if buffered and isinstance(result, FetchResult):
+            result.pack_data = sink.buffered()
 
-    async def _read_response(self, reader: PktLineReader, result: FetchResult) -> None:
-        """Parse the v2 response, which is a sequence of sections."""
+    async def _read_sections(
+        self, reader: PktLineReader, result: _Sections, sink: _PackSink
+    ) -> None:
         while True:
             res = await reader.read()
 
@@ -584,7 +974,7 @@ class GitProtocolV2Client:
             elif header == "acknowledgments":
                 await self._read_acknowledgments(reader, result)
             elif header.startswith("packfile"):
-                await self._read_packfile(reader, result)
+                await self._read_pack_into(reader, sink)
             elif header.startswith("ERR "):
                 raise ServerSideError(header[4:], url=self.repo_url)
 
@@ -597,7 +987,7 @@ class GitProtocolV2Client:
             )
         return lines + 1
 
-    async def _read_shallow_info(self, reader: PktLineReader, result: FetchResult) -> None:
+    async def _read_shallow_info(self, reader: PktLineReader, result: _Sections) -> None:
         """Read shallow/unshallow lines until the section ends.
 
         The section is terminated by a delimiter (0001) or a flush (0000);
@@ -618,7 +1008,7 @@ class GitProtocolV2Client:
             elif res in (PktLineResult.DELIMITER, PktLineResult.FLUSH, PktLineResult.EOF):
                 return
 
-    async def _read_wanted_refs(self, reader: PktLineReader, result: FetchResult) -> None:
+    async def _read_wanted_refs(self, reader: PktLineReader, result: _Sections) -> None:
         lines = 0
         while True:
             res = await reader.read()
@@ -631,7 +1021,7 @@ class GitProtocolV2Client:
             elif res in (PktLineResult.DELIMITER, PktLineResult.FLUSH, PktLineResult.EOF):
                 return
 
-    async def _read_acknowledgments(self, reader: PktLineReader, result: FetchResult) -> None:
+    async def _read_acknowledgments(self, reader: PktLineReader, result: _Sections) -> None:
         lines = 0
         while True:
             res = await reader.read()
@@ -649,21 +1039,29 @@ class GitProtocolV2Client:
                 return
 
     async def _read_packfile(self, reader: PktLineReader, result: FetchResult) -> None:
+        """Read one packfile section into ``result.pack_data`` (the buffered form)."""
+        sink = _MemorySink()
+        await self._read_pack_into(reader, sink)
+        result.pack_data = sink.buffered()
+
+    async def _read_pack_into(self, reader: PktLineReader, sink: _PackSink) -> None:
         """Read the side-band-64k multiplexed packfile stream.
 
         The pack section ends at the next flush packet. Progress messages
         (channel 2) can be interleaved with pack data (channel 1) at any
         point, including after the pack bytes, so keep reading until flush/EOF.
         """
-        pack = bytearray()
+        sink.begin()
         while True:
             res = await reader.read()
 
             if res is PktLineResult.EOF:
+                sink.ended_by_flush = False
                 break
 
             if res is PktLineResult.FLUSH:
                 # End of the packfile section.
+                sink.ended_by_flush = True
                 break
 
             if res is PktLineResult.DELIMITER:
@@ -684,13 +1082,13 @@ class GitProtocolV2Client:
                         f"the server sent more than the {self.max_bytes} bytes allowed; the transfer was aborted",
                         url=self.repo_url,
                     )
-                if self.max_pack_bytes is not None and len(pack) + len(data) > self.max_pack_bytes:
+                if self.max_pack_bytes is not None and sink.size + len(data) > self.max_pack_bytes:
                     raise SizeLimitError(
                         f"the pack is larger than the {self.max_pack_bytes} bytes one fetch may buffer; "
                         "the transfer was aborted. hint: raise max_pack_bytes, or pass None",
                         url=self.repo_url,
                     )
-                pack.extend(data)
+                sink.write(data)
                 if self.progress is not None:
                     # Chunks arrive at about 8 KiB, which is the resolution the
                     # wire actually offers; reporting finer would be theatre.
@@ -706,8 +1104,6 @@ class GitProtocolV2Client:
                     )
             elif channel == 3:
                 raise ServerSideError(data.decode(errors="replace"), url=self.repo_url)
-
-        result.pack_data = bytes(pack)
 
 
 def _parse_ls_refs_line(line: str) -> RemoteRef | None:
