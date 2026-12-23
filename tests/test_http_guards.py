@@ -260,7 +260,7 @@ async def test_post_redirect_307_resends_the_body() -> None:
 
     async with serve(handler) as server:
         async with (
-            __import__("aiohttp").ClientSession() as session,
+            __import__("asyncio_http").Session() as session,
             guarded_request(
                 session, "POST", _url(server, "/a"), headers={}, timeout=5, data=b"payload"
             ) as resp,

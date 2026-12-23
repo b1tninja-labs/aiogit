@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from urllib.parse import urlparse
 
-import aiohttp
+import asyncio_http
 
 from ...errors import (
     ProtocolError,
@@ -50,7 +50,7 @@ class GitHTTPClient:
         timeout: int = 60,
         *,
         token: str | None = None,
-        session: aiohttp.ClientSession | None = None,
+        session: asyncio_http.Session | None = None,
         policy: HttpPolicy | None = None,
     ):
         """``session`` shares a caller-owned session; ``async with client:`` opens one for the block; with
@@ -67,7 +67,7 @@ class GitHTTPClient:
 
     async def __aenter__(self) -> GitHTTPClient:
         if self._session is None:
-            self._session = aiohttp.ClientSession()
+            self._session = asyncio_http.Session()
             self._owns_session = True
         return self
 
@@ -78,11 +78,11 @@ class GitHTTPClient:
             self._owns_session = False
 
     @asynccontextmanager
-    async def _use_session(self) -> AsyncIterator[aiohttp.ClientSession]:
+    async def _use_session(self) -> AsyncIterator[asyncio_http.Session]:
         if self._session is not None:
             yield self._session
             return
-        async with aiohttp.ClientSession() as session:
+        async with asyncio_http.Session() as session:
             yield session
 
     def _auth_headers(self) -> dict[str, str]:
@@ -151,7 +151,7 @@ class GitHTTPClient:
         except (ProtocolError, RepositoryNotFound, ServerError, SizeLimitError):
             raise
         except Exception as exc:
-            # aiohttp and asyncio raise their own types; translate so callers
+            # asyncio_http and asyncio raise their own types; translate so callers
             # can catch AiogitError and get a message. A bare asyncio.TimeoutError
             # str()s to the empty string, which is how a timed-out ls-remote
             # once reported nothing at all.

@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import BinaryIO
 from urllib.parse import ParseResult, urljoin, urlparse
 
-import aiohttp
+import asyncio_http
 
 from ...errors import (
     LocalRepositoryError,
@@ -471,7 +471,7 @@ async def fetch_bundle_list(
     received = bytearray()
     final_uri = uri  # where the body came from, after any redirect
     try:
-        async with aiohttp.ClientSession() as session:
+        async with asyncio_http.Session() as session:
             async with guarded_request(
                 session, "GET", uri, headers=headers, timeout=timeout, policy=guard
             ) as resp:
@@ -524,7 +524,7 @@ async def list_bundles(
     url = client._upload_pack_url()
     lines: list[str] = []
     try:
-        async with aiohttp.ClientSession() as session:
+        async with asyncio_http.Session() as session:
             headers = {
                 "Content-Type": "application/x-git-upload-pack-request",
                 "Accept": "application/x-git-upload-pack-result",
@@ -619,7 +619,7 @@ async def fetch_bundle(
     finished = False
     try:
         try:
-            async with aiohttp.ClientSession() as session:
+            async with asyncio_http.Session() as session:
                 async with guarded_request(
                     session, "GET", uri, headers=headers, timeout=timeout, policy=guard
                 ) as resp:
@@ -766,7 +766,7 @@ async def fetch_bundle_or_list(
     finished = False
     try:
         try:
-            async with aiohttp.ClientSession() as session:
+            async with asyncio_http.Session() as session:
                 async with guarded_request(
                     session, "GET", uri, headers=headers, timeout=timeout, policy=guard
                 ) as resp:

@@ -53,7 +53,7 @@ class PktLineReader:
     """Read pkt-line formatted data from an async stream.
 
     Works with any object exposing ``async readexactly(n)`` -- notably
-    ``asyncio.StreamReader`` and ``aiohttp.StreamReader``.
+    ``asyncio.StreamReader`` and ``asyncio_http.BodyStream``.
     """
 
     def __init__(self, reader):

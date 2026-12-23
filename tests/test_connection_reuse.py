@@ -5,7 +5,7 @@ A loopback aiohttp server counts connections and ``info/refs`` GETs, so nothing 
 
 from __future__ import annotations
 
-import aiohttp
+import asyncio_http
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
@@ -85,7 +85,7 @@ async def test_a_caller_owned_session_is_used_and_left_open() -> None:
     remote = _Remote()
     server = await _serve(remote)
     try:
-        async with aiohttp.ClientSession() as session:
+        async with asyncio_http.Session() as session:
             client = GitProtocolV2Client(_url(server), session=session)
             await client.fetch(want_oids=[OID])
             await client.fetch(want_oids=[OID])
@@ -151,7 +151,7 @@ async def test_fetch_pack_set_runs_over_a_given_session() -> None:
     remote = _Remote()
     server = await _serve(remote)
     try:
-        async with aiohttp.ClientSession() as session:
+        async with asyncio_http.Session() as session:
             with pytest.raises(Exception):  # noqa: B017 - the canned body is not a pack; only the wiring matters
                 await fetch_pack_set(_url(server), [OID], session=session)
             assert not session.closed

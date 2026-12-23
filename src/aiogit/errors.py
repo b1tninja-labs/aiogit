@@ -2,7 +2,7 @@
 
 Before this module, failures surfaced as four unrelated types: ``ValueError``
 from the pack and index parsers, ``RuntimeError`` from the HTTP layer,
-``FetchError`` from the protocol client, and bare ``aiohttp`` errors. Two
+``FetchError`` from the protocol client, and bare HTTP-client errors. Two
 consequences followed:
 
 * A caller could not tell a timeout from a bad URL. ``asyncio`` raises
@@ -30,7 +30,12 @@ know *why* it failed.
 
 from __future__ import annotations
 
+import asyncio
+import socket
+import ssl
 from collections.abc import Sequence
+
+import asyncio_http
 
 
 class AiogitError(Exception):
@@ -61,7 +66,7 @@ class AiogitError(Exception):
         self.url = url
         self.status = status
         # The original exception, for callers who want the traceback without
-        # importing aiohttp or asyncio themselves.
+        # importing asyncio_http or asyncio themselves.
         self.cause = cause
 
     def __str__(self) -> str:
@@ -105,8 +110,8 @@ class TransportError(AiogitError):
     """The network failed, or the server was unreachable.
 
     Carries ``cause`` (inherited from :class:`AiogitError`) so the original
-    ``OSError`` or ``aiohttp`` exception is still available for a traceback,
-    without forcing callers to import aiohttp.
+    ``OSError`` or HTTP-client exception is still available for a traceback,
+    without forcing callers to import the client.
     """
 
     kind = "transport"
@@ -299,10 +304,8 @@ class WorktreeConflictError(AiogitError):
 def _safe_str(exc: BaseException) -> str:
     """``str(exc)`` that cannot itself raise.
 
-    aiohttp's ``ClientConnectorError.__str__`` reaches into its connection key
-    and raises ``AttributeError`` when the key was built from something other
-    than a real connector. A translation layer that dies while formatting the
-    message it is meant to report would hide the original failure entirely, so
+    Some exception classes build their message from state that may be missing, and a translation layer that
+    dies while formatting the message it is meant to report would hide the original failure entirely, so
     fall back to the type name instead.
     """
     try:
@@ -315,16 +318,14 @@ def translate(exc: BaseException, *, url: str | None = None) -> AiogitError:
     """Wrap an arbitrary exception in the aiogit hierarchy.
 
     Used at the boundaries where a library exception escapes into aiogit's API:
-    ``aiohttp`` transport errors, ``asyncio`` timeouts, and socket-level
+    ``asyncio-http`` errors, ``asyncio`` timeouts, and socket-level
     ``OSError``. Anything already an :class:`AiogitError` passes through.
 
     This exists so that ``except AiogitError`` is genuinely exhaustive without
-    every call site enumerating aiohttp's exception tree.
+    every call site enumerating each library's exception tree.
     """
     if isinstance(exc, AiogitError):
         return exc
-
-    import asyncio
 
     # Timeout first. On 3.11+ asyncio.TimeoutError *is* the builtin
     # TimeoutError, which is an OSError subclass, so testing OSError first
@@ -332,27 +333,14 @@ def translate(exc: BaseException, *, url: str | None = None) -> AiogitError:
     if isinstance(exc, asyncio.TimeoutError):
         return TimeoutError_("timed out", url=url, cause=exc)
 
-    # aiohttp's own connection errors. Checked before the generic OSError
-    # branch so that a DNS failure is named as such rather than reported as a
-    # bare "connection failed".
-    try:
-        import aiohttp
-
-        if isinstance(exc, aiohttp.ClientConnectorDNSError):
-            return ConnectionError_("could not resolve host", url=url, cause=exc)
-        if isinstance(exc, aiohttp.ClientConnectorSSLError):
-            return ConnectionError_("TLS handshake failed", url=url, cause=exc)
-        if isinstance(exc, aiohttp.ClientConnectionError):
-            return ConnectionError_(_safe_str(exc) or "connection failed", url=url, cause=exc)
-        if isinstance(exc, aiohttp.ClientResponseError):
-            return ServerError(
-                _safe_str(exc) or "server returned an error",
-                url=url,
-                status=getattr(exc, "status", None),
-                cause=exc,
-            )
-    except ImportError:
-        pass
+    # A failed name lookup and a failed TLS handshake are named as such rather than reported as a bare
+    # "connection failed"; both are OSError subclasses, so they are checked before the generic branch.
+    if isinstance(exc, socket.gaierror):
+        return ConnectionError_("could not resolve host", url=url, cause=exc)
+    if isinstance(exc, ssl.SSLError):
+        return ConnectionError_("TLS handshake failed", url=url, cause=exc)
+    if isinstance(exc, asyncio_http.HTTPError):
+        return TransportError(_safe_str(exc) or "malformed HTTP response", url=url, cause=exc)
 
     if isinstance(exc, OSError):
         # Carries whatever the OS said rather than a guess.

@@ -51,7 +51,7 @@ from pathlib import Path
 from typing import BinaryIO, Protocol
 from urllib.parse import urlparse
 
-import aiohttp
+import asyncio_http
 
 from ...errors import (
     ConfigurationError,
@@ -438,7 +438,7 @@ class GitProtocolV2Client:
         token: str | None = None,
         max_bytes: int | None = None,
         require_filter: bool = True,
-        session: aiohttp.ClientSession | None = None,
+        session: asyncio_http.Session | None = None,
         policy: HttpPolicy | None = None,
         max_pack_bytes: int | None = DEFAULT_MAX_PACK_BYTES,
     ):
@@ -448,7 +448,7 @@ class GitProtocolV2Client:
         against a server that does not advertise ``filter`` raise :class:`FilterNotSupportedError` before
         anything is requested; ``False`` keeps the old behaviour of dropping the filter and fetching in full.
 
-        ``session`` shares a caller-owned :class:`aiohttp.ClientSession` across this client's requests (the
+        ``session`` shares a caller-owned :class:`asyncio_http.Session` across this client's requests (the
         caller closes it). Without one, ``async with client:`` opens a session for the block and closes it; with
         neither, each request opens and closes its own, as before. The capability advertisement is fetched once
         per client and reused by every later fetch.
@@ -478,7 +478,7 @@ class GitProtocolV2Client:
 
     async def __aenter__(self) -> GitProtocolV2Client:
         if self._session is None:
-            self._session = aiohttp.ClientSession()
+            self._session = asyncio_http.Session()
             self._owns_session = True
         return self
 
@@ -489,12 +489,12 @@ class GitProtocolV2Client:
             self._owns_session = False
 
     @asynccontextmanager
-    async def _use_session(self) -> AsyncIterator[aiohttp.ClientSession]:
+    async def _use_session(self) -> AsyncIterator[asyncio_http.Session]:
         """The shared session if there is one, else a fresh one for this request alone."""
         if self._session is not None:
             yield self._session
             return
-        async with aiohttp.ClientSession() as session:
+        async with asyncio_http.Session() as session:
             yield session
 
     def _base_path(self) -> str:
@@ -571,7 +571,7 @@ class GitProtocolV2Client:
         except FetchError:
             raise
         except Exception as exc:
-            # aiohttp and asyncio raise their own error types; translate them so
+            # asyncio_http and asyncio raise their own error types; translate them so
             # callers can catch AiogitError and get a message. A bare
             # asyncio.TimeoutError str()s to the empty string, which is how a
             # timed-out clone once reported a completely blank failure.

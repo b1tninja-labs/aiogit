@@ -21,7 +21,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
-import aiohttp
+import asyncio_http
 
 from .auth.credentials import CredentialManager
 from .core.objects.format import check_format, read_object_format, require_same_format
@@ -270,7 +270,7 @@ async def ls_remote_or_raise(
         raise
     except Exception as exc:
         # http_client still raises bare RuntimeError for a non-200; translate
-        # so callers see the hierarchy rather than an aiohttp-shaped surprise.
+        # so callers see the hierarchy rather than an library-shaped surprise.
         raise translate(exc, url=repo_url) from exc
 
 
@@ -376,7 +376,7 @@ async def _fill_missing_and_checkout(
     progress: ProgressTracker | None = None,
     max_bytes: int | None = None,
     require_filter: bool = True,
-    session: aiohttp.ClientSession | None = None,
+    session: asyncio_http.Session | None = None,
     client: GitProtocolV2Client | None = None,
     token: str | None = None,
     saved: bool = False,
@@ -474,7 +474,7 @@ async def _fill_round(
     progress: ProgressTracker | None,
     max_bytes: int | None,
     require_filter: bool,
-    session: aiohttp.ClientSession | None,
+    session: asyncio_http.Session | None,
     client: GitProtocolV2Client | None,
     token: str | None,
     max_pack_bytes: int | None,
@@ -846,7 +846,7 @@ async def clone(
     tracker.discovered(len(refs))
 
     # One connection for the whole clone: the fetch rounds and the blob-fill rounds share it.
-    session = aiohttp.ClientSession()
+    session = asyncio_http.Session()
     # One client too: its cached advertisement saves an info/refs GET per fill round, and its byte total
     # makes max_bytes the budget for the whole clone.
     client = GitProtocolV2Client(
@@ -1012,7 +1012,7 @@ async def clone_or_raise(
     if not head_oid and branches is None:
         raise AiogitError("no HEAD ref in the advertisement", url=repo_url)
 
-    async with aiohttp.ClientSession() as session:
+    async with asyncio_http.Session() as session:
         client = GitProtocolV2Client(
             repo_url,
             timeout=timeout,
@@ -1281,7 +1281,7 @@ async def fetch_or_raise(
     fetched = False
     refs_updated: dict[str, str] = {}
     refs_rejected: dict[str, str] = {}
-    async with aiohttp.ClientSession() as session:
+    async with asyncio_http.Session() as session:
         client = GitProtocolV2Client(
             repo_url,
             timeout=timeout,

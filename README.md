@@ -270,7 +270,7 @@ Or from a checkout:
 pip install -e .
 ```
 
-Requires Python 3.10+ and `aiohttp`.
+Requires Python 3.12+ and `asyncio-http`; the test suite also uses `aiohttp` for its loopback servers.
 
 ## Documentation
 

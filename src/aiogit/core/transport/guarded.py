@@ -1,6 +1,6 @@
 """A guarded HTTP request: bounded redirects, bounded decompression, and the timeouts that were asked for.
 
-``aiohttp`` follows up to ten redirects to any host, decompresses a ``Content-Encoding`` body without a bound
+A general HTTP client follows redirects to any host, decompresses a ``Content-Encoding`` body without a bound
 and, with only a total timeout, lets a server hold a connection for the whole of it. :func:`guarded_request`
 does the redirects itself so each hop can be judged, decodes the body incrementally and counts the decoded
 bytes, and passes a per-read timeout through when one is given.
@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
-import aiohttp
+import asyncio_http
 
 from ...errors import ProtocolError, SizeLimitError
 
@@ -140,10 +140,10 @@ class _DecodedBody:
 class GuardedResponse:
     """The parts of a response the clients use: ``status``, ``headers``, ``url``, ``content`` and ``text()``."""
 
-    def __init__(self, resp: aiohttp.ClientResponse, policy: HttpPolicy) -> None:
+    def __init__(self, resp: asyncio_http.StreamResponse, policy: HttpPolicy) -> None:
         self.status = resp.status
         self.headers: Mapping[str, str] = resp.headers
-        self.url = str(resp.url)
+        self.url = resp.url
         encoding = resp.headers.get("Content-Encoding", "").strip().lower()
         self.content: Any
         if encoding in ("", "identity"):
@@ -165,7 +165,7 @@ def _strip_auth(headers: dict[str, str]) -> dict[str, str]:
 
 @asynccontextmanager
 async def guarded_request(
-    session: aiohttp.ClientSession,
+    session: asyncio_http.Session,
     method: str,
     url: str,
     *,
@@ -176,10 +176,9 @@ async def guarded_request(
     policy: HttpPolicy | None = None,
 ) -> AsyncIterator[GuardedResponse]:
     """``session.request`` with ``policy`` applied. Raises :class:`ProtocolError` for a refused redirect and
-    :class:`SizeLimitError` for a body that inflates past the cap; timeouts surface as the ``aiohttp`` and
-    ``asyncio`` timeouts for :func:`aiogit.errors.translate`."""
+    :class:`SizeLimitError` for a body that inflates past the cap; timeouts surface as the ``asyncio``
+    timeouts for :func:`aiogit.errors.translate`."""
     policy = policy or HttpPolicy()
-    client_timeout = aiohttp.ClientTimeout(total=timeout, sock_read=policy.read_timeout)
     current_headers = {"Accept-Encoding": "gzip, deflate", **headers}
     current_url, current_method, current_data, current_params = url, method, data, params
     hops = 0
@@ -190,9 +189,8 @@ async def guarded_request(
             params=current_params,
             data=current_data,
             headers=current_headers,
-            timeout=client_timeout,
-            allow_redirects=False,
-            auto_decompress=False,
+            timeout=timeout,
+            read_timeout=policy.read_timeout,
         ) as resp:
             if resp.status not in _REDIRECTS:
                 yield GuardedResponse(resp, policy)
@@ -202,7 +200,7 @@ async def guarded_request(
                 raise ProtocolError(
                     f"HTTP {resp.status} without a Location header", url=current_url
                 )
-            target = urljoin(str(resp.url), location)
+            target = urljoin(resp.url, location)
             status = resp.status
         # The response is released; judge the hop before following it.
         hops += 1

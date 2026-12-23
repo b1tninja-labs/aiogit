@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import aiohttp
+import asyncio_http
 
 from ...errors import (
     ConfigurationError,
@@ -1001,7 +1001,7 @@ async def fetch_pack(
     token: str | None = None,
     max_bytes: int | None = None,
     require_filter: bool = True,
-    session: aiohttp.ClientSession | None = None,
+    session: asyncio_http.Session | None = None,
     max_pack_bytes: int | None = DEFAULT_MAX_PACK_BYTES,
     policy: HttpPolicy | None = None,
 ) -> FetchResult:
@@ -1159,7 +1159,7 @@ async def fetch_missing_blobs(
     token: str | None = None,
     max_bytes: int | None = None,
     require_filter: bool = True,
-    session: aiohttp.ClientSession | None = None,
+    session: asyncio_http.Session | None = None,
     client: GitProtocolV2Client | None = None,
     max_pack_bytes: int | None = DEFAULT_MAX_PACK_BYTES,
     policy: HttpPolicy | None = None,
@@ -1257,7 +1257,7 @@ async def fetch_pack_set(
     token: str | None = None,
     max_bytes: int | None = None,
     require_filter: bool = True,
-    session: aiohttp.ClientSession | None = None,
+    session: asyncio_http.Session | None = None,
     client: GitProtocolV2Client | None = None,
     max_inflated_bytes: int | None = DEFAULT_MAX_INFLATED_BYTES,
     max_pack_bytes: int | None = DEFAULT_MAX_PACK_BYTES,
@@ -1294,7 +1294,7 @@ async def fetch_pack_set(
             ``client`` is given.
     """
     if session is None and client is None:
-        async with aiohttp.ClientSession() as shared:
+        async with asyncio_http.Session() as shared:
             return await fetch_pack_set(
                 repo_url,
                 want_oids,
