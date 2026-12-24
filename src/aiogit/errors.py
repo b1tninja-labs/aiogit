@@ -339,6 +339,8 @@ def translate(exc: BaseException, *, url: str | None = None) -> AiogitError:
         return ConnectionError_("could not resolve host", url=url, cause=exc)
     if isinstance(exc, ssl.SSLError):
         return ConnectionError_("TLS handshake failed", url=url, cause=exc)
+    if isinstance(exc, asyncio_http.ServerDisconnectedError):
+        return ConnectionError_(_safe_str(exc), url=url, cause=exc)
     if isinstance(exc, asyncio_http.HTTPError):
         return TransportError(_safe_str(exc) or "malformed HTTP response", url=url, cause=exc)
 
