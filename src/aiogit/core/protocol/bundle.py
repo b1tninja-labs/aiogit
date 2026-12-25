@@ -21,7 +21,7 @@ import tempfile
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, Self
 from urllib.parse import ParseResult, urljoin, urlparse
 
 import asyncio_http
@@ -132,7 +132,7 @@ class Bundle:
                 self.pack_path.unlink()
         self._owned = False
 
-    def __enter__(self) -> Bundle:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *exc_info: object) -> None:
@@ -166,7 +166,7 @@ class _PackSpool:
             where = Path(self.temp_dir or tempfile.gettempdir())
             self.path = where / f".bundle.{os.getpid()}.{secrets.token_hex(4)}.tmp"
             try:
-                self._file = open(self.path, "xb")
+                self._file = open(self.path, "xb")  # noqa: SIM115 - the object owns the file and closes it
             except OSError as exc:
                 self.path = None
                 raise LocalRepositoryError(
@@ -471,23 +471,25 @@ async def fetch_bundle_list(
     received = bytearray()
     final_uri = uri  # where the body came from, after any redirect
     try:
-        async with asyncio_http.Session() as session:
-            async with guarded_request(
+        async with (
+            asyncio_http.Session() as session,
+            guarded_request(
                 session, "GET", uri, headers=headers, timeout=timeout, policy=guard
-            ) as resp:
-                if resp.status != 200:
-                    raise ProtocolError(
-                        f"the bundle list answered HTTP {resp.status}", url=uri, status=resp.status
+            ) as resp,
+        ):
+            if resp.status != 200:
+                raise ProtocolError(
+                    f"the bundle list answered HTTP {resp.status}", url=uri, status=resp.status
+                )
+            _refuse_early(resp, max_bytes, uri, "bundle list")
+            async for chunk in _chunks(resp):
+                received.extend(chunk)
+                if len(received) > max_bytes:
+                    raise SizeLimitError(
+                        f"the bundle list is larger than the {max_bytes} bytes allowed; aborted",
+                        url=uri,
                     )
-                _refuse_early(resp, max_bytes, uri, "bundle list")
-                async for chunk in _chunks(resp):
-                    received.extend(chunk)
-                    if len(received) > max_bytes:
-                        raise SizeLimitError(
-                            f"the bundle list is larger than the {max_bytes} bytes allowed; aborted",
-                            url=uri,
-                        )
-                final_uri = resp.url
+            final_uri = resp.url
     except Exception as exc:
         raise translate(exc, url=uri) from exc
     listed = parse_bundle_list_file(received.decode("utf-8", "replace"), final_uri)
@@ -619,30 +621,32 @@ async def fetch_bundle(
     finished = False
     try:
         try:
-            async with asyncio_http.Session() as session:
-                async with guarded_request(
+            async with (
+                asyncio_http.Session() as session,
+                guarded_request(
                     session, "GET", uri, headers=headers, timeout=timeout, policy=guard
-                ) as resp:
-                    if resp.status != 200:
-                        raise ProtocolError(
-                            f"the bundle answered HTTP {resp.status}", url=uri, status=resp.status
+                ) as resp,
+            ):
+                if resp.status != 200:
+                    raise ProtocolError(
+                        f"the bundle answered HTTP {resp.status}", url=uri, status=resp.status
+                    )
+                _refuse_early(resp, bound, uri, "bundle")
+                async for chunk in _chunks(resp):
+                    total += len(chunk)
+                    if bound is not None and total > bound:
+                        raise SizeLimitError(
+                            f"the bundle is larger than the {bound} bytes allowed; the download was aborted",
+                            url=uri,
                         )
-                    _refuse_early(resp, bound, uri, "bundle")
-                    async for chunk in _chunks(resp):
-                        total += len(chunk)
-                        if bound is not None and total > bound:
-                            raise SizeLimitError(
-                                f"the bundle is larger than the {bound} bytes allowed; the download was aborted",
-                                url=uri,
-                            )
-                        if spool is not None and watch.done:
-                            spool.write(chunk)
-                            continue
-                        received.extend(chunk)
-                        if watch.feed(received, uri) and spool is not None:
-                            cut = watch.end + 2
-                            spool.write(received[cut:])
-                            del received[cut:]
+                    if spool is not None and watch.done:
+                        spool.write(chunk)
+                        continue
+                    received.extend(chunk)
+                    if watch.feed(received, uri) and spool is not None:
+                        cut = watch.end + 2
+                        spool.write(received[cut:])
+                        del received[cut:]
         except Exception as exc:
             raise translate(exc, url=uri) from exc
         if spool is None:
@@ -766,60 +770,59 @@ async def fetch_bundle_or_list(
     finished = False
     try:
         try:
-            async with asyncio_http.Session() as session:
-                async with guarded_request(
+            async with (
+                asyncio_http.Session() as session,
+                guarded_request(
                     session, "GET", uri, headers=headers, timeout=timeout, policy=guard
-                ) as resp:
-                    if resp.status != 200:
-                        raise ProtocolError(
-                            f"the bundle answered HTTP {resp.status}", url=uri, status=resp.status
-                        )
-                    bundle_limit = _tighter(max_bytes, bundle_bound)
-                    list_limit = _tighter(max_bytes, max_list_bytes)
-                    _refuse_early(
-                        resp,
-                        None
-                        if bundle_limit is None or list_limit is None
-                        else max(bundle_limit, list_limit),
-                        uri,
-                        "download",
+                ) as resp,
+            ):
+                if resp.status != 200:
+                    raise ProtocolError(
+                        f"the bundle answered HTTP {resp.status}", url=uri, status=resp.status
                     )
-                    async for chunk in _chunks(resp):
-                        total += len(chunk)
-                        if spool is not None and kind == "bundle" and watch.done:
-                            spool.write(chunk)
-                        else:
-                            received.extend(chunk)
-                        if not kind and len(received) >= len(_BUNDLE_V2):
-                            kind = "bundle" if is_bundle_file(bytes(received)) else "list"
-                        if max_bytes is not None and total > max_bytes:
-                            raise SizeLimitError(
-                                f"the download is larger than the {max_bytes} bytes allowed; it was aborted",
-                                url=uri,
-                            )
-                        if kind == "bundle" and bundle_bound is not None and total > bundle_bound:
-                            raise SizeLimitError(
-                                f"the bundle is larger than the {bundle_bound} bytes allowed per bundle; aborted",
-                                url=uri,
-                            )
-                        if kind == "list" and total > max_list_bytes:
-                            raise SizeLimitError(
-                                f"the bundle list is larger than the {max_list_bytes} bytes allowed; aborted",
-                                url=uri,
-                            )
-                        if kind == "bundle" and not watch.done:
-                            if watch.feed(received, uri):
-                                if self_contained_only:
-                                    prerequisites = parse_bundle_header(
-                                        bytes(received[: watch.end + 2])
-                                    )[3]
-                                    if prerequisites:
-                                        return DeclinedBundle(uri, prerequisites, total)
-                                if spool is not None:
-                                    cut = watch.end + 2
-                                    spool.write(received[cut:])
-                                    del received[cut:]
-                    final_uri = resp.url
+                bundle_limit = _tighter(max_bytes, bundle_bound)
+                list_limit = _tighter(max_bytes, max_list_bytes)
+                _refuse_early(
+                    resp,
+                    None
+                    if bundle_limit is None or list_limit is None
+                    else max(bundle_limit, list_limit),
+                    uri,
+                    "download",
+                )
+                async for chunk in _chunks(resp):
+                    total += len(chunk)
+                    if spool is not None and kind == "bundle" and watch.done:
+                        spool.write(chunk)
+                    else:
+                        received.extend(chunk)
+                    if not kind and len(received) >= len(_BUNDLE_V2):
+                        kind = "bundle" if is_bundle_file(bytes(received)) else "list"
+                    if max_bytes is not None and total > max_bytes:
+                        raise SizeLimitError(
+                            f"the download is larger than the {max_bytes} bytes allowed; it was aborted",
+                            url=uri,
+                        )
+                    if kind == "bundle" and bundle_bound is not None and total > bundle_bound:
+                        raise SizeLimitError(
+                            f"the bundle is larger than the {bundle_bound} bytes allowed per bundle; aborted",
+                            url=uri,
+                        )
+                    if kind == "list" and total > max_list_bytes:
+                        raise SizeLimitError(
+                            f"the bundle list is larger than the {max_list_bytes} bytes allowed; aborted",
+                            url=uri,
+                        )
+                    if kind == "bundle" and not watch.done and watch.feed(received, uri):
+                        if self_contained_only:
+                            prerequisites = parse_bundle_header(bytes(received[: watch.end + 2]))[3]
+                            if prerequisites:
+                                return DeclinedBundle(uri, prerequisites, total)
+                        if spool is not None:
+                            cut = watch.end + 2
+                            spool.write(received[cut:])
+                            del received[cut:]
+                final_uri = resp.url
         except Exception as exc:
             raise translate(exc, url=uri) from exc
         if not kind:

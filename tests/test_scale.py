@@ -49,8 +49,8 @@ def test_a_bounded_read_allocates_for_the_file_not_for_the_limit(tmp_path: Path)
 def test_a_bounded_read_still_stops_at_the_limit(tmp_path: Path) -> None:
     import pytest
 
-    from aiogit.errors import CorruptDataError
     from aiogit.core.repository.boundedread import read_bounded_bytes, read_bounded_text
+    from aiogit.errors import CorruptDataError
 
     big = tmp_path / "big"
     big.write_bytes(b"y" * (3 * 1024**2 + 5))
@@ -379,7 +379,7 @@ async def test_no_pack_stays_mapped_after_a_read_unless_the_extractor_is_held(
 
     git_dir, wanted = _repo_with_deltas(tmp_path)
     pack = next((git_dir / "objects" / "pack").glob("*.pack"))
-    first, other, last = list(wanted)[0], list(wanted)[8], list(wanted)[-1]
+    first, other, last = next(iter(wanted)), list(wanted)[8], list(wanted)[-1]
     oid = first
     extractor = ObjectExtractor(git_dir)
     assert await extractor.extract_object(oid) == wanted[oid]
@@ -507,7 +507,7 @@ def test_saving_a_pack_and_asking_for_its_missing_bases_walk_it_once(
     # a complete pack is indexed from that one walk
     complete = fetch.build_pack_index(pack_of_plain := _plain_pack(), None)
     walks.clear()
-    path, idx = NativePackStore(tmp_path / "again" / "pack", "sha1").save(pack_of_plain)
+    _path, idx = NativePackStore(tmp_path / "again" / "pack", "sha1").save(pack_of_plain)
     assert len(walks) == 1 and idx.read_bytes() == complete
 
 

@@ -65,35 +65,39 @@ def _redirector(target: str, seen: list[str | None]) -> web.Application:
 async def test_a_bundle_redirected_to_another_host_is_followed_and_the_token_stays_behind() -> None:
     cdn_auth: list[str | None] = []
     host_auth: list[str | None] = []
-    async with serve(_static(BUNDLE, cdn_auth)) as cdn:
-        async with serve(_redirector(_url(cdn, "/b.bundle"), host_auth)) as host:
-            bundle = await fetch_bundle(
-                _url(host, "/b"), token="secret", repo_url=_url(host, "/r.git")
-            )
+    async with (
+        serve(_static(BUNDLE, cdn_auth)) as cdn,
+        serve(_redirector(_url(cdn, "/b.bundle"), host_auth)) as host,
+    ):
+        bundle = await fetch_bundle(_url(host, "/b"), token="secret", repo_url=_url(host, "/r.git"))
     assert bundle.refs == {"refs/heads/main": OID}
     assert host_auth == ["Bearer secret"]
     assert cdn_auth == [None]
 
 
 async def test_cross_host_is_allowed_for_a_bundle_even_under_a_policy_that_forbids_it() -> None:
-    async with serve(_static(BUNDLE, [])) as cdn:
-        async with serve(_redirector(_url(cdn, "/b"), [])) as host:
-            policy = HttpPolicy(allow_cross_host_redirects=False)
-            got = await fetch_bundle(_url(host, "/b"), policy=policy)
-            assert got.pack_data == PACK
-            listed = await fetch_bundle_or_list(_url(host, "/b"), policy=policy)
-            assert getattr(listed, "pack_data", None) == PACK
+    async with (
+        serve(_static(BUNDLE, [])) as cdn,
+        serve(_redirector(_url(cdn, "/b"), [])) as host,
+    ):
+        policy = HttpPolicy(allow_cross_host_redirects=False)
+        got = await fetch_bundle(_url(host, "/b"), policy=policy)
+        assert got.pack_data == PACK
+        listed = await fetch_bundle_or_list(_url(host, "/b"), policy=policy)
+        assert getattr(listed, "pack_data", None) == PACK
 
 
 async def test_a_bundle_list_may_come_from_another_host_too() -> None:
     text = b'[bundle]\n\tversion = 1\n[bundle "1"]\n\turi = one.bundle\n'
-    async with serve(_static(text, [])) as cdn:
-        async with serve(_redirector(_url(cdn, "/l/list"), [])) as host:
-            listed = await fetch_bundle_list(_url(host, "/x"))
-            # a relative uri resolves against the address the list was served from (after the redirect)
-            assert [b.uri for b in listed.bundles] == [_url(cdn, "/l/one.bundle")]
-            either = await fetch_bundle_or_list(_url(host, "/x"))
-            assert [b.uri for b in either.bundles] == [_url(cdn, "/l/one.bundle")]  # type: ignore[union-attr]
+    async with (
+        serve(_static(text, [])) as cdn,
+        serve(_redirector(_url(cdn, "/l/list"), [])) as host,
+    ):
+        listed = await fetch_bundle_list(_url(host, "/x"))
+        # a relative uri resolves against the address the list was served from (after the redirect)
+        assert [b.uri for b in listed.bundles] == [_url(cdn, "/l/one.bundle")]
+        either = await fetch_bundle_or_list(_url(host, "/x"))
+        assert [b.uri for b in either.bundles] == [_url(cdn, "/l/one.bundle")]  # type: ignore[union-attr]
 
 
 async def test_a_bundle_uri_on_http_for_a_repository_on_https_is_refused_before_any_request() -> (
@@ -252,7 +256,7 @@ def _endless_header(sent: list[int], chunks: int = 300) -> web.Application:
 
 
 @pytest.mark.parametrize("call", [fetch_bundle, fetch_bundle_or_list])
-async def test_an_overlong_header_line_with_no_newline_is_refused_while_streaming(call) -> None:  # noqa: ANN001
+async def test_an_overlong_header_line_with_no_newline_is_refused_while_streaming(call) -> None:
     sent: list[int] = []
     async with serve(_endless_header(sent)) as host:
         with pytest.raises(SizeLimitError, match="header"):

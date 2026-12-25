@@ -153,18 +153,20 @@ async def test_dest_none_agrees_with_fetch_at_any_threshold(
 
 async def test_a_multi_section_response_fills_every_field_as_fetch_does(tmp_path) -> None:
     pack = noise_pack(5000)
-    async with serve(answering(multi_section_response(pack))) as url:
-        async with GitProtocolV2Client(url) as client:
-            expected = await client.fetch([OID_C], None)
-            with await client.fetch_to_file([OID_C], None, spool_threshold=0) as got:
-                assert got.pack_path is not None and got.pack_path.read_bytes() == pack
-                assert expected.pack_data == pack
-                assert result_fields(got) == result_fields(expected)
-                assert got.shallow_oids == [OID_A]
-                assert got.unshallow_oids == [OID_B]
-                assert got.wanted_refs == {"refs/heads/main": OID_C}
-                assert got.acknowledged
-                assert got.server_agent == "git/fake"
+    async with (
+        serve(answering(multi_section_response(pack))) as url,
+        GitProtocolV2Client(url) as client,
+    ):
+        expected = await client.fetch([OID_C], None)
+        with await client.fetch_to_file([OID_C], None, spool_threshold=0) as got:
+            assert got.pack_path is not None and got.pack_path.read_bytes() == pack
+            assert expected.pack_data == pack
+            assert result_fields(got) == result_fields(expected)
+            assert got.shallow_oids == [OID_A]
+            assert got.unshallow_oids == [OID_B]
+            assert got.wanted_refs == {"refs/heads/main": OID_C}
+            assert got.acknowledged
+            assert got.server_agent == "git/fake"
 
 
 async def test_a_shallow_clone_agrees_with_fetch(git_server, hello_url) -> None:
@@ -177,7 +179,7 @@ async def test_a_shallow_clone_agrees_with_fetch(git_server, hello_url) -> None:
             with got.open() as handle:
                 assert handle.read() == expected.pack_data
     sent = git_server.requests_for("fetch")
-    assert [r.lines for r in sent[-2:]][0] == [r.lines for r in sent[-2:]][1]
+    assert next(r.lines for r in sent[-2:]) == [r.lines for r in sent[-2:]][1]
 
 
 async def test_a_sha256_pack_is_checked_with_sha256(git_server) -> None:
@@ -193,35 +195,41 @@ async def test_a_sha256_pack_is_checked_with_sha256(git_server) -> None:
 async def test_the_empty_pack_is_a_pack_in_both(tmp_path) -> None:
     empty = assemble_pack([])
     assert len(empty) == 32
-    async with serve(answering(_pkt(b"packfile\n") + sideband(empty) + FLUSH)) as url:
-        async with GitProtocolV2Client(url) as client:
-            assert (await client.fetch([OID_A], None)).pack_data == empty
-            with await client.fetch_to_file([OID_A], None) as got:
-                assert got.pack_size == 32
-                assert got.pack_checksum == empty[-20:].hex()
-                with got.open() as handle:
-                    assert handle.read() == empty
-            dest = tmp_path / "empty.pack"
-            await client.fetch_to_file([OID_A], None, dest)
-            assert dest.read_bytes() == empty
+    async with (
+        serve(answering(_pkt(b"packfile\n") + sideband(empty) + FLUSH)) as url,
+        GitProtocolV2Client(url) as client,
+    ):
+        assert (await client.fetch([OID_A], None)).pack_data == empty
+        with await client.fetch_to_file([OID_A], None) as got:
+            assert got.pack_size == 32
+            assert got.pack_checksum == empty[-20:].hex()
+            with got.open() as handle:
+                assert handle.read() == empty
+        dest = tmp_path / "empty.pack"
+        await client.fetch_to_file([OID_A], None, dest)
+        assert dest.read_bytes() == empty
 
 
 async def test_the_empty_sha256_pack_is_44_bytes() -> None:
     empty = assemble_pack([], "sha256")
     assert len(empty) == 44
-    async with serve(answering(_pkt(b"packfile\n") + sideband(empty) + FLUSH), "sha256") as url:
-        async with GitProtocolV2Client(url) as client:
-            with await client.fetch_to_file([OID_A], None) as got:
-                assert got.pack_size == 44
+    async with (
+        serve(answering(_pkt(b"packfile\n") + sideband(empty) + FLUSH), "sha256") as url,
+        GitProtocolV2Client(url) as client,
+    ):
+        with await client.fetch_to_file([OID_A], None) as got:
+            assert got.pack_size == 44
 
 
 async def test_no_pack_bytes_is_empty_pack_error_as_in_fetch(tmp_path) -> None:
-    async with serve(answering(_pkt(b"packfile\n") + FLUSH)) as url:
-        async with GitProtocolV2Client(url) as client:
-            with pytest.raises(EmptyPackError):
-                await client.fetch([OID_A], None)
-            with pytest.raises(EmptyPackError):
-                await client.fetch_to_file([OID_A], None, tmp_path / "x.pack", temp_dir=tmp_path)
+    async with (
+        serve(answering(_pkt(b"packfile\n") + FLUSH)) as url,
+        GitProtocolV2Client(url) as client,
+    ):
+        with pytest.raises(EmptyPackError):
+            await client.fetch([OID_A], None)
+        with pytest.raises(EmptyPackError):
+            await client.fetch_to_file([OID_A], None, tmp_path / "x.pack", temp_dir=tmp_path)
     assert files_in(tmp_path) == []
 
 
@@ -240,39 +248,43 @@ async def test_progress_counts_the_pack_bytes(git_server, hello_url) -> None:
 
 async def test_a_pack_over_the_threshold_rolls_to_a_temporary_file(tmp_path) -> None:
     pack = noise_pack(60_000)
-    async with serve(answering(_pkt(b"packfile\n") + sideband(pack) + FLUSH)) as url:
-        async with GitProtocolV2Client(url) as client:
-            small = await client.fetch_to_file(
-                [OID_A], None, spool_threshold=len(pack), temp_dir=tmp_path
-            )
-            assert small.pack_path is None and files_in(tmp_path) == []
-            with small.open() as handle:
-                assert handle.read() == pack
-            with await client.fetch_to_file(
-                [OID_A], None, spool_threshold=len(pack) - 1, temp_dir=tmp_path
-            ) as big:
-                assert big.pack_path is not None and big.is_temporary
-                assert big.pack_path.read_bytes() == pack
-                assert files_in(tmp_path) == [big.pack_path.name]
-            assert files_in(tmp_path) == []
-            assert not big.is_temporary
+    async with (
+        serve(answering(_pkt(b"packfile\n") + sideband(pack) + FLUSH)) as url,
+        GitProtocolV2Client(url) as client,
+    ):
+        small = await client.fetch_to_file(
+            [OID_A], None, spool_threshold=len(pack), temp_dir=tmp_path
+        )
+        assert small.pack_path is None and files_in(tmp_path) == []
+        with small.open() as handle:
+            assert handle.read() == pack
+        with await client.fetch_to_file(
+            [OID_A], None, spool_threshold=len(pack) - 1, temp_dir=tmp_path
+        ) as big:
+            assert big.pack_path is not None and big.is_temporary
+            assert big.pack_path.read_bytes() == pack
+            assert files_in(tmp_path) == [big.pack_path.name]
+        assert files_in(tmp_path) == []
+        assert not big.is_temporary
 
 
 async def test_close_is_repeatable_and_deletes_only_what_the_client_made(tmp_path) -> None:
     pack = noise_pack(3000)
-    async with serve(answering(_pkt(b"packfile\n") + sideband(pack) + FLUSH)) as url:
-        async with GitProtocolV2Client(url) as client:
-            dest = tmp_path / "mine.pack"
-            got = await client.fetch_to_file([OID_A], None, dest)
-            assert got.pack_path == dest and not got.is_temporary
-            got.close()
-            got.close()
-            assert dest.read_bytes() == pack
-            temp = await client.fetch_to_file([OID_A], None, spool_threshold=0, temp_dir=tmp_path)
-            assert temp.pack_path is not None
-            temp.close()
-            temp.close()
-            assert files_in(tmp_path) == ["mine.pack"]
+    async with (
+        serve(answering(_pkt(b"packfile\n") + sideband(pack) + FLUSH)) as url,
+        GitProtocolV2Client(url) as client,
+    ):
+        dest = tmp_path / "mine.pack"
+        got = await client.fetch_to_file([OID_A], None, dest)
+        assert got.pack_path == dest and not got.is_temporary
+        got.close()
+        got.close()
+        assert dest.read_bytes() == pack
+        temp = await client.fetch_to_file([OID_A], None, spool_threshold=0, temp_dir=tmp_path)
+        assert temp.pack_path is not None
+        temp.close()
+        temp.close()
+        assert files_in(tmp_path) == ["mine.pack"]
 
 
 async def test_a_dest_path_replaces_an_existing_file_only_on_success(tmp_path) -> None:
@@ -281,15 +293,19 @@ async def test_a_dest_path_replaces_an_existing_file_only_on_success(tmp_path) -
     bad[-1] ^= 1
     dest = tmp_path / "out.pack"
     dest.write_bytes(b"previous")
-    async with serve(answering(_pkt(b"packfile\n") + sideband(bytes(bad)) + FLUSH)) as url:
-        async with GitProtocolV2Client(url) as client:
-            with pytest.raises(CorruptDataError):
-                await client.fetch_to_file([OID_A], None, dest)
+    async with (
+        serve(answering(_pkt(b"packfile\n") + sideband(bytes(bad)) + FLUSH)) as url,
+        GitProtocolV2Client(url) as client,
+    ):
+        with pytest.raises(CorruptDataError):
+            await client.fetch_to_file([OID_A], None, dest)
     assert dest.read_bytes() == b"previous"
     assert files_in(tmp_path) == ["out.pack"]
-    async with serve(answering(_pkt(b"packfile\n") + sideband(pack) + FLUSH)) as url:
-        async with GitProtocolV2Client(url) as client:
-            got = await client.fetch_to_file([OID_A], None, os.fspath(dest))
+    async with (
+        serve(answering(_pkt(b"packfile\n") + sideband(pack) + FLUSH)) as url,
+        GitProtocolV2Client(url) as client,
+    ):
+        got = await client.fetch_to_file([OID_A], None, os.fspath(dest))
     assert dest.read_bytes() == pack and got.pack_path == dest
     assert files_in(tmp_path) == ["out.pack"]
 
@@ -297,9 +313,11 @@ async def test_a_dest_path_replaces_an_existing_file_only_on_success(tmp_path) -
 async def test_a_dest_stream_is_written_and_left_open() -> None:
     pack = noise_pack(3000)
     sink = io.BytesIO()
-    async with serve(answering(_pkt(b"packfile\n") + sideband(pack) + FLUSH)) as url:
-        async with GitProtocolV2Client(url) as client:
-            got = await client.fetch_to_file([OID_A], None, sink)
+    async with (
+        serve(answering(_pkt(b"packfile\n") + sideband(pack) + FLUSH)) as url,
+        GitProtocolV2Client(url) as client,
+    ):
+        got = await client.fetch_to_file([OID_A], None, sink)
     assert not sink.closed and sink.getvalue() == pack
     assert got.pack_path is None and got.pack_size == len(pack)
     with pytest.raises(ConfigurationError):
@@ -308,14 +326,16 @@ async def test_a_dest_stream_is_written_and_left_open() -> None:
 
 async def test_an_unwritable_dest_is_a_local_error_not_a_network_one(tmp_path) -> None:
     pack = noise_pack(3000)
-    async with serve(answering(_pkt(b"packfile\n") + sideband(pack) + FLUSH)) as url:
-        async with GitProtocolV2Client(url) as client:
-            with pytest.raises(LocalRepositoryError):
-                await client.fetch_to_file([OID_A], None, tmp_path / "missing" / "dir" / "x.pack")
-            with pytest.raises(LocalRepositoryError):
-                await client.fetch_to_file(
-                    [OID_A], None, spool_threshold=0, temp_dir=tmp_path / "missing"
-                )
+    async with (
+        serve(answering(_pkt(b"packfile\n") + sideband(pack) + FLUSH)) as url,
+        GitProtocolV2Client(url) as client,
+    ):
+        with pytest.raises(LocalRepositoryError):
+            await client.fetch_to_file([OID_A], None, tmp_path / "missing" / "dir" / "x.pack")
+        with pytest.raises(LocalRepositoryError):
+            await client.fetch_to_file(
+                [OID_A], None, spool_threshold=0, temp_dir=tmp_path / "missing"
+            )
 
 
 async def test_a_negative_threshold_is_refused() -> None:
@@ -332,40 +352,45 @@ async def test_a_negative_threshold_is_refused() -> None:
 async def test_a_corrupt_trailer_is_corrupt_data_and_no_file_remains(tmp_path) -> None:
     pack = bytearray(noise_pack(60_000))
     pack[-3] ^= 0xFF
-    async with serve(answering(_pkt(b"packfile\n") + sideband(bytes(pack)) + FLUSH)) as url:
-        async with GitProtocolV2Client(url) as client:
-            with pytest.raises(CorruptDataError, match="checksum"):
-                await client.fetch_to_file([OID_A], None, spool_threshold=0, temp_dir=tmp_path)
-            # fetch, which keeps the bytes in memory, hands the same pack over unchecked
-            assert (await client.fetch([OID_A], None)).pack_data == bytes(pack)
+    async with (
+        serve(answering(_pkt(b"packfile\n") + sideband(bytes(pack)) + FLUSH)) as url,
+        GitProtocolV2Client(url) as client,
+    ):
+        with pytest.raises(CorruptDataError, match="checksum"):
+            await client.fetch_to_file([OID_A], None, spool_threshold=0, temp_dir=tmp_path)
+        # fetch, which keeps the bytes in memory, hands the same pack over unchecked
+        assert (await client.fetch([OID_A], None)).pack_data == bytes(pack)
     assert files_in(tmp_path) == []
 
 
 async def test_a_damaged_body_byte_is_caught_by_the_checksum(tmp_path) -> None:
     pack = bytearray(noise_pack(60_000))
     pack[30_000] ^= 0x01
-    async with serve(answering(_pkt(b"packfile\n") + sideband(bytes(pack)) + FLUSH)) as url:
-        async with GitProtocolV2Client(url) as client:
-            with pytest.raises(CorruptDataError):
-                await client.fetch_to_file([OID_A], None, spool_threshold=0, temp_dir=tmp_path)
+    async with (
+        serve(answering(_pkt(b"packfile\n") + sideband(bytes(pack)) + FLUSH)) as url,
+        GitProtocolV2Client(url) as client,
+    ):
+        with pytest.raises(CorruptDataError):
+            await client.fetch_to_file([OID_A], None, spool_threshold=0, temp_dir=tmp_path)
     assert files_in(tmp_path) == []
 
 
 async def test_a_pack_too_short_for_a_header_and_checksum_is_corrupt_data(tmp_path) -> None:
-    async with serve(answering(_pkt(b"packfile\n") + sideband(b"PACK\0\0\0\2") + FLUSH)) as url:
-        async with GitProtocolV2Client(url) as client:
-            with pytest.raises(CorruptDataError, match="too short"):
-                await client.fetch_to_file([OID_A], None, spool_threshold=0, temp_dir=tmp_path)
+    async with (
+        serve(answering(_pkt(b"packfile\n") + sideband(b"PACK\0\0\0\2") + FLUSH)) as url,
+        GitProtocolV2Client(url) as client,
+    ):
+        with pytest.raises(CorruptDataError, match="too short"):
+            await client.fetch_to_file([OID_A], None, spool_threshold=0, temp_dir=tmp_path)
     assert files_in(tmp_path) == []
 
 
 async def test_a_response_cut_between_packets_is_a_clear_error(tmp_path) -> None:
     pack = noise_pack(60_000)
     cut = _pkt(b"packfile\n") + sideband(pack[: len(pack) // 2])  # no flush, no trailer
-    async with serve(answering(cut)) as url:
-        async with GitProtocolV2Client(url) as client:
-            with pytest.raises(CorruptDataError, match="without closing the pack section"):
-                await client.fetch_to_file([OID_A], None, spool_threshold=0, temp_dir=tmp_path)
+    async with serve(answering(cut)) as url, GitProtocolV2Client(url) as client:
+        with pytest.raises(CorruptDataError, match="without closing the pack section"):
+            await client.fetch_to_file([OID_A], None, spool_threshold=0, temp_dir=tmp_path)
     assert files_in(tmp_path) == []
 
 
@@ -385,12 +410,11 @@ async def test_a_connection_closed_mid_pack_is_an_aiogit_error_and_no_file_remai
         request.transport.close()
         return resp
 
-    async with serve(respond) as url:
-        async with GitProtocolV2Client(url) as client:
-            with pytest.raises(AiogitError):
-                await client.fetch_to_file([OID_A], None, spool_threshold=0, temp_dir=tmp_path)
-            with pytest.raises(AiogitError):
-                await client.fetch_to_file([OID_A], None, tmp_path / "x.pack")
+    async with serve(respond) as url, GitProtocolV2Client(url) as client:
+        with pytest.raises(AiogitError):
+            await client.fetch_to_file([OID_A], None, spool_threshold=0, temp_dir=tmp_path)
+        with pytest.raises(AiogitError):
+            await client.fetch_to_file([OID_A], None, tmp_path / "x.pack")
     assert files_in(tmp_path) == []
 
 
@@ -513,20 +537,19 @@ async def test_a_200_mb_pack_streams_through_flat_memory(tmp_path) -> None:
 
     dest = tmp_path / "big.pack"
     started = time.monotonic()
-    async with serve(respond) as url:
-        async with GitProtocolV2Client(url, timeout=25) as client:
-            tracemalloc.start()
+    async with serve(respond) as url, GitProtocolV2Client(url, timeout=25) as client:
+        tracemalloc.start()
+        try:
+            tracemalloc.reset_peak()
             try:
-                tracemalloc.reset_peak()
-                try:
-                    got = await asyncio.wait_for(client.fetch_to_file([OID_A], None, dest), 25)
-                except (asyncio.TimeoutError, AiogitError):
-                    if time.monotonic() - started >= 24:
-                        pytest.skip("this machine is too slow to stream 200 MB inside 25 seconds")
-                    raise
-                _, peak = tracemalloc.get_traced_memory()
-            finally:
-                tracemalloc.stop()
+                got = await asyncio.wait_for(client.fetch_to_file([OID_A], None, dest), 25)
+            except (asyncio.TimeoutError, AiogitError):
+                if time.monotonic() - started >= 24:
+                    pytest.skip("this machine is too slow to stream 200 MB inside 25 seconds")
+                raise
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
     assert got.pack_size == total and dest.stat().st_size == total
     assert got.pack_checksum == trailer.hex()
     # the pack is 200 MB; what was held at any moment is a few packets and the server's one prebuilt chunk

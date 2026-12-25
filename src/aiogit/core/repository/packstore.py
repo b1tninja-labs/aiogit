@@ -19,7 +19,7 @@ from pathlib import Path
 
 from ...errors import CorruptDataError
 from ..objects.format import DEFAULT_FORMAT, hash_object
-from ..objects.pack import _TYPE_NAMES, _OBJ_OFS_DELTA, MappedPack, PackIndex, read_entry
+from ..objects.pack import _OBJ_OFS_DELTA, _TYPE_NAMES, MappedPack, PackIndex, read_entry
 from .fetch import _apply_delta
 
 __all__ = ["PackStore", "StoreFallback"]

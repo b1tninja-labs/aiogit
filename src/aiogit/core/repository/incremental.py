@@ -16,8 +16,8 @@ from pathlib import Path
 
 from ...errors import CommitNotFoundError, ConfigurationError, CorruptDataError, FetchError
 from .atomic import locked_write_bytes, ref_lock
-from .checkout import ObjectExtractor
 from .boundedread import MAX_REF_FILE_BYTES, read_bounded_text
+from .checkout import ObjectExtractor
 from .graph import CommitGraph, read_shallow
 from .refs import list_refs
 
@@ -38,7 +38,7 @@ async def collect_haves(git_dir: Path, limit: int = MAX_HAVES) -> list[str]:
     ordered: list[str] = []
     seen: set[str] = set()
     for prefix in _HAVE_PREFIXES:
-        for _name, oid in list_refs(git_dir, (prefix,)).items():
+        for oid in list_refs(git_dir, (prefix,)).values():
             if oid in seen or len(ordered) >= limit:
                 continue
             try:

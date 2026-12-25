@@ -40,14 +40,14 @@ from pathlib import Path
 from ...errors import AiogitError, LocalRepositoryError
 
 __all__ = [
+    "REPLACE_BACKOFF_SECONDS",
+    "STALE_TEMP_SECONDS",
+    "TEMP_NAME",
     "LockHeldError",
     "atomic_install_file",
     "atomic_symlink",
     "atomic_write_bytes",
     "atomic_write_chunks",
-    "REPLACE_BACKOFF_SECONDS",
-    "STALE_TEMP_SECONDS",
-    "TEMP_NAME",
     "locked_write_bytes",
     "ref_lock",
     "sweep_stale_temps",

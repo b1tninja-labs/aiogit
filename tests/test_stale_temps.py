@@ -66,7 +66,7 @@ def test_the_age_is_a_parameter_and_a_missing_root_is_not_an_error(tmp_path: pat
     assert sweep_stale_temps(tmp_path / "absent") == []
 
 
-async def test_clone_fetch_and_apply_bundle_sweep_their_repository(git_server, tmp_path) -> None:  # noqa: ANN001
+async def test_clone_fetch_and_apply_bundle_sweep_their_repository(git_server, tmp_path) -> None:
     url = git_server.url(NAME)
     dest = tmp_path / "w"
     git_dir = dest / ".git"

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Self
 from urllib.parse import urlparse
 
 import asyncio_http
@@ -65,7 +66,7 @@ class GitHTTPClient:
         # Optional GitHub personal access token for private repositories.
         self.token = token
 
-    async def __aenter__(self) -> GitHTTPClient:
+    async def __aenter__(self) -> Self:
         if self._session is None:
             self._session = asyncio_http.Session()
             self._owns_session = True

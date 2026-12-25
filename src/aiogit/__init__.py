@@ -18,12 +18,27 @@ from .auth.credentials import (
     resolve_token_for_url,
 )
 from .core.objects.pack import PackFile, PackIndex, PackObject
+from .core.protocol.bundle import (
+    Bundle,
+    BundleInfo,
+    BundleList,
+    fetch_bundle,
+    fetch_bundle_list,
+    list_bundles,
+    parse_bundle,
+    parse_bundle_file,
+)
 from .core.protocol.pkt_line import PktLineReader, PktLineResult, PktLineWriter
 from .core.protocol.upload_pack import (
     FetchFileResult,
     FetchResult,
     GitProtocolV2Client,
     RemoteRef,
+)
+from .core.repository.bundle_apply import (
+    BundlePrerequisiteError,
+    apply_bundle,
+    clone_with_bundle,
 )
 from .core.repository.checkout import (
     ObjectExtractor,
@@ -39,24 +54,8 @@ from .core.repository.fetch import (
     missing_delta_bases,
     pack_checksum,
 )
-from .core.protocol.bundle import (
-    Bundle,
-    BundleInfo,
-    BundleList,
-    fetch_bundle,
-    fetch_bundle_list,
-    list_bundles,
-    parse_bundle,
-    parse_bundle_file,
-)
-from .core.repository.bundle_apply import (
-    BundlePrerequisiteError,
-    apply_bundle,
-    clone_with_bundle,
-)
-from .core.transport.http import GitHTTPClient
-from .log import Commit, rev_list
 from .core.repository.refs import resolve_rev
+from .core.transport.http import GitHTTPClient
 
 # Errors
 from .errors import (
@@ -83,6 +82,7 @@ from .errors import (
     WorktreeConflictError,
     translate,
 )
+from .log import Commit, rev_list
 
 # High-Level API
 from .ops import (
@@ -114,17 +114,6 @@ from .progress import (
 __version__ = "0.3.0"
 
 __all__ = [
-    "Bundle",
-    "BundleInfo",
-    "BundleList",
-    "BundlePrerequisiteError",
-    "apply_bundle",
-    "clone_with_bundle",
-    "fetch_bundle",
-    "fetch_bundle_list",
-    "list_bundles",
-    "parse_bundle",
-    "parse_bundle_file",
     "PHASE_CHECKOUT",
     "PHASE_DISCOVER",
     "PHASE_DONE",
@@ -132,6 +121,11 @@ __all__ = [
     "PHASE_FILL",
     # Errors
     "AiogitError",
+    "Bundle",
+    "BundleInfo",
+    "BundleList",
+    "BundlePrerequisiteError",
+    "Commit",
     "CommitNotFoundError",
     "ConfigurationError",
     "ConnectionError_",
@@ -143,18 +137,17 @@ __all__ = [
     "EmptyPackError",
     "EnvVarSource",
     "FetchError",
-    "FilterNotSupportedError",
     "FetchFileResult",
     "FetchResult",
+    "FilterNotSupportedError",
     "GhCliSource",
     "GitHTTPClient",
     # Protocol plumbing
     "GitProtocolV2Client",
-    "RemoteRef",
     "KeyringSource",
+    "LocalRepositoryError",
     "NativeGitResult",
     "NativePackStore",
-    "LocalRepositoryError",
     "NotARepositoryError",
     # Objects
     "ObjectExtractor",
@@ -170,6 +163,7 @@ __all__ = [
     "ProgressCallback",
     "ProgressTracker",
     "ProtocolError",
+    "RemoteRef",
     "RepositoryNotFound",
     "ServerError",
     "ServerSideError",
@@ -179,8 +173,9 @@ __all__ = [
     "TransportError",
     "TreeEntry",
     "UnsupportedSchemeError",
-    "WorktreeConflictError",
     "WorkingDirectoryChecker",
+    "WorktreeConflictError",
+    "apply_bundle",
     "blobless_clone",
     "build_pack_index",
     "check_gh_available",
@@ -189,13 +184,17 @@ __all__ = [
     # Clone / fetch
     "clone",
     "clone_or_raise",
+    "clone_with_bundle",
     "fetch",
+    "fetch_bundle",
+    "fetch_bundle_list",
     "fetch_or_raise",
     "fetch_pack",
     "fetch_pack_set",
     "get_auth_info",
     "get_default_manager",
     "get_token_for_url",
+    "list_bundles",
     # Ref discovery
     "ls_remote",
     "ls_remote_or_raise",
@@ -203,14 +202,15 @@ __all__ = [
     "pack_checksum",
     "parallel_clone",
     "parallel_ls_remote",
+    "parse_bundle",
+    "parse_bundle_file",
     # Backward compatibility (deprecated)
     "resolve_github_token",
+    "resolve_rev",
     "resolve_token",
     "resolve_token_for_url",
+    "rev_list",
     "shallow_clone",
     "translate",
     "write_index",
-    "Commit",
-    "rev_list",
-    "resolve_rev",
 ]

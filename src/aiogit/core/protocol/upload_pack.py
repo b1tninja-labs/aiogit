@@ -48,7 +48,7 @@ from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import BinaryIO, Protocol
+from typing import BinaryIO, Protocol, Self
 from urllib.parse import urlparse
 
 import asyncio_http
@@ -244,7 +244,7 @@ class FetchFileResult:
                 self.pack_path.unlink()
             self._owned = False
 
-    def __enter__(self) -> FetchFileResult:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *exc_info: object) -> None:
@@ -311,13 +311,13 @@ class _FileSink:
                 self._part = self._final.with_name(
                     f".{self._final.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
                 )
-                self._stream = open(self._part, "wb")
+                self._stream = open(self._part, "wb")  # noqa: SIM115 - the object owns the file and closes it
             else:
                 # named as the temporary files of ``atomic`` are, so that a run that was killed leaves
                 # something sweep_stale_temps removes
                 where = Path(self._temp_dir or tempfile.gettempdir())
                 self._part = where / f".aiogit-pack.{os.getpid()}.{secrets.token_hex(4)}.tmp"
-                self._stream = open(self._part, "xb")
+                self._stream = open(self._part, "xb")  # noqa: SIM115 - the object owns the file and closes it
         except OSError as exc:
             self._part = None
             raise self._local(exc, self._final or self._temp_dir or tempfile.gettempdir()) from exc
@@ -476,7 +476,7 @@ class GitProtocolV2Client:
         # Optional GitHub personal access token for private repositories.
         self.token = token
 
-    async def __aenter__(self) -> GitProtocolV2Client:
+    async def __aenter__(self) -> Self:
         if self._session is None:
             self._session = asyncio_http.Session()
             self._owns_session = True

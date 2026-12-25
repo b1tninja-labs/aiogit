@@ -12,7 +12,7 @@ import time
 import zlib
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, Self
 
 import pytest
 from aiohttp import web
@@ -258,14 +258,14 @@ async def test_post_redirect_307_resends_the_body() -> None:
         bodies.append(await request.read())
         return web.Response(body=b"ok")
 
-    async with serve(handler) as server:
-        async with (
-            __import__("asyncio_http").Session() as session,
-            guarded_request(
-                session, "POST", _url(server, "/a"), headers={}, timeout=5, data=b"payload"
-            ) as resp,
-        ):
-            assert resp.status == 200
+    async with (
+        serve(handler) as server,
+        __import__("asyncio_http").Session() as session,
+        guarded_request(
+            session, "POST", _url(server, "/a"), headers={}, timeout=5, data=b"payload"
+        ) as resp,
+    ):
+        assert resp.status == 200
     assert bodies == [b"payload"]
 
 
@@ -276,7 +276,7 @@ class _FakeResponse:
         self.url = url
         self.content = None
 
-    async def __aenter__(self) -> _FakeResponse:
+    async def __aenter__(self) -> Self:
         return self
 
     async def __aexit__(self, *exc: object) -> None:

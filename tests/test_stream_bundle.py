@@ -144,7 +144,7 @@ def test_a_bundle_on_disk_is_parsed_without_reading_its_pack(tmp_path: pathlib.P
 def test_a_thin_bundle_in_a_file_applies_as_the_one_in_memory_does(
     tmp_path: pathlib.Path, algo: str, consume: bool
 ) -> None:
-    repo, c1, c2, full, thin = _thin_history(algo)
+    _repo, _c1, c2, full, thin = _thin_history(algo)
     heaps: list[pathlib.Path] = []
     for name, from_file in (("memory", False), ("file", True)):
         git_dir = _git_dir(tmp_path / name, algo)
@@ -174,7 +174,7 @@ def test_a_thin_bundle_in_a_file_applies_as_the_one_in_memory_does(
 def test_a_bundle_in_a_file_that_lacks_its_prerequisites_or_bases_writes_nothing(
     tmp_path: pathlib.Path,
 ) -> None:
-    _, c1, _, full, thin = _thin_history("sha1")
+    _, c1, _, _full, thin = _thin_history("sha1")
     source = tmp_path / "thin.bundle"
     source.write_bytes(thin)
     git_dir = _git_dir(tmp_path / "r", "sha1")
@@ -201,9 +201,11 @@ def test_a_bundle_in_a_file_with_a_damaged_pack_is_refused_before_anything_is_wr
     source = tmp_path / "bad.bundle"
     source.write_bytes(bytes(damaged))
     git_dir = _git_dir(tmp_path / "r", "sha1")
-    with parse_bundle_file(source, temp_dir=tmp_path) as bundle:
-        with pytest.raises(CorruptDataError, match="trailing checksum"):
-            apply_bundle(git_dir, bundle)
+    with (
+        parse_bundle_file(source, temp_dir=tmp_path) as bundle,
+        pytest.raises(CorruptDataError, match="trailing checksum"),
+    ):
+        apply_bundle(git_dir, bundle)
     assert _names(git_dir / "objects" / "pack") == []
 
 
@@ -212,9 +214,8 @@ def test_max_inflated_bytes_applies_to_a_bundle_in_a_file(tmp_path: pathlib.Path
     source = tmp_path / "x.bundle"
     source.write_bytes(raw)
     git_dir = _git_dir(tmp_path / "r", "sha1")
-    with parse_bundle_file(source, temp_dir=tmp_path) as bundle:
-        with pytest.raises(SizeLimitError):
-            apply_bundle(git_dir, bundle, max_inflated_bytes=10)
+    with parse_bundle_file(source, temp_dir=tmp_path) as bundle, pytest.raises(SizeLimitError):
+        apply_bundle(git_dir, bundle, max_inflated_bytes=10)
     assert _names(git_dir / "objects" / "pack") == []
 
 
@@ -228,7 +229,7 @@ async def test_a_bundle_clone_of_file_packs_holds_what_the_in_memory_clone_holds
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, algo: str
 ) -> None:
     repo = FakeRepo(algo)
-    first, second = linear(repo, 2)
+    first, _second = linear(repo, 2)
     bundle = make_bundle(
         repo, {"refs/heads/main": first}, caps=[f"object-format={algo}"] if algo != "sha1" else []
     )
@@ -271,7 +272,7 @@ async def test_a_bundle_clone_whose_incremental_pack_is_a_file_completes_it_from
 ) -> None:
     from conftest import BLOB  # noqa: F401
 
-    repo, c1, c2, full, _thin = _thin_history("sha1")
+    repo, c1, c2, _full, _thin = _thin_history("sha1")
     repo.thin = True
     bundle = make_bundle(repo, {"refs/heads/main": c1}, caps=[])
     fake, server = await serve({NAME: repo}, files={"base": bundle}, entries=[("base", "base", 1)])

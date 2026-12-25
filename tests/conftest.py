@@ -417,9 +417,14 @@ class FakeRepo:
         position = {o: i for i, o in enumerate(ordered)}
         for oid in ordered:
             base = self.delta_base.get(oid)
-            if base in chosen and position[base] < position[oid]:
-                entries.append((oid, base))
-            elif self.thin and base is not None and base in held and base not in chosen:
+            if (
+                base in chosen
+                and position[base] < position[oid]
+                or self.thin
+                and base is not None
+                and base in held
+                and base not in chosen
+            ):
                 entries.append((oid, base))
             else:
                 entries.append((oid, None))

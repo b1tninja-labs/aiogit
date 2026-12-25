@@ -13,7 +13,7 @@ from array import array
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 from ...errors import CorruptDataError, SizeLimitError
 from ..repository.boundedread import check_size, read_bounded_bytes
@@ -508,7 +508,7 @@ class PackFile:
             else None
         )
 
-    def __enter__(self) -> PackFile:
+    def __enter__(self) -> Self:
         self._mapped.__enter__()
         return self
 

@@ -21,13 +21,13 @@ def _remote_refs(dest: pathlib.Path, remote: str = "origin") -> dict[str, str]:
     return list_refs(dest / ".git", (f"refs/remotes/{remote}/",))
 
 
-async def _cloned(git_server, dest: pathlib.Path, **kw) -> NativeGitResult:  # noqa: ANN001
+async def _cloned(git_server, dest: pathlib.Path, **kw) -> NativeGitResult:
     result = await clone_or_raise(git_server.url(NAME), dest, timeout=60, branches="*", **kw)
     assert result.success
     return result
 
 
-async def test_a_branch_the_server_deleted_is_pruned_and_reported(git_server, tmp_path) -> None:  # noqa: ANN001
+async def test_a_branch_the_server_deleted_is_pruned_and_reported(git_server, tmp_path) -> None:
     repo = git_server.repos[NAME]
     dest = tmp_path / "c"
     await _cloned(git_server, dest)
@@ -51,7 +51,7 @@ async def test_a_branch_the_server_deleted_is_pruned_and_reported(git_server, tm
     assert (dest / ".git" / "refs" / "remotes" / "origin").is_dir()
 
 
-async def test_prune_applies_when_only_the_remote_head_is_fetched(git_server, tmp_path) -> None:  # noqa: ANN001
+async def test_prune_applies_when_only_the_remote_head_is_fetched(git_server, tmp_path) -> None:
     repo = git_server.repos[NAME]
     dest = tmp_path / "c"
     await _cloned(git_server, dest)
@@ -64,7 +64,7 @@ async def test_prune_applies_when_only_the_remote_head_is_fetched(git_server, tm
     }
 
 
-async def test_local_branches_and_other_remotes_are_never_touched(git_server, tmp_path) -> None:  # noqa: ANN001
+async def test_local_branches_and_other_remotes_are_never_touched(git_server, tmp_path) -> None:
     repo = git_server.repos[NAME]
     dest = tmp_path / "c"
     await _cloned(git_server, dest)
@@ -81,7 +81,7 @@ async def test_local_branches_and_other_remotes_are_never_touched(git_server, tm
     assert (other / "dev").read_bytes() == tip.encode() + b"\n"
 
 
-async def test_prune_follows_the_remote_name(git_server, tmp_path) -> None:  # noqa: ANN001
+async def test_prune_follows_the_remote_name(git_server, tmp_path) -> None:
     repo = git_server.repos[NAME]
     dest = tmp_path / "c"
     await _cloned(git_server, dest)
@@ -96,8 +96,8 @@ async def test_prune_follows_the_remote_name(git_server, tmp_path) -> None:  # n
 
 
 async def test_a_tag_that_came_from_the_remote_is_pruned_with_tags_but_a_local_tag_is_not(
-    git_server,  # noqa: ANN001
-    tmp_path,  # noqa: ANN001
+    git_server,
+    tmp_path,
 ) -> None:
     repo = git_server.repos[NAME]
     dest = tmp_path / "c"
@@ -118,7 +118,7 @@ async def test_a_tag_that_came_from_the_remote_is_pruned_with_tags_but_a_local_t
     assert set(list_refs(dest / ".git", ("refs/tags/",))) == {"refs/tags/v1.0", "refs/tags/mine"}
 
 
-async def test_a_recorded_tag_a_person_moved_is_left_alone(git_server, tmp_path) -> None:  # noqa: ANN001
+async def test_a_recorded_tag_a_person_moved_is_left_alone(git_server, tmp_path) -> None:
     repo = git_server.repos[NAME]
     dest = tmp_path / "c"
     await _cloned(git_server, dest, tags=True)
@@ -131,8 +131,8 @@ async def test_a_recorded_tag_a_person_moved_is_left_alone(git_server, tmp_path)
 
 
 async def test_a_pruned_branch_does_not_block_a_new_branch_under_its_name(
-    git_server,  # noqa: ANN001
-    tmp_path,  # noqa: ANN001
+    git_server,
+    tmp_path,
 ) -> None:
     repo = git_server.repos[NAME]
     dest = tmp_path / "c"
@@ -144,7 +144,7 @@ async def test_a_pruned_branch_does_not_block_a_new_branch_under_its_name(
     assert "refs/remotes/origin/dev/one" in _remote_refs(dest)
 
 
-async def test_the_result_style_fetch_and_the_cli_take_prune(git_server, tmp_path, capsys) -> None:  # noqa: ANN001
+async def test_the_result_style_fetch_and_the_cli_take_prune(git_server, tmp_path, capsys) -> None:
     repo = git_server.repos[NAME]
     dest = tmp_path / "c"
     await _cloned(git_server, dest)
@@ -161,8 +161,8 @@ async def test_the_result_style_fetch_and_the_cli_take_prune(git_server, tmp_pat
 
 
 async def test_clone_into_a_directory_with_stale_tracking_refs_can_prune_them(
-    git_server,  # noqa: ANN001
-    tmp_path,  # noqa: ANN001
+    git_server,
+    tmp_path,
 ) -> None:
     dest = tmp_path / "c"
     await _cloned(git_server, dest)
@@ -173,7 +173,7 @@ async def test_clone_into_a_directory_with_stale_tracking_refs_can_prune_them(
     assert not stale.exists()
 
 
-async def test_nothing_is_pruned_when_the_fetch_fails(git_server, tmp_path) -> None:  # noqa: ANN001
+async def test_nothing_is_pruned_when_the_fetch_fails(git_server, tmp_path) -> None:
     repo = git_server.repos[NAME]
     dest = tmp_path / "c"
     await _cloned(git_server, dest)
@@ -213,7 +213,7 @@ def test_delete_ref_removes_the_loose_file_the_packed_line_and_its_peel_line(
 # ---- a server that advertises nothing
 
 
-async def _empty_server():  # noqa: ANN202
+async def _empty_server():
     """A loopback server whose advertisement and ``ls-refs`` answer hold no refs at all."""
     from aiohttp import web
     from aiohttp.test_utils import TestServer
@@ -239,7 +239,7 @@ async def _empty_server():  # noqa: ANN202
 
 async def test_prune_refuses_an_empty_advertisement_and_deletes_nothing(
     git_server, tmp_path
-) -> None:  # noqa: ANN001
+) -> None:
     from aiogit.errors import AiogitError
 
     dest = tmp_path / "c"
@@ -261,7 +261,7 @@ async def test_prune_refuses_an_empty_advertisement_and_deletes_nothing(
         await server.close()
 
 
-async def test_prune_empty_true_allows_pruning_everything(git_server, tmp_path) -> None:  # noqa: ANN001
+async def test_prune_empty_true_allows_pruning_everything(git_server, tmp_path) -> None:
     dest = tmp_path / "c"
     await _cloned(git_server, dest)
     server = await _empty_server()
@@ -277,8 +277,8 @@ async def test_prune_empty_true_allows_pruning_everything(git_server, tmp_path) 
 
 
 async def test_prune_with_no_remote_tracking_branches_is_not_refused_for_an_empty_server(
-    git_server,  # noqa: ANN001
-    tmp_path,  # noqa: ANN001
+    git_server,
+    tmp_path,
 ) -> None:
     dest = tmp_path / "c"
     await _cloned(git_server, dest)
@@ -293,7 +293,7 @@ async def test_prune_with_no_remote_tracking_branches_is_not_refused_for_an_empt
         await server.close()
 
 
-async def _tags_only_clone(git_server, dest: pathlib.Path) -> None:  # noqa: ANN001
+async def _tags_only_clone(git_server, dest: pathlib.Path) -> None:
     """A clone with fetched tags on record and no remote-tracking branch, so only the tag record is at risk."""
     await _cloned(git_server, dest, tags=True)
     for ref in list(_remote_refs(dest)):
@@ -302,8 +302,8 @@ async def _tags_only_clone(git_server, dest: pathlib.Path) -> None:  # noqa: ANN
 
 
 async def test_prune_with_tags_refuses_an_advertisement_with_no_branches_and_no_tags(
-    git_server,  # noqa: ANN001
-    tmp_path,  # noqa: ANN001
+    git_server,
+    tmp_path,
 ) -> None:
     from aiogit.errors import AiogitError
 
@@ -330,8 +330,8 @@ async def test_prune_with_tags_refuses_an_advertisement_with_no_branches_and_no_
 
 
 async def test_prune_with_tags_still_drops_every_tag_of_a_server_that_has_branches(
-    git_server,  # noqa: ANN001
-    tmp_path,  # noqa: ANN001
+    git_server,
+    tmp_path,
 ) -> None:
     repo = git_server.repos[NAME]
     dest = tmp_path / "c"
@@ -346,7 +346,7 @@ async def test_prune_with_tags_still_drops_every_tag_of_a_server_that_has_branch
 
 async def test_clone_with_prune_refuses_an_empty_advertisement_like_fetch(
     git_server, tmp_path
-) -> None:  # noqa: ANN001
+) -> None:
     """A clone into a directory that already holds remote-tracking refs can prune, so it needs the same guard."""
     from aiogit.errors import AiogitError
 

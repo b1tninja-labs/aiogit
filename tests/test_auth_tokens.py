@@ -38,7 +38,7 @@ def _junk(rng: random.Random) -> object:
             "abcXYZ019_-.",
             "ab \t\r\n\x00\x0b\x0c\x1b\x7f\x85\u00a0\u2028",
             "\u00e9\u4e2d\U0001f600\ufffd\ud800",
-            "".join(chr(c) for c in range(0, 300)),
+            "".join(chr(c) for c in range(300)),
         ]
     )
     length = rng.choice([0, 1, 2, 5, 40, 4000])

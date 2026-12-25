@@ -325,7 +325,7 @@ class BigServer:
         try:
             if not raw:
                 await resp.write(_pkt(b"packfile\n"))
-            with open(path, "rb") as handle:
+            with open(path, "rb") as handle:  # noqa: ASYNC230 - a test fixture reading its own local file
                 while chunk := handle.read(SIDEBAND_CHUNK * 8):
                     if raw:
                         await resp.write(chunk)

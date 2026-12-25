@@ -33,7 +33,7 @@ from aiogit.core.transport.guarded import HttpPolicy
 NAME = "octocat/Hello-World"
 
 
-def _advance(repo) -> str:  # noqa: ANN001
+def _advance(repo) -> str:
     old = repo.head
     new = repo.commit(
         repo.snapshot({"README": b"Hello World!\nchanged\n", "new.txt": b"new\n" * 50}),
@@ -45,7 +45,7 @@ def _advance(repo) -> str:  # noqa: ANN001
     return new
 
 
-async def _cloned(git_server, dest: pathlib.Path) -> None:  # noqa: ANN001
+async def _cloned(git_server, dest: pathlib.Path) -> None:
     assert (await clone(git_server.url(NAME), dest, timeout=60)).success
 
 
@@ -59,19 +59,19 @@ async def _run(*argv: str) -> tuple[int, str, str]:
 # --------------------------------------------------------------------------
 
 
-async def test_clone_or_raise_takes_a_per_request_pack_ceiling(git_server, tmp_path) -> None:  # noqa: ANN001
+async def test_clone_or_raise_takes_a_per_request_pack_ceiling(git_server, tmp_path) -> None:
     with pytest.raises(SizeLimitError):
         await clone_or_raise(git_server.url(NAME), tmp_path / "c", timeout=60, max_pack_bytes=1)
     ok = await clone_or_raise(git_server.url(NAME), tmp_path / "ok", timeout=60)
     assert ok.success
 
 
-async def test_clone_reports_the_pack_ceiling_as_a_size_limit_result(git_server, tmp_path) -> None:  # noqa: ANN001
+async def test_clone_reports_the_pack_ceiling_as_a_size_limit_result(git_server, tmp_path) -> None:
     result = await clone(git_server.url(NAME), tmp_path / "c", timeout=60, max_pack_bytes=1)
     assert not result.success and result.error_kind == "size-limit"
 
 
-async def test_fetch_takes_a_per_request_pack_ceiling(git_server, tmp_path) -> None:  # noqa: ANN001
+async def test_fetch_takes_a_per_request_pack_ceiling(git_server, tmp_path) -> None:
     dest = tmp_path / "w"
     await _cloned(git_server, dest)
     _advance(git_server.repos[NAME])
@@ -83,7 +83,7 @@ async def test_fetch_takes_a_per_request_pack_ceiling(git_server, tmp_path) -> N
     assert result.error_kind == "size-limit"
 
 
-async def test_fetch_pack_set_takes_a_pack_ceiling(git_server) -> None:  # noqa: ANN001
+async def test_fetch_pack_set_takes_a_pack_ceiling(git_server) -> None:
     wants = [git_server.repos[NAME].head]
     with pytest.raises(SizeLimitError):
         await fetch_pack_set(git_server.url(NAME), wants, timeout=60, max_pack_bytes=1)
@@ -91,7 +91,7 @@ async def test_fetch_pack_set_takes_a_pack_ceiling(git_server) -> None:  # noqa:
     assert packs
 
 
-async def test_blobless_clone_takes_the_ceilings(git_server, tmp_path) -> None:  # noqa: ANN001
+async def test_blobless_clone_takes_the_ceilings(git_server, tmp_path) -> None:
     result = await ops.blobless_clone(
         git_server.url(NAME), tmp_path / "b", timeout=60, max_pack_bytes=1
     )
@@ -105,7 +105,7 @@ async def test_blobless_clone_takes_the_ceilings(git_server, tmp_path) -> None: 
 
 async def test_clone_takes_an_inflation_cap_and_stores_nothing_over_it(
     git_server, tmp_path
-) -> None:  # noqa: ANN001
+) -> None:
     dest = tmp_path / "c"
     with pytest.raises(SizeLimitError, match="inflate"):
         await clone_or_raise(git_server.url(NAME), dest, timeout=60, max_inflated_bytes=8)
@@ -118,7 +118,7 @@ async def test_clone_takes_an_inflation_cap_and_stores_nothing_over_it(
     assert ok.success
 
 
-async def test_fetch_takes_an_inflation_cap_and_moves_no_ref(git_server, tmp_path) -> None:  # noqa: ANN001
+async def test_fetch_takes_an_inflation_cap_and_moves_no_ref(git_server, tmp_path) -> None:
     dest = tmp_path / "w"
     await _cloned(git_server, dest)
     _advance(git_server.repos[NAME])
@@ -132,7 +132,7 @@ async def test_fetch_takes_an_inflation_cap_and_moves_no_ref(git_server, tmp_pat
     assert ok.success
 
 
-async def test_fetch_pack_set_inflation_cap_is_unchanged_by_the_plumbing(git_server) -> None:  # noqa: ANN001
+async def test_fetch_pack_set_inflation_cap_is_unchanged_by_the_plumbing(git_server) -> None:
     wants = [git_server.repos[NAME].head]
     with pytest.raises(SizeLimitError):
         await fetch_pack_set(git_server.url(NAME), wants, timeout=60, max_inflated_bytes=8)
@@ -163,7 +163,7 @@ def _spy(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, HttpPolicy | None]]
 
 
 async def test_every_client_of_a_clone_and_a_fetch_gets_the_policy(
-    git_server,  # noqa: ANN001
+    git_server,
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -190,7 +190,7 @@ def _redirector(target_base: str) -> web.Application:
 
 
 async def test_a_cross_host_redirect_is_refused_unless_the_policy_allows_it(
-    git_server,  # noqa: ANN001
+    git_server,
     tmp_path,
 ) -> None:
     async with TestServer(_redirector(f"http://{git_server.host}:{git_server.port}")) as hop:
@@ -276,7 +276,7 @@ async def test_a_negative_limit_is_a_usage_error(tmp_path) -> None:
     assert caught.value.code == cli.EXIT_USAGE
 
 
-async def test_cli_inflation_cap_reaches_the_pack_store(git_server, tmp_path) -> None:  # noqa: ANN001
+async def test_cli_inflation_cap_reaches_the_pack_store(git_server, tmp_path) -> None:
     code, _out, err = await _run(
         "clone", git_server.url(NAME), str(tmp_path / "c"), "-q", "--max-inflated-bytes", "8"
     )

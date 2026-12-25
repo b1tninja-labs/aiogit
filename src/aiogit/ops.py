@@ -25,27 +25,27 @@ import asyncio_http
 
 from .auth.credentials import CredentialManager
 from .core.objects.format import check_format, read_object_format, require_same_format
+from .core.protocol.upload_pack import (
+    DEFAULT_MAX_LS_REFS,
+    DEFAULT_MAX_LS_REFS_BYTES,
+    DEFAULT_MAX_PACK_BYTES,
+    DEFAULT_MAX_REF_LINE_BYTES,
+    GitProtocolV2Client,
+)
 from .core.repository.atomic import (
     atomic_write_bytes,
     locked_write_bytes,
     ref_lock,
     sweep_stale_temps,
 )
-from .core.repository.checkout import ObjectExtractor
+from .core.repository.boundedread import MAX_TAG_RECORD_BYTES, read_bounded_text
 from .core.repository.bundle_apply import _complete_thin_pack
+from .core.repository.checkout import ObjectExtractor
 from .core.repository.fetch import (
     DEFAULT_MAX_INFLATED_BYTES,
     NativePackStore,
     missing_delta_bases,
     store_loose_objects,
-)
-from .core.repository.streamfetch import (
-    fetch_and_save_pack_set,
-    header_count,
-    install,
-    iter_blob_packs,
-    request_pack,
-    spool_threshold,
 )
 from .core.repository.graph import CommitGraph, read_shallow
 from .core.repository.incremental import (
@@ -59,14 +59,14 @@ from .core.repository.incremental import (
     select_remote_refs,
     update_shallow,
 )
-from .core.repository.boundedread import MAX_TAG_RECORD_BYTES, read_bounded_text
 from .core.repository.refs import delete_ref, list_refs
-from .core.protocol.upload_pack import (
-    DEFAULT_MAX_LS_REFS,
-    DEFAULT_MAX_LS_REFS_BYTES,
-    DEFAULT_MAX_PACK_BYTES,
-    DEFAULT_MAX_REF_LINE_BYTES,
-    GitProtocolV2Client,
+from .core.repository.streamfetch import (
+    fetch_and_save_pack_set,
+    header_count,
+    install,
+    iter_blob_packs,
+    request_pack,
+    spool_threshold,
 )
 from .core.transport.guarded import HttpPolicy
 from .core.transport.http import GitHTTPClient
@@ -88,7 +88,6 @@ from .progress import (
     ProgressCallback,
     ProgressTracker,
 )
-
 
 # small fill packs are written as loose objects together, up to about this many bytes at a time
 _LOOSE_BATCH_BYTES = 16 * 1024**2
@@ -569,7 +568,7 @@ def _prefer_branch(names: Sequence[str]) -> str:
     for candidate in ("main", "master"):
         if candidate in names:
             return candidate
-    return sorted(names)[0]
+    return min(names)
 
 
 async def _select_refs(
@@ -665,10 +664,9 @@ def _record_tags(
         record = _read_tag_record(git_dir, remote_name)
         changed = False
         for ref, oid in written.items():
-            if ref not in before or ref in record:
-                if record.get(ref) != oid:
-                    record[ref] = oid
-                    changed = True
+            if (ref not in before or ref in record) and record.get(ref) != oid:
+                record[ref] = oid
+                changed = True
         if changed:
             _write_tag_record(git_dir, remote_name, record)
 

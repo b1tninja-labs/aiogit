@@ -5,10 +5,10 @@ from __future__ import annotations
 import hashlib
 
 import pytest
+from packfab import pack_of
 
 from aiogit.core.repository.fetch import NativePackStore, ObjectSet, build_pack_index
 from aiogit.errors import CorruptDataError
-from packfab import pack_of
 
 # --------------------------------------------------------------------------
 # pack trailer checksum
@@ -73,10 +73,10 @@ def test_an_object_set_does_not_need_the_trailer() -> None:
 # total inflation budget
 # --------------------------------------------------------------------------
 
-import struct  # noqa: E402
-import zlib  # noqa: E402
+import struct
+import zlib
 
-from aiogit.errors import AiogitError, SizeLimitError  # noqa: E402
+from aiogit.errors import AiogitError, SizeLimitError
 
 
 def _seal(entries: list[bytes]) -> bytes:
@@ -201,24 +201,24 @@ def test_a_delta_chain_within_the_cap_is_stored(tmp_path) -> None:
 # --------------------------------------------------------------------------
 
 
-from aiohttp import web  # noqa: E402
-from aiohttp.test_utils import TestServer  # noqa: E402
-from test_hardening import FakeStream  # noqa: E402
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+from test_hardening import FakeStream
 
-from aiogit.core.protocol import bundle as bundle_module  # noqa: E402
-from aiogit.core.protocol.bundle import (  # noqa: E402
+from aiogit.core.protocol import bundle as bundle_module
+from aiogit.core.protocol.bundle import (
     fetch_bundle,
     list_bundles,
     parse_bundle_list,
     parse_bundle_list_file,
 )
-from aiogit.core.protocol.pkt_line import (  # noqa: E402
+from aiogit.core.protocol.pkt_line import (
     FLUSH_PKT,
     MAX_pkt_LINE,
     PktLineReader,
     encode_pkt,
 )
-from aiogit.core.protocol.upload_pack import FetchResult, GitProtocolV2Client  # noqa: E402
+from aiogit.core.protocol.upload_pack import FetchResult, GitProtocolV2Client
 
 OID = "a" * 40
 

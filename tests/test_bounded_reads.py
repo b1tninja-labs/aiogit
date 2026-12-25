@@ -13,6 +13,7 @@ import pathlib
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from packfab import pack_of
 
 from aiogit import GitHTTPClient, PackFile, PackIndex, SizeLimitError, cli
 from aiogit.core.objects import pack as packmod
@@ -20,7 +21,6 @@ from aiogit.core.protocol.pkt_line import FLUSH_PKT, encode_pkt
 from aiogit.core.repository import boundedread, incremental
 from aiogit.core.repository.fetch import NativePackStore
 from aiogit.errors import CorruptDataError
-from packfab import pack_of
 
 OID = "a" * 40
 
@@ -187,7 +187,7 @@ def test_a_pack_index_over_its_ceiling_is_refused_unread(tmp_path) -> None:
 
 
 def test_a_pack_file_has_no_ceiling_unless_one_is_given(tmp_path) -> None:
-    pack, idx = _stored(tmp_path)
+    pack, _idx = _stored(tmp_path)
     size = pack.stat().st_size
     assert PackFile(pack).num_objects == 2
     with pytest.raises(CorruptDataError, match="pack-"):

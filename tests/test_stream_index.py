@@ -185,7 +185,7 @@ def test_a_completed_thin_pack_is_self_contained_and_consistent(tmp_path: Path) 
 
 
 def test_a_thin_pack_without_its_base_is_refused() -> None:
-    base, thin = packstream.thin()
+    _base, thin = packstream.thin()
     with pytest.raises(ThinPackError, match="repository="):
         index_pack(thin)
     with pytest.raises(ThinPackError, match="neither in the pack nor in the repository"):
@@ -195,7 +195,7 @@ def test_a_thin_pack_without_its_base_is_refused() -> None:
 
 
 def test_a_base_that_is_in_the_repository_but_is_not_an_object_is_refused() -> None:
-    base, thin = packstream.thin()
+    _base, thin = packstream.thin()
     with pytest.raises(ThinPackError):
         index_pack(thin, repository=lambda oid: (6, b"not a whole object"))
 
@@ -409,7 +409,7 @@ def test_a_pack_over_the_threshold_is_streamed(
     spy = _Spy(monkeypatch)
     pack = packstream.mixed()
     store = NativePackStore(tmp_path / "a" / "objects" / "pack")
-    pack_path, idx_path = store.save(pack, stream_threshold=len(pack) - 1)
+    _pack_path, idx_path = store.save(pack, stream_threshold=len(pack) - 1)
     assert spy.calls == [len(pack)]
     assert build_pack_index(pack, stream_threshold=len(pack) - 1) == idx_path.read_bytes()
     assert len(spy.calls) == 2
@@ -421,8 +421,8 @@ def test_a_pack_over_the_threshold_is_streamed(
 
 
 def test_streaming_saves_the_same_files_as_the_old_path(tmp_path: Path) -> None:
-    for shape in SHAPES:
-        pack = SHAPES[shape]()
+    for shape, build in SHAPES.items():
+        pack = build()
         old_dir, new_dir = tmp_path / shape / "old", tmp_path / shape / "new"
         old_pack, old_idx = NativePackStore(old_dir, "sha1").save(pack, streaming=False)
         new_pack, new_idx = NativePackStore(new_dir, "sha1").save(pack, streaming=True)

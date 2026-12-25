@@ -237,7 +237,7 @@ def _git_dir(root: pathlib.Path, algo: str) -> pathlib.Path:
     (git_dir / "objects" / "pack").mkdir(parents=True)
     (git_dir / "refs" / "heads").mkdir(parents=True)
     (git_dir / "HEAD").write_bytes(b"ref: refs/heads/main\n")
-    config = "[core]\n\trepositoryformatversion = %d\n\tbare = false\n" % (algo == "sha256")
+    config = f"[core]\n\trepositoryformatversion = {int(algo == 'sha256')}\n\tbare = false\n"
     if algo == "sha256":
         config += "[extensions]\n\tobjectformat = sha256\n"
     (git_dir / "config").write_text(config)
@@ -325,7 +325,7 @@ def test_a_thin_bundle_whose_delta_base_is_absent_is_refused_and_nothing_is_writ
 async def test_a_clone_through_a_full_bundle_and_a_thin_one_completes(
     tmp_path: pathlib.Path, algo: str
 ) -> None:
-    repo, c1, c2, full, thin = _thin_history(algo)
+    repo, _c1, c2, full, thin = _thin_history(algo)
     fake, server = await serve(
         {NAME: repo},
         files={"full": full, "thin": thin},
@@ -355,7 +355,7 @@ def _history(algo: str = "sha1", count: int = 3) -> tuple[FakeRepo, list[str]]:
 async def test_mode_any_takes_a_blobless_bundle_and_the_blobs_follow(
     tmp_path: pathlib.Path, checkout: bool
 ) -> None:
-    repo, (c1, c2, c3) = _history()
+    repo, (c1, _c2, c3) = _history()
     old = make_bundle(repo, {"refs/heads/main": c1})
     new = make_bundle(
         repo,
@@ -610,7 +610,7 @@ def test_an_empty_bundle_naming_an_object_the_repository_lacks_is_still_refused(
 async def test_a_clone_through_an_empty_bundle_after_a_full_one_succeeds(
     tmp_path: pathlib.Path,
 ) -> None:
-    repo, (c1, c2) = _history(count=2)
+    repo, (_c1, c2) = _history(count=2)
     full = make_bundle(repo, {"refs/heads/main": c2})
     head = f"# v3 git bundle\n@object-format=sha1\n-{c2} held\n{c2} refs/heads/main\n\n"
     fake, server = await serve(

@@ -42,14 +42,14 @@ def _assert_git_agrees(dest: pathlib.Path) -> None:
     assert fsck.returncode == 0, fsck.stdout + fsck.stderr
 
 
-def _commit(repo, files, message: str) -> str:  # noqa: ANN001
+def _commit(repo, files, message: str) -> str:
     old = repo.head
     new = repo.commit(repo.snapshot(files), [old], message, 1_300_000_500 + len(repo.objects))
     repo.set_branch("master", new)
     return new
 
 
-def _tree(repo) -> dict[str, bytes | tuple[bytes, str]]:  # noqa: ANN001
+def _tree(repo) -> dict[str, bytes | tuple[bytes, str]]:
     """The Hello-World second snapshot, as the fixture builds it."""
     return {
         "README": b"Hello World!\nSecond line.\n",

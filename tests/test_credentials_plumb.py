@@ -53,14 +53,14 @@ def manager(source: CountingSource) -> CredentialManager:
     return CredentialManager(CredentialConfig(sources=[source], cache_tokens=False))
 
 
-def _bearers(git_server) -> set[str]:  # noqa: ANN001
+def _bearers(git_server) -> set[str]:
     return {r.authorization for r in git_server.requests}
 
 
 @pytest.mark.parametrize("entry", [ls_remote, ls_remote_or_raise])
 async def test_ls_remote_uses_the_given_manager(
-    entry,  # noqa: ANN001
-    git_server,  # noqa: ANN001
+    entry,
+    git_server,
     auth_sandbox: Sandbox,  # noqa: F811
     source: CountingSource,
     manager: CredentialManager,
@@ -73,8 +73,8 @@ async def test_ls_remote_uses_the_given_manager(
 
 @pytest.mark.parametrize("entry", [clone, clone_or_raise])
 async def test_clone_resolves_once_through_the_given_manager(
-    entry,  # noqa: ANN001
-    git_server,  # noqa: ANN001
+    entry,
+    git_server,
     auth_sandbox: Sandbox,  # noqa: F811
     source: CountingSource,
     manager: CredentialManager,
@@ -89,7 +89,7 @@ async def test_clone_resolves_once_through_the_given_manager(
 
 
 async def test_blobless_clone_uses_the_given_manager(
-    git_server,  # noqa: ANN001
+    git_server,
     auth_sandbox: Sandbox,  # noqa: F811
     source: CountingSource,
     manager: CredentialManager,
@@ -102,8 +102,8 @@ async def test_blobless_clone_uses_the_given_manager(
 
 @pytest.mark.parametrize("entry", [fetch, fetch_or_raise])
 async def test_fetch_resolves_once_through_the_given_manager(
-    entry,  # noqa: ANN001
-    git_server,  # noqa: ANN001
+    entry,
+    git_server,
     auth_sandbox: Sandbox,  # noqa: F811
     source: CountingSource,
     manager: CredentialManager,
@@ -119,8 +119,8 @@ async def test_fetch_resolves_once_through_the_given_manager(
 
 @pytest.mark.parametrize("entry", [clone, clone_or_raise, fetch, fetch_or_raise])
 async def test_an_explicit_token_never_reaches_a_source(
-    entry,  # noqa: ANN001
-    git_server,  # noqa: ANN001
+    entry,
+    git_server,
     auth_sandbox: Sandbox,  # noqa: F811
     source: CountingSource,
     manager: CredentialManager,
@@ -135,7 +135,7 @@ async def test_an_explicit_token_never_reaches_a_source(
 
 
 async def test_parallel_clone_resolves_once_per_host(
-    git_server,  # noqa: ANN001
+    git_server,
     auth_sandbox: Sandbox,  # noqa: F811
     source: CountingSource,
     manager: CredentialManager,

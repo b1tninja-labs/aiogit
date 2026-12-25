@@ -8,8 +8,6 @@ from typing import Any
 
 import pytest
 from test_bundle_apply import (
-    _Server,
-    _serve,
     _bundle,
     _commit,
     _entry,
@@ -18,6 +16,8 @@ from test_bundle_apply import (
     _History,
     _oid,
     _pack,
+    _serve,
+    _Server,
     _tree,
     _write_loose,
 )
@@ -130,7 +130,7 @@ async def test_clone_with_bundle_takes_the_cap(tmp_path: pathlib.Path) -> None:
 
 
 async def test_shallow_clone_takes_the_clone_limits(
-    git_server,  # noqa: ANN001
+    git_server,
     tmp_path: pathlib.Path,
 ) -> None:
     result = await shallow_clone(
@@ -158,7 +158,7 @@ async def test_shallow_clone_hands_the_policy_to_clone(
     assert seen["policy"] is policy
 
 
-async def test_ls_remote_bounds_the_advertisement(git_server) -> None:  # noqa: ANN001
+async def test_ls_remote_bounds_the_advertisement(git_server) -> None:
     url = git_server.url(NAME)
     with pytest.raises(SizeLimitError):
         await ls_remote_or_raise(url, max_refs=0, token="t")
@@ -172,7 +172,7 @@ async def test_ls_remote_bounds_the_advertisement(git_server) -> None:  # noqa: 
 
 
 async def test_cli_ls_remote_takes_the_limit_flags(
-    git_server,  # noqa: ANN001
+    git_server,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     url = git_server.url(NAME)

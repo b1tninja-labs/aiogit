@@ -10,8 +10,8 @@ from aiohttp.test_utils import TestServer
 from test_bundle_apply import _bundle, _fsck, _History, _Server
 
 from aiogit import clone_with_bundle
-from aiogit.ops import NativeGitResult
 from aiogit.core.protocol.pkt_line import FLUSH_PKT, encode_pkt
+from aiogit.ops import NativeGitResult
 
 
 class _ListServer(_Server):

@@ -14,6 +14,7 @@ import shutil
 import subprocess
 
 import pytest
+from conftest import BLOB, FakeGitServer, FakeRepo, PackEntry, assemble_pack
 
 from aiogit import ProtocolError, clone, clone_or_raise, fetch_or_raise, rev_list
 from aiogit.core.objects.format import (
@@ -33,8 +34,6 @@ from aiogit.core.repository.checkout import (
 from aiogit.core.repository.fetch import NativePackStore, ObjectSet, pack_checksum
 from aiogit.core.repository.refs import list_refs
 from aiogit.errors import AiogitError, ConfigurationError
-
-from conftest import BLOB, FakeGitServer, FakeRepo, PackEntry, assemble_pack
 
 NAME = "sha256/server_list"
 HELLO = "octocat/Hello-World"

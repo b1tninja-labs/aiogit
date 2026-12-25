@@ -48,7 +48,7 @@ async def _fsck(dest: pathlib.Path) -> None:
     assert out.returncode == 0, out.stdout + out.stderr
 
 
-def _advance(repo) -> str:  # noqa: ANN001
+def _advance(repo) -> str:
     """One commit on top of the branch: README changed, one file added, everything else shared."""
     old = repo.head
     prose = b"".join(
@@ -75,7 +75,7 @@ def _ref(dest: pathlib.Path, name: str) -> str:
     return (dest / ".git" / name).read_text().strip()
 
 
-def _fetch_requests(server, since: int = 0):  # noqa: ANN001, ANN202
+def _fetch_requests(server, since: int = 0):
     return server.requests_for("fetch")[since:]
 
 

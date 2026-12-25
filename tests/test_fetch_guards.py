@@ -12,8 +12,7 @@ from aiohttp.test_utils import TestServer
 from aiogit import AiogitError, FilterNotSupportedError, SizeLimitError
 from aiogit.core.protocol.pkt_line import FLUSH_PKT, encode_pkt
 from aiogit.core.protocol.upload_pack import GitProtocolV2Client
-from aiogit.core.repository.fetch import fetch_missing_blobs, fetch_pack
-from aiogit.core.repository.fetch import ObjectSet
+from aiogit.core.repository.fetch import ObjectSet, fetch_missing_blobs, fetch_pack
 
 OID = "a" * 40
 

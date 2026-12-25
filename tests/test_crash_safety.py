@@ -249,7 +249,7 @@ async def test_a_checkout_interrupted_at_any_write_leaves_whole_files_and_retrie
     assert tried >= 2
 
 
-def _contents(repo, rel: str) -> list[bytes]:  # noqa: ANN001
+def _contents(repo, rel: str) -> list[bytes]:
     """Every content the file ``rel`` has had on the server's branch, from the first commit to the head."""
     out: list[bytes] = []
     oid = repo.head
@@ -264,7 +264,7 @@ def _contents(repo, rel: str) -> list[bytes]:  # noqa: ANN001
     return out
 
 
-def _files(repo, tree: bytes, width: int, prefix: str = "") -> dict[str, list[bytes]]:  # noqa: ANN001
+def _files(repo, tree: bytes, width: int, prefix: str = "") -> dict[str, list[bytes]]:
     files: dict[str, list[bytes]] = {}
     i = 0
     while i < len(tree):
@@ -289,7 +289,7 @@ async def test_a_bundle_applied_with_an_interrupted_write_leaves_nothing_a_ref_n
     from conftest import FakeRepo
 
     repo = FakeRepo()
-    c1, c2, c3 = linear(repo, 3)
+    c1, _c2, c3 = linear(repo, 3)
     first = make_bundle(repo, {"refs/heads/main": c1, "refs/tags/v1": c1})
     second = make_bundle(
         repo, {"refs/heads/main": c3, "refs/tags/v2": c3}, prerequisites=[c1], thin=True
@@ -409,9 +409,8 @@ def test_a_failed_atomic_write_keeps_the_old_content_and_leaves_no_temp(
     target = tmp_path / "f"
     for write in (atomic_write_bytes, locked_write_bytes):
         target.write_bytes(b"old")
-        with failing(monkeypatch, point, 0):
-            with pytest.raises(OSError, match="injected"):
-                write(target, b"new content")
+        with failing(monkeypatch, point, 0), pytest.raises(OSError, match="injected"):
+            write(target, b"new content")
         assert target.read_bytes() == b"old"
         assert sorted(p.name for p in tmp_path.iterdir()) == ["f"]
         write(target, b"new content")
@@ -427,9 +426,8 @@ def test_deleting_a_ref_removes_the_packed_line_before_the_loose_file(
     (git_dir / "refs" / "heads" / "x").write_bytes(oid.encode() + b"\n")
     (git_dir / "packed-refs").write_bytes(f"{oid} refs/heads/x\n".encode())
 
-    with failing(monkeypatch, "replace", 0):
-        with pytest.raises(OSError, match="injected"):
-            delete_ref(git_dir, "refs/heads/x")
+    with failing(monkeypatch, "replace", 0), pytest.raises(OSError, match="injected"):
+        delete_ref(git_dir, "refs/heads/x")
 
     assert (git_dir / "refs" / "heads" / "x").read_bytes() == oid.encode() + b"\n"
     assert not list(git_dir.rglob("*.lock"))

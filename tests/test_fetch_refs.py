@@ -18,9 +18,9 @@ import pytest
 from aiogit import (
     ConfigurationError,
     FetchError,
+    cli,
     clone,
     clone_or_raise,
-    cli,
     fetch,
     fetch_or_raise,
 )
@@ -50,11 +50,11 @@ def _refs(dest: pathlib.Path, prefix: str) -> dict[str, str]:
     return list_refs(dest / ".git", (prefix,))
 
 
-def _wants(request) -> set[str]:  # noqa: ANN001
+def _wants(request) -> set[str]:
     return {ln[5:] for ln in request.lines if ln.startswith("want ")}
 
 
-def _ls_refs_prefixes(server) -> list[list[str]]:  # noqa: ANN001
+def _ls_refs_prefixes(server) -> list[list[str]]:
     return [
         [ln[len("ref-prefix ") :] for ln in r.lines if ln.startswith("ref-prefix ")]
         for r in server.requests_for("ls-refs")
@@ -62,7 +62,7 @@ def _ls_refs_prefixes(server) -> list[list[str]]:  # noqa: ANN001
 
 
 @pytest.fixture
-def repo(git_server):  # noqa: ANN001, ANN201
+def repo(git_server):
     return git_server.repos[NAME]
 
 

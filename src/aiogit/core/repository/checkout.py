@@ -19,6 +19,7 @@ import zlib
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Self
 
 from ...errors import (
     CommitNotFoundError,
@@ -253,7 +254,7 @@ class ObjectExtractor:
         finally:
             self._store.release()
 
-    def __enter__(self) -> ObjectExtractor:
+    def __enter__(self) -> Self:
         self._store.hold()
         return self
 
@@ -641,9 +642,9 @@ def _ancestors(rel: str) -> list[str]:
 def _keep_paths(new: dict[str, TreeEntry]) -> set[str]:
     """Directories the target commit still needs (every ancestor of one of its paths)."""
     keep: set[str] = set()
-    for rel in new:
+    for rel, entry in new.items():
         keep.update(_ancestors(rel))
-        if new[rel].is_submodule:
+        if entry.is_submodule:
             keep.add(rel)
     return keep
 

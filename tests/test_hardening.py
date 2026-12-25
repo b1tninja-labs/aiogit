@@ -414,8 +414,8 @@ def test_mutated_pack_only_raises_aiogit_errors(seed: int) -> None:
     from aiogit.core.repository.fetch import ObjectSet, build_pack_index
 
     for damaged in mutations(_pack_with_deltas(), seed, 120):
-        only_aiogit(lambda: ObjectSet.from_packs([damaged]))
-        only_aiogit(lambda: build_pack_index(damaged))
+        only_aiogit(lambda damaged=damaged: ObjectSet.from_packs([damaged]))
+        only_aiogit(lambda damaged=damaged: build_pack_index(damaged))
 
 
 # --------------------------------------------------------------------------
@@ -480,7 +480,7 @@ def test_mutated_delta_only_raises_aiogit_errors(seed: int) -> None:
     valid = _varint(len(base)) + _varint(len(base) + 7) + bytes([0x80 | 0x10, 200]) + b"\x07ABCDEFG"
     assert _apply(base, valid) == base + b"ABCDEFG"
     for damaged in mutations(valid, seed, 300):
-        only_aiogit(lambda: _apply(base, damaged))
+        only_aiogit(lambda damaged=damaged: _apply(base, damaged))
 
 
 def _reversed_ref_delta_chain(links: int) -> tuple[bytes, bytes]:
@@ -538,7 +538,7 @@ def test_an_ofs_delta_pointing_outside_the_pack_never_resolves() -> None:
     delta = _varint(0) + _varint(0)
     for distance in (0, 12, 10**9):
         entry = _size_header(6, len(delta)) + _ofs(distance) + zlib.compress(delta)
-        assert bounded(lambda: ObjectSet.from_packs([_seal([entry])])).objects == {}
+        assert bounded(lambda entry=entry: ObjectSet.from_packs([_seal([entry])])).objects == {}
 
 
 # --------------------------------------------------------------------------
@@ -610,7 +610,7 @@ def test_mutated_index_only_raises_aiogit_errors(tmp_path: Any, seed: int) -> No
 
     for n, damaged in enumerate(mutations(_valid_idx(), seed, 100)):
         path = _write(tmp_path, f"m{n % 3}.idx", damaged)
-        only_aiogit(lambda: PackIndex(path))
+        only_aiogit(lambda path=path: PackIndex(path))
 
 
 @pytest.mark.parametrize("data", [b"", b"PACK", b"PACK\0\0\0\2\0\0\0", b"NOPE" * 8])
@@ -668,7 +668,7 @@ def test_mutated_pack_file_only_raises_aiogit_errors(tmp_path: Any, seed: int) -
     for n, damaged in enumerate(mutations(_pack_with_deltas(), seed, 100)):
         path = _write(tmp_path, f"m{n % 3}.pack", damaged)
 
-        def read_all(path: Any = path) -> None:
+        def read_all(path: Any = path, damaged: Any = damaged) -> None:
             pack = PackFile(path)
             for offset in range(12, len(damaged), 7):
                 pack.read_object(offset)

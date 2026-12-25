@@ -81,7 +81,7 @@ def test_the_configuration_error_for_a_bad_source_does_not_hold_the_token() -> N
 
 
 async def test_a_clone_that_is_refused_does_not_echo_the_token(
-    git_server,  # noqa: ANN001
+    git_server,
     tmp_path: pathlib.Path,
     caplog: pytest.LogCaptureFixture,
     capsys: pytest.CaptureFixture[str],

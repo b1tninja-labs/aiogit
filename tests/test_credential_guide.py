@@ -12,7 +12,7 @@ import pytest
 from authsandbox import Sandbox, auth_sandbox  # noqa: F401
 
 GUIDE = pathlib.Path(__file__).resolve().parent.parent / "CREDENTIAL_MANAGER_GUIDE.md"
-BLOCKS = re.findall(r"```python\n(.*?)```", GUIDE.read_text(encoding="utf-8"), flags=re.S)
+BLOCKS = re.findall(r"```python\n(.*?)```", GUIDE.read_text(encoding="utf-8"), flags=re.DOTALL)
 
 
 def test_the_guide_has_samples() -> None:

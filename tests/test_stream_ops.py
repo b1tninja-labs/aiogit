@@ -269,8 +269,8 @@ async def test_the_bases_a_thin_first_pack_lacks_are_requested_and_both_packs_in
     from aiohttp import web
     from conftest import (
         BLOB,
-        REF_DELTA,
         FLUSH,
+        REF_DELTA,
         PackEntry,
         _make_delta,
         _parse_pkts,
@@ -311,9 +311,8 @@ async def test_the_bases_a_thin_first_pack_lacks_are_requested_and_both_packs_in
     git_dir = tmp_path / ".git"
     (git_dir / "objects" / "pack").mkdir(parents=True)
     monkeypatch.setattr(indexer, "STREAMING_THRESHOLD_BYTES", threshold)
-    async with serve(respond) as url:
-        async with GitProtocolV2Client(url, timeout=30) as client:
-            landed = await fetch_and_save_pack_set(client, git_dir, [oid(target), oid(other)])
+    async with serve(respond) as url, GitProtocolV2Client(url, timeout=30) as client:
+        landed = await fetch_and_save_pack_set(client, git_dir, [oid(target), oid(other)])
     assert asked == [[oid(target), oid(other)], [oid(base)]]
     assert landed.pack_size == len(first) and landed.object_count == 3
     assert landed.packs is None  # a pack that needed its bases is never "held and stored as such"

@@ -479,7 +479,7 @@ async def _clone_after_a_bad_second_bundle(
 async def test_a_failed_bundle_fails_the_clone_unless_fallback_to_fetch_is_asked(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    result, seen, site, dest = await _clone_after_a_bad_second_bundle(tmp_path, monkeypatch)
+    result, seen, site, _dest = await _clone_after_a_bad_second_bundle(tmp_path, monkeypatch)
     assert not result.success and "checksum" in result.error  # type: ignore[attr-defined]
     assert seen == [] and site.downloads == ["a", "b"]
 
@@ -588,7 +588,7 @@ async def test_an_os_error_writing_a_bundle_fails_the_clone_as_a_local_repositor
     result, seen, _dest = await _clone_with_a_write_that_fails(tmp_path, monkeypatch)
     assert not result.success and result.error_kind == "local-repository"  # type: ignore[attr-defined]
     assert "No space left" in result.error and seen == []  # type: ignore[attr-defined]
-    result, seen, dest = await _clone_with_a_write_that_fails(
+    result, seen, _dest = await _clone_with_a_write_that_fails(
         tmp_path / "other", monkeypatch, fallback_to_fetch=True, precreate=True
     )
     assert not result.success and result.error_kind == "local-repository" and seen == []  # type: ignore[attr-defined]

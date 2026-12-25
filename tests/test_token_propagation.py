@@ -20,7 +20,7 @@ RESOLVED = "resolved-token"
 EXPLICIT = "explicit-token"
 
 
-def _fills(git_server) -> None:  # noqa: ANN001
+def _fills(git_server) -> None:
     """The withheld-blobs repository needs ls-remote, a fetch and a fill fetch: at least four requests."""
     assert len(git_server.requests) >= 4
     assert len(git_server.requests_for("fetch")) >= 2
@@ -39,7 +39,7 @@ def resolved(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 
 @pytest.mark.parametrize("entry", [clone, clone_or_raise])
-async def test_an_explicit_token_is_on_every_request(entry, git_server, tmp_path) -> None:  # noqa: ANN001
+async def test_an_explicit_token_is_on_every_request(entry, git_server, tmp_path) -> None:
     result = await entry(
         git_server.url("withheld/blobs"), tmp_path / "w", depth=1, token=EXPLICIT, timeout=60
     )
@@ -50,7 +50,7 @@ async def test_an_explicit_token_is_on_every_request(entry, git_server, tmp_path
 
 @pytest.mark.parametrize("entry", [clone, clone_or_raise])
 async def test_an_auto_resolved_token_is_on_every_request(
-    entry,  # noqa: ANN001
+    entry,
     git_server,
     tmp_path,
     resolved,
@@ -76,7 +76,7 @@ async def test_an_explicit_token_is_not_replaced_by_a_resolved_one(
 @pytest.mark.parametrize("entry", [clone, clone_or_raise])
 async def test_without_a_token_no_request_carries_one(
     entry, git_server, tmp_path, resolved
-) -> None:  # noqa: ANN001
+) -> None:
     result = await entry(
         git_server.url("withheld/blobs"),
         tmp_path / "w",
@@ -99,7 +99,7 @@ async def test_a_bundle_clone_sends_the_resolved_token_to_every_request_and_the_
     seen: list[tuple[str, str]] = []
 
     @web.middleware
-    async def record(request: web.Request, handler):  # noqa: ANN001, ANN202
+    async def record(request: web.Request, handler):
         seen.append((request.path, request.headers.get("Authorization", "")))
         return await handler(request)
 

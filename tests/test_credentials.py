@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import pytest
 
-from aiogit.errors import ConfigurationError
-
 from aiogit.auth.base import CredentialSource
 from aiogit.auth.credentials import (
     CredentialConfig,
@@ -16,6 +14,7 @@ from aiogit.auth.credentials import (
 from aiogit.auth.sources.env import EnvVarSource
 from aiogit.auth.sources.gh_cli import GhCliSource
 from aiogit.auth.sources.keyring import KeyringSource
+from aiogit.errors import ConfigurationError
 
 
 class MockSource(CredentialSource):
