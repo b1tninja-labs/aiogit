@@ -10,10 +10,12 @@ that never ends fails the test instead of hanging it. The seeds are fixed, so a 
 from __future__ import annotations
 
 import asyncio
+import errno
 import random
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -1487,3 +1489,19 @@ def test_a_server_answering_with_damaged_bytes_only_ever_raises_aiogit_errors() 
                         pass
 
     bounded(lambda: asyncio.run(main()), seconds=60)
+
+
+async def test_resolve_rev_when_the_filesystem_rejects_a_long_name(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Python 3.12 and 3.13 raise from ``Path.is_file`` on an over-long name."""
+    from aiogit.core.repository.refs import resolve_rev
+    from aiogit.errors import CommitNotFoundError
+
+    def too_long(path: Any, *args: Any, **kwargs: Any) -> bool:
+        raise OSError(errno.ENAMETOOLONG, "File name too long", str(path))
+
+    git_dir = _git_dir(tmp_path)
+    monkeypatch.setattr(Path, "is_file", too_long)
+    with pytest.raises(CommitNotFoundError):
+        await resolve_rev(git_dir, "x" * 300)

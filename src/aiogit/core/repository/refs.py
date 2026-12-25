@@ -89,7 +89,11 @@ def _read_ref(
     if ref != "HEAD" and not _safe_ref_name(ref):
         return None
     path = git_dir / ref
-    if path.is_file():
+    try:
+        loose = path.is_file()
+    except OSError:  # before 3.14 an over-long name raises instead of answering False
+        loose = False
+    if loose:
         try:
             content = read_bounded_text(path, MAX_REF_FILE_BYTES).strip()
         except OSError:
