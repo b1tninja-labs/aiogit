@@ -229,6 +229,8 @@ The first release on PyPI since 0.2.0. It includes everything under 0.3.0 below,
 
 ### Fixed
 
+- A token for `github.com` is sent as a Basic password. It was sent as `Bearer`, which GitHub's git endpoints answer with
+  401, so an authenticated clone or fetch failed, even of a public repository. Other hosts still get `Bearer`.
 - Before Python 3.14, resolving an over-long ref name raised a raw `OSError` instead of `CommitNotFoundError`.
 
 - The record of fetched tags (`.git/aiogit/remote-tags/<remote>`) was read, changed and written back without a lock, so

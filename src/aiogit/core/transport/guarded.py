@@ -9,12 +9,13 @@ bytes, and passes a per-read timeout through when one is given.
 from __future__ import annotations
 
 import asyncio
+import base64
 import zlib
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlsplit
 
 import asyncio_http
 
@@ -23,6 +24,16 @@ from ...errors import ProtocolError, SizeLimitError
 _REDIRECTS = frozenset({301, 302, 303, 307, 308})
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 _STEP = 64 * 1024
+
+
+def authorization(url: str, token: str) -> str:
+    """The ``Authorization`` value that sends ``token`` to ``url``.
+
+    github.com answers ``Bearer`` on its git endpoints with 401; it takes the token as a Basic password.
+    """
+    if (urlsplit(url).hostname or "") == "github.com":
+        return "Basic " + base64.b64encode(f"x-access-token:{token}".encode()).decode("ascii")
+    return f"Bearer {token}"
 
 
 @dataclass(frozen=True)

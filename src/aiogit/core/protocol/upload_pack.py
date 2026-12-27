@@ -69,7 +69,7 @@ from ...errors import (
 )
 from ...progress import PHASE_FETCH, ProgressTracker
 from ..objects.format import DEFAULT_FORMAT, check_format
-from ..transport.guarded import HttpPolicy, guarded_request
+from ..transport.guarded import HttpPolicy, authorization, guarded_request
 from .pkt_line import (
     FLUSH_PKT,
     PktLineReader,
@@ -77,7 +77,7 @@ from .pkt_line import (
     encode_pkt,
 )
 
-AGENT = "aiogit/0.3"
+AGENT = "aiogit/0.4"
 
 _OID_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 
@@ -512,7 +512,7 @@ class GitProtocolV2Client:
     def _auth_headers(self) -> dict[str, str]:
         """Build authorization headers if a token is present."""
         if self.token:
-            return {"Authorization": f"Bearer {self.token}"}
+            return {"Authorization": authorization(self._info_refs_url(), self.token)}
         return {}
 
     async def object_format(self) -> str:

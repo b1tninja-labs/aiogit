@@ -232,7 +232,7 @@ async def ls_remote_or_raise(
         repo_url: Repository URL (``https://`` or ``http://``).
         timeout: Total timeout in seconds.
         token: Optional GitHub personal access token for private repositories.
-            When provided, sent as ``Authorization: Bearer <token>``.
+            When provided, sent in ``Authorization``: as a Basic password to github.com, else as ``Bearer``.
         auto_resolve_token: If True (default), automatically resolve a token
             from available sources (env vars, gh CLI, keyring) when token is None.
         policy: Redirect, decompression and read-timeout limits (:class:`HttpPolicy`).
@@ -796,7 +796,7 @@ async def clone(
             repository makes on the order of a hundred round trips, so without
             this it can look hung for a long time.
         token: Optional GitHub personal access token for private repositories.
-            When provided, sent as ``Authorization: Bearer <token>``. The token
+            When provided, sent in ``Authorization``: as a Basic password to github.com, else as ``Bearer``. The token
             needs ``repo`` scope (or ``public_repo`` for public repos only).
         auto_resolve_token: If True (default), automatically resolve a token
             from available sources (env vars, gh CLI, keyring) when token is None.

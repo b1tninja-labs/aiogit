@@ -25,7 +25,7 @@ from ..protocol.upload_pack import (
     DEFAULT_MAX_LS_REFS_BYTES,
     DEFAULT_MAX_REF_LINE_BYTES,
 )
-from .guarded import GuardedResponse, HttpPolicy, guarded_request
+from .guarded import GuardedResponse, HttpPolicy, authorization, guarded_request
 
 
 def _status_error(status: int, url: str, detail: str = "") -> Exception:
@@ -89,7 +89,7 @@ class GitHTTPClient:
     def _auth_headers(self) -> dict[str, str]:
         """Build authorization headers if a token is present."""
         if self.token:
-            return {"Authorization": f"Bearer {self.token}"}
+            return {"Authorization": authorization(self._info_refs_url(), self.token)}
         return {}
 
     def _info_refs_url(self) -> str:
@@ -124,7 +124,7 @@ class GitHTTPClient:
         try:
             async with self._use_session() as session:
                 headers = {
-                    "User-Agent": "aiogit/0.3",
+                    "User-Agent": "aiogit/0.4",
                     **self._auth_headers(),
                 }
                 async with guarded_request(
@@ -173,7 +173,7 @@ class GitHTTPClient:
                 "GET",
                 url,
                 params={"service": "git-upload-pack"},
-                headers={"User-Agent": "aiogit/0.3"},
+                headers={"User-Agent": "aiogit/0.4"},
                 timeout=self.timeout,
                 policy=self.policy,
             ) as resp,

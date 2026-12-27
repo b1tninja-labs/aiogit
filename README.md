@@ -198,8 +198,8 @@ to skip a bad URL. Use `ls_remote_or_raise` when you need to know why.
 
 Private repositories work without any configuration: aiogit resolves a token
 from your environment (`GH_TOKEN`, `GITHUB_TOKEN`), your GitHub CLI login
-(`gh auth token`), or the system keyring, and sends it as
-`Authorization: Bearer`.
+(`gh auth token`), or the system keyring, and sends it in the
+`Authorization` header: as a Basic password to `github.com`, as `Bearer` to any other host.
 
 ```python
 from aiogit import CredentialManager

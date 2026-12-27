@@ -33,7 +33,7 @@ from ...errors import (
     UnsupportedSchemeError,
     translate,
 )
-from ..transport.guarded import GuardedResponse, HttpPolicy, guarded_request
+from ..transport.guarded import GuardedResponse, HttpPolicy, authorization, guarded_request
 from .pkt_line import FLUSH_PKT, PktLineReader, PktLineResult, encode_pkt
 from .upload_pack import AGENT, GitProtocolV2Client
 
@@ -467,7 +467,7 @@ async def fetch_bundle_list(
     _refuse_downgrade(uri, repo_url, guard)
     headers = {"User-Agent": AGENT}
     if token and repo_url and urlparse(repo_url).netloc == parsed.netloc:
-        headers["Authorization"] = f"Bearer {token}"
+        headers["Authorization"] = authorization(uri, token)
     received = bytearray()
     final_uri = uri  # where the body came from, after any redirect
     try:
@@ -613,7 +613,7 @@ async def fetch_bundle(
     _refuse_downgrade(uri, repo_url, guard)
     headers = {"User-Agent": AGENT}
     if token and repo_url and urlparse(repo_url).netloc == parsed.netloc:
-        headers["Authorization"] = f"Bearer {token}"
+        headers["Authorization"] = authorization(uri, token)
     received = bytearray()
     spool = None if spool_threshold is None else _PackSpool(temp_dir, spool_threshold)
     total = 0
@@ -760,7 +760,7 @@ async def fetch_bundle_or_list(
     _refuse_downgrade(uri, repo_url, guard)
     headers = {"User-Agent": AGENT}
     if token and repo_url and urlparse(repo_url).netloc == parsed.netloc:
-        headers["Authorization"] = f"Bearer {token}"
+        headers["Authorization"] = authorization(uri, token)
     received = bytearray()
     spool = None if spool_threshold is None else _PackSpool(temp_dir, spool_threshold)
     total = 0
