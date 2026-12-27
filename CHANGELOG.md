@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-27
+
+The first release on PyPI since 0.2.0. It includes everything under 0.3.0 below, which was never published.
+
+### Breaking
+
+- Python 3.12 or newer is required; 3.10 and 3.11 are no longer supported.
+- `aiohttp` is replaced by `asyncio-http` (0.1.1 or newer) as the HTTP client. Cookies set by a server are no longer
+  kept between redirects, and a host name with a character that IDNA 2003 would map away (such as `ß`) is refused;
+  give its `xn--` form. Code that reads `aiohttp` types from an error's `cause` sees `asyncio_http` types instead.
+- A response that cannot be parsed (a bad status line, conflicting `Content-Length`, an oversized header) raises
+  `TransportError` where it raised `ServerError`.
+
 ### Added
 
 - `aiogit.core.repository.indexer.index_pack(source, *, algo=None, base_cache_bytes=256 MiB, max_inflated_bytes=None,
@@ -216,6 +229,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Before Python 3.14, resolving an over-long ref name raised a raw `OSError` instead of `CommitNotFoundError`.
+
 - The record of fetched tags (`.git/aiogit/remote-tags/<remote>`) was read, changed and written back without a lock, so
   two processes fetching into one repository could each lose the other's tags (and `prune` then treat them as a
   person's own). The whole read-modify-write is under `<record>.lock`; a held lock stops the second with
@@ -320,7 +335,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   import; they now have an argument parser, find `src/` relative to the file, and `verify_progress.py` refuses a
   destination that exists.
 
-## [0.3.0] - 2026-12-19
+## [0.3.0] - 2026-12-19 (not published to PyPI)
 
 ### Added
 
