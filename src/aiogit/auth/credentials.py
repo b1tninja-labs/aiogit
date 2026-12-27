@@ -93,7 +93,7 @@ class CredentialConfig:
     env_vars: Sequence[str] = field(default_factory=lambda: ("GH_TOKEN", "GITHUB_TOKEN"))
     cache_tokens: bool = True
     cache_ttl: int = 0  # 0 = no expiration
-    timeout: int = 5
+    timeout: int = 30
 
 
 _SOURCE_NAMES = ("env", "gh_cli", "keyring")

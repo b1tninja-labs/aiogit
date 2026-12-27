@@ -5,6 +5,7 @@ Resolves tokens from the GitHub CLI (gh auth token).
 
 from __future__ import annotations
 
+import logging
 import os
 import signal
 import subprocess
@@ -12,6 +13,18 @@ import sys
 from collections.abc import Mapping, Sequence
 
 from ..base import CredentialSource, normalize_token
+
+_log = logging.getLogger(__name__)
+
+# gh usually answers in well under a second, but has been seen to take 10 on a loaded machine.
+_TIMEOUT = 30
+
+
+def _warn_slow(timeout: float) -> None:
+    _log.warning(
+        "gh did not answer within %s seconds; continuing without its token. Set GH_TOKEN to skip gh.",
+        timeout,
+    )
 
 
 def _kill_tree(proc: subprocess.Popen[bytes]) -> None:
@@ -87,7 +100,7 @@ class GhCliSource(CredentialSource):
     Calls the gh CLI to retrieve tokens. Handles token refresh automatically.
     """
 
-    def __init__(self, timeout: int = 5):
+    def __init__(self, timeout: int = _TIMEOUT):
         self.timeout = timeout
         self._gh_available: bool | None = None
 
@@ -105,6 +118,9 @@ class GhCliSource(CredentialSource):
                 timeout=self.timeout,
                 env={**os.environ, "GH_HOST": hostname},
             )
+        except subprocess.TimeoutExpired:
+            _warn_slow(self.timeout)
+            return None
         except (subprocess.SubprocessError, OSError, ValueError):
             return None
         if result.returncode != 0:
@@ -115,8 +131,11 @@ class GhCliSource(CredentialSource):
         """Check if gh is installed."""
         if self._gh_available is None:
             try:
-                _run_gh(["gh", "--version"], timeout=2, env=os.environ)
+                _run_gh(["gh", "--version"], timeout=self.timeout, env=os.environ)
                 self._gh_available = True
+            except subprocess.TimeoutExpired:
+                _warn_slow(self.timeout)
+                return False  # not remembered: slow is not the same as missing
             except (subprocess.SubprocessError, OSError, ValueError):
                 self._gh_available = False
         return self._gh_available

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A slow GitHub CLI no longer loses the token silently. `gh` gets 30 seconds where it had 2 for the availability check
+  and 5 for the token (`CredentialConfig.timeout`), a timeout is logged as a warning, and a timed-out check is retried
+  the next time instead of being remembered as "`gh` is not installed".
+
 ## [0.4.0] - 2026-12-27
 
 The first release on PyPI since 0.2.0. It includes everything under 0.3.0 below, which was never published.

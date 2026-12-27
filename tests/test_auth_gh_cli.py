@@ -196,3 +196,23 @@ def test_a_clean_run_returns_its_output_and_code() -> None:
         [sys.executable, "-c", "print('tok'); raise SystemExit(3)"], env=os.environ, timeout=30
     )
     assert (done.returncode, done.stdout.strip()) == (3, "tok")
+
+
+def test_a_slow_gh_is_warned_about_and_asked_again(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    slow = True
+
+    def run(argv: Any, **kwargs: Any) -> Any:
+        if slow:
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return subprocess.CompletedProcess(argv, 0, stdout="tok\n", stderr="")
+
+    monkeypatch.setattr(gh_cli, "_run_gh", run)
+    source = GhCliSource()
+    assert source.is_available() is False
+    assert source.get_token("github.com") is None
+    assert caplog.text.count("Set GH_TOKEN") == 2
+    slow = False
+    assert source.is_available() is True
+    assert source.get_token("github.com") == "tok"
