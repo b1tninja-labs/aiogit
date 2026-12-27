@@ -18,7 +18,7 @@ def test_git_http_client_auth_headers_with_token():
     """GitHTTPClient builds Authorization header when token is present."""
     client = GitHTTPClient("https://github.com/test/repo.git", token="ghp_test123")
     headers = client._auth_headers()
-    assert headers == {"Authorization": "Bearer ghp_test123"}
+    assert headers == {"Authorization": "Basic eC1hY2Nlc3MtdG9rZW46Z2hwX3Rlc3QxMjM="}
 
 
 def test_git_http_client_auth_headers_without_token():
@@ -38,7 +38,7 @@ def test_git_protocol_v2_client_auth_headers_with_token():
     """GitProtocolV2Client builds Authorization header when token is present."""
     client = GitProtocolV2Client("https://github.com/test/repo.git", token="ghp_test123")
     headers = client._auth_headers()
-    assert headers == {"Authorization": "Bearer ghp_test123"}
+    assert headers == {"Authorization": "Basic eC1hY2Nlc3MtdG9rZW46Z2hwX3Rlc3QxMjM="}
 
 
 def test_git_protocol_v2_client_auth_headers_without_token():
